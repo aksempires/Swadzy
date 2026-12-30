@@ -1,0 +1,25 @@
+{
+  "name": "Swadzy \u2013 Food Delivery",
+  "short_name": "Swadzy",
+  "description": "Order fresh food from your favorite local restaurants with live tracking.",
+  "start_url": "/index.html",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "portrait-primary",
+  "theme_color": "#F25222",
+  "background_color": "#FFFBF7",
+  "icons": [
+    {
+      "src": "/assets/logo/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "/assets/logo/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ]
+}

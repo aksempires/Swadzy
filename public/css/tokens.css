@@ -1,0 +1,13 @@
+:root {
+  --brand-orange: #F25222; --brand-red-orange: #E63B1E; --brand-gold: #FAA61A;
+  --brand-green: #2E8B57; --brand-burgundy: #340808; --brand-burgundy-dark: #230606;
+  --brand-gradient: linear-gradient(135deg, #E63B1E 0%, #F25222 50%, #FAA61A 100%);
+  --brand-dark-gradient: linear-gradient(145deg, #2A0606 0%, #3E0D0D 55%, #5C1A0E 100%);
+  --bg-page: #FFFBF7; --bg-surface: #FFFFFF; --bg-subtle: #FFF3E8; --bg-muted: #F5EFEA;
+  --border-color: #EFE2D6; --text-primary: #2A0606; --text-secondary: #684B46; --text-muted: #937873;
+  --success: #1F8A4C; --success-bg: #E8F8EE; --warning: #C97A00; --warning-bg: #FFF5E0;
+  --danger: #D32F2F; --danger-bg: #FDECEC; --info: #1967D2; --info-bg: #E8F0FE;
+  --radius-sm: 10px; --radius-md: 16px; --radius-lg: 22px; --radius-pill: 999px;
+  --shadow-sm: 0 2px 10px rgba(52,8,8,0.06); --shadow-md: 0 8px 24px rgba(52,8,8,0.09); --shadow-lg: 0 16px 40px rgba(52,8,8,0.16);
+  --font-sans: 'Plus Jakarta Sans', 'Inter', system-ui, -apple-system, sans-serif;
+}
