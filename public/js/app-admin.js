@@ -303,7 +303,7 @@ function render(mismatchInfo = null) {
               </select>
               <button class="btn btn-sm btn-secondary" data-assign="${escapeHtml(o.orderId)}">Assign</button>` : ''}
             ${!['DELIVERED', 'CANCELLED', 'REJECTED'].includes(o.orderStatus) ? `<button class="btn btn-sm btn-danger" data-acancel="${escapeHtml(o.orderId)}">Cancel</button>` : ''}
-            ${o.paymentStatus !== 'REFUNDED' ? `<button class="btn btn-sm btn-outline" data-refund="${escapeHtml(o.orderId)}">Refund Wallet</button>` : ''}
+            ${(o.paymentStatus !== 'REFUNDED' && (['PAID', 'COD_COLLECTED'].includes(o.paymentStatus) || (Number(o.walletUsedPaise || 0) > 0 && !o.walletRefunded))) ? `<button class="btn btn-sm btn-outline" data-refund="${escapeHtml(o.orderId)}">Refund Wallet</button>` : ''}
           </td>
         </tr>`).join('')}
       </tbody></table></div>`;
@@ -356,6 +356,16 @@ function render(mismatchInfo = null) {
           <td><span class="badge ${s.status === 'PAID' ? 'badge-success' : 'badge-warning'}">${escapeHtml(s.status)}</span></td>
           <td>${s.status !== 'PAID' ? `<button class="btn btn-sm btn-success" data-spaid="${escapeHtml(s.settlementId)}">Mark Paid</button>` : 'Paid'}</td>
         </tr>`).join('') : '<tr><td colspan="8">No settlements generated yet.</td></tr>'}
+      </tbody></table></div>
+      <h3 style="margin-top:20px">Refunds History (${refunds.length})</h3>
+      <div class="table-wrap card"><table class="data-table"><thead><tr><th>Refund ID</th><th>Order</th><th>Mode</th><th>Amount</th><th>Reason</th><th>Status</th><th>Time</th></tr></thead><tbody>
+        ${refunds.length ? refunds.map((rf) => `<tr>
+          <td><code>${escapeHtml(rf.refundId)}</code></td><td><strong>#${escapeHtml(rf.orderId)}</strong></td>
+          <td>${escapeHtml(rf.mode)}</td><td><strong>${formatINR(rf.amountPaise)}</strong></td>
+          <td>${escapeHtml(rf.reason || '-')}</td>
+          <td><span class="badge badge-success">${escapeHtml(rf.status || 'PROCESSED')}</span></td>
+          <td>${formatTimeAgo(rf.createdAt)}</td>
+        </tr>`).join('') : '<tr><td colspan="7">No refunds issued yet.</td></tr>'}
       </tbody></table></div>`;
     root.querySelector('#adm-settle-form').addEventListener('submit', async (e) => {
       e.preventDefault();

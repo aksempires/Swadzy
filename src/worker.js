@@ -868,6 +868,9 @@ async function handleRazorpayVerify(request, env) {
   ]);
   if (!cOrd) return json({ error: 'Order not found.' }, 404, request, env);
   if (cOrd.customerUid !== uid) return json({ error: 'Forbidden.' }, 403, request, env);
+  if (TERMINAL_ORDER_STATES.includes(cOrd.orderStatus)) {
+    return json({ error: `Cannot verify payment for ${cOrd.orderStatus} order.` }, 409, request, env);
+  }
   if (cOrd.razorpayOrderId !== razorpayOrderId) {
     return json({ error: 'Razorpay order ID mismatch.' }, 400, request, env);
   }
@@ -891,6 +894,7 @@ async function handleRazorpayVerify(request, env) {
     return json({ ok: true, orderId, paymentStatus: 'PAID', idempotent: true }, 200, request, env);
   }
 
+  const rest = cOrd.restaurantId ? await fsGet(env, `restaurants/${cOrd.restaurantId}`) : null;
   const payDocId = generateSecureId('payv');
   await fsBatchWrite(env, [
     makePatchWrite(env, `customerOrders/${orderId}`, { paymentStatus: 'PAID', razorpayPaymentId, orderStatus: 'PLACED', updatedAt: nowIso }),
@@ -900,7 +904,8 @@ async function handleRazorpayVerify(request, env) {
       paymentId: payDocId, orderId, customerUid: uid, gateway: 'RAZORPAY',
       razorpayOrderId, razorpayPaymentId, amountPaise: cOrd.totalPaise, status: 'PAID', createdAt: nowIso
     }),
-    makeNotificationWrite(env, { targetUid: uid, targetRole: 'customer', title: 'Payment Verified', body: `Payment confirmed for Order #${orderId}.`, orderId, type: 'payment' })
+    makeNotificationWrite(env, { targetUid: uid, targetRole: 'customer', title: 'Payment Verified', body: `Payment confirmed for Order #${orderId}.`, orderId, type: 'payment' }),
+    ...(rest?.ownerUid ? [makeNotificationWrite(env, { targetUid: rest.ownerUid, targetRole: 'restaurant', title: 'New Incoming Order!', body: `Paid Order #${orderId} awaiting acceptance.`, orderId, type: 'order' })] : [])
   ].filter(Boolean));
   return json({ ok: true, orderId, paymentStatus: 'PAID' }, 200, request, env);
 }
@@ -1271,26 +1276,38 @@ async function handleAdminCodReconcile(request, env) {
   const settledPaise = Math.round(Number(b.amountPaise || 0));
   if (settledPaise <= 0) return json({ error: 'Settlement amount must be greater than 0.' }, 400, request, env);
 
-  const rider = await fsGet(env, `riderProfiles/${riderUid}`);
-  if (!rider) return json({ error: 'Rider not found.' }, 404, request, env);
-  const currentHolding = Math.max(0, Math.round(Number(rider.codHoldingPaise || 0)));
-  if (settledPaise > currentHolding) {
-    return json({ error: `Cannot settle more than rider COD holding (₹${(currentHolding / 100).toFixed(2)}).` }, 400, request, env);
-  }
-  const nextHolding = currentHolding - settledPaise;
-  const entryId = generateSecureId('cod');
-  const nowIso = new Date().toISOString();
+  const transaction = await fsBeginTransaction(env);
+  try {
+    const riderDoc = await fsGetRaw(env, `riderProfiles/${riderUid}`, transaction);
+    if (!riderDoc) {
+      await fsRollback(env, transaction);
+      return json({ error: 'Rider not found.' }, 404, request, env);
+    }
+    const rider = docToObj(riderDoc);
+    const currentHolding = Math.max(0, Math.round(Number(rider.codHoldingPaise || 0)));
+    if (settledPaise > currentHolding) {
+      await fsRollback(env, transaction);
+      return json({ error: `Cannot settle more than rider COD holding (₹${(currentHolding / 100).toFixed(2)}).` }, 400, request, env);
+    }
+    const nextHolding = currentHolding - settledPaise;
+    const entryId = generateSecureId('cod');
+    const nowIso = new Date().toISOString();
 
-  await fsBatchWrite(env, [
-    makePatchWrite(env, `riderProfiles/${riderUid}`, { codHoldingPaise: nextHolding, updatedAt: nowIso }),
-    makeUpdateWrite(env, `codLedger/${entryId}`, {
-      entryId, riderUid, type: 'SETTLEMENT_DEPOSIT', amountPaise: -settledPaise,
-      balanceAfterPaise: nextHolding, note: String(b.note || 'COD cash deposited to Swadzy').slice(0, 200),
-      recordedBy: adminUid, createdAt: nowIso
-    }),
-    makeAuditWrite(env, { actorUid: adminUid, actorRole: 'superadmin', action: 'COD_RECONCILED', targetId: riderUid, details: `settled=${settledPaise}` })
-  ]);
-  return json({ ok: true, riderUid, codHoldingPaise: nextHolding }, 200, request, env);
+    await fsBatchWrite(env, [
+      makePatchWrite(env, `riderProfiles/${riderUid}`, { codHoldingPaise: nextHolding, updatedAt: nowIso }, { updateTime: riderDoc.updateTime }),
+      makeUpdateWrite(env, `codLedger/${entryId}`, {
+        entryId, riderUid, type: 'SETTLEMENT_DEPOSIT', amountPaise: -settledPaise,
+        balanceAfterPaise: nextHolding, note: String(b.note || 'COD cash deposited to Swadzy').slice(0, 200),
+        recordedBy: adminUid, createdAt: nowIso
+      }),
+      makeAuditWrite(env, { actorUid: adminUid, actorRole: 'superadmin', action: 'COD_RECONCILED', targetId: riderUid, details: `settled=${settledPaise}` })
+    ], transaction);
+    return json({ ok: true, riderUid, codHoldingPaise: nextHolding }, 200, request, env);
+  } catch (err) {
+    await fsRollback(env, transaction);
+    if (err.status === 409) return json({ error: 'Rider COD balance changed concurrently. Please retry.' }, 409, request, env);
+    throw err;
+  }
 }
 
 async function handleAdminRiderIncentive(request, env) {
@@ -1299,18 +1316,30 @@ async function handleAdminRiderIncentive(request, env) {
   const riderUid = assertValidDocId(b.riderUid, 'riderUid');
   const amountPaise = Math.round(Number(b.amountPaise || 0));
   if (amountPaise <= 0) return json({ error: 'Incentive amount must be positive.' }, 400, request, env);
-  const rider = await fsGet(env, `riderProfiles/${riderUid}`);
-  if (!rider) return json({ error: 'Rider not found.' }, 404, request, env);
 
-  const nextIncentive = Math.max(0, Math.round(Number(rider.incentiveEarnedPaise || 0))) + amountPaise;
-  const nextTotal = Math.max(0, Math.round(Number(rider.totalEarningsPaise || 0))) + amountPaise;
-  const nowIso = new Date().toISOString();
-  await fsBatchWrite(env, [
-    makePatchWrite(env, `riderProfiles/${riderUid}`, { incentiveEarnedPaise: nextIncentive, totalEarningsPaise: nextTotal, updatedAt: nowIso }),
-    makeNotificationWrite(env, { targetUid: riderUid, targetRole: 'rider', title: 'Incentive Credited!', body: `₹${(amountPaise / 100).toFixed(0)} bonus credited: ${String(b.reason || 'Performance bonus')}`, type: 'incentive' }),
-    makeAuditWrite(env, { actorUid: adminUid, actorRole: 'superadmin', action: 'RIDER_INCENTIVE_CREDITED', targetId: riderUid, details: `${amountPaise} paise` })
-  ].filter(Boolean));
-  return json({ ok: true, riderUid, incentiveEarnedPaise: nextIncentive, totalEarningsPaise: nextTotal }, 200, request, env);
+  const transaction = await fsBeginTransaction(env);
+  try {
+    const riderDoc = await fsGetRaw(env, `riderProfiles/${riderUid}`, transaction);
+    if (!riderDoc) {
+      await fsRollback(env, transaction);
+      return json({ error: 'Rider not found.' }, 404, request, env);
+    }
+    const rider = docToObj(riderDoc);
+    const nextIncentive = Math.max(0, Math.round(Number(rider.incentiveEarnedPaise || 0))) + amountPaise;
+    const nextTotal = Math.max(0, Math.round(Number(rider.totalEarningsPaise || 0))) + amountPaise;
+    const nowIso = new Date().toISOString();
+
+    await fsBatchWrite(env, [
+      makePatchWrite(env, `riderProfiles/${riderUid}`, { incentiveEarnedPaise: nextIncentive, totalEarningsPaise: nextTotal, updatedAt: nowIso }, { updateTime: riderDoc.updateTime }),
+      makeNotificationWrite(env, { targetUid: riderUid, targetRole: 'rider', title: 'Incentive Credited!', body: `₹${(amountPaise / 100).toFixed(0)} bonus credited: ${String(b.reason || 'Performance bonus')}`, type: 'incentive' }),
+      makeAuditWrite(env, { actorUid: adminUid, actorRole: 'superadmin', action: 'RIDER_INCENTIVE_CREDITED', targetId: riderUid, details: `${amountPaise} paise` })
+    ].filter(Boolean), transaction);
+    return json({ ok: true, riderUid, incentiveEarnedPaise: nextIncentive, totalEarningsPaise: nextTotal }, 200, request, env);
+  } catch (err) {
+    await fsRollback(env, transaction);
+    if (err.status === 409) return json({ error: 'Rider profile updated concurrently. Please retry.' }, 409, request, env);
+    throw err;
+  }
 }
 
 async function handleAdminWalletCredit(request, env) {
@@ -1320,77 +1349,129 @@ async function handleAdminWalletCredit(request, env) {
   const deltaPaise = Math.round(Number(b.amountPaise || 0));
   if (deltaPaise === 0) return json({ error: 'Non-zero amountPaise required.' }, 400, request, env);
 
-  const profile = (await fsGet(env, `customerProfiles/${customerUid}`)) || { uid: customerUid, walletBalancePaise: 0, savedAddresses: [], favorites: [] };
-  const currentBal = Math.max(0, Math.round(Number(profile.walletBalancePaise || 0)));
-  const nextBal = currentBal + deltaPaise;
-  if (nextBal < 0) return json({ error: 'Wallet balance cannot go below ₹0.' }, 400, request, env);
+  const transaction = await fsBeginTransaction(env);
+  try {
+    const profileDoc = await fsGetRaw(env, `customerProfiles/${customerUid}`, transaction);
+    const profile = profileDoc ? docToObj(profileDoc) : { uid: customerUid, walletBalancePaise: 0, savedAddresses: [], favorites: [] };
+    const currentBal = Math.max(0, Math.round(Number(profile.walletBalancePaise || 0)));
+    const nextBal = currentBal + deltaPaise;
+    if (nextBal < 0) {
+      await fsRollback(env, transaction);
+      return json({ error: 'Wallet balance cannot go below ₹0.' }, 400, request, env);
+    }
 
-  const entryId = generateSecureId('wlt');
-  const nowIso = new Date().toISOString();
-  const reason = String(b.reason || (deltaPaise > 0 ? 'Admin wallet credit' : 'Admin wallet adjustment')).slice(0, 200);
+    const entryId = generateSecureId('wlt');
+    const nowIso = new Date().toISOString();
+    const reason = String(b.reason || (deltaPaise > 0 ? 'Admin wallet credit' : 'Admin wallet adjustment')).slice(0, 200);
+    const cond = profileDoc ? { updateTime: profileDoc.updateTime } : { exists: false };
 
-  await fsBatchWrite(env, [
-    makeUpdateWrite(env, `customerProfiles/${customerUid}`, { ...profile, walletBalancePaise: nextBal, updatedAt: nowIso }),
-    makeUpdateWrite(env, `walletLedger/${entryId}`, {
-      entryId, customerUid, type: deltaPaise > 0 ? 'CREDIT' : 'DEBIT',
-      amountPaise: deltaPaise, balanceAfterPaise: nextBal, reason, orderId: b.orderId || null, createdAt: nowIso
-    }),
-    makeNotificationWrite(env, { targetUid: customerUid, targetRole: 'customer', title: 'Swadzy Wallet Updated', body: `${deltaPaise > 0 ? 'Credited' : 'Debited'} ₹${(Math.abs(deltaPaise) / 100).toFixed(2)}: ${reason}`, type: 'wallet' }),
-    makeAuditWrite(env, { actorUid: adminUid, actorRole: 'superadmin', action: 'WALLET_ADJUSTED', targetId: customerUid, details: `${deltaPaise} paise (${reason})` })
-  ].filter(Boolean));
-  return json({ ok: true, customerUid, walletBalancePaise: nextBal }, 200, request, env);
+    await fsBatchWrite(env, [
+      makeUpdateWrite(env, `customerProfiles/${customerUid}`, { ...profile, walletBalancePaise: nextBal, updatedAt: nowIso }, cond),
+      makeUpdateWrite(env, `walletLedger/${entryId}`, {
+        entryId, customerUid, type: deltaPaise > 0 ? 'CREDIT' : 'DEBIT',
+        amountPaise: deltaPaise, balanceAfterPaise: nextBal, reason, orderId: b.orderId || null, createdAt: nowIso
+      }),
+      makeNotificationWrite(env, { targetUid: customerUid, targetRole: 'customer', title: 'Swadzy Wallet Updated', body: `${deltaPaise > 0 ? 'Credited' : 'Debited'} ₹${(Math.abs(deltaPaise) / 100).toFixed(2)}: ${reason}`, type: 'wallet' }),
+      makeAuditWrite(env, { actorUid: adminUid, actorRole: 'superadmin', action: 'WALLET_ADJUSTED', targetId: customerUid, details: `${deltaPaise} paise (${reason})` })
+    ].filter(Boolean), transaction);
+    return json({ ok: true, customerUid, walletBalancePaise: nextBal }, 200, request, env);
+  } catch (err) {
+    await fsRollback(env, transaction);
+    if (err.status === 409) return json({ error: 'Customer wallet changed concurrently. Please retry.' }, 409, request, env);
+    throw err;
+  }
 }
 
 async function handleAdminCreateRefund(request, env) {
   const { uid: adminUid } = await requireAuth(request, env, ['superadmin']);
   const b = await readJsonBody(request);
   const orderId = assertValidDocId(b.orderId, 'orderId');
-  const mode = String(b.mode || 'WALLET').toUpperCase(); // WALLET | RAZORPAY
+  const mode = String(b.mode || 'WALLET').toUpperCase();
+  if (!['WALLET', 'RAZORPAY'].includes(mode)) {
+    return json({ error: 'Refund mode must be WALLET or RAZORPAY.' }, 400, request, env);
+  }
   const reason = String(b.reason || 'Order refund').slice(0, 250);
 
-  const [cOrd, aOrd] = await Promise.all([
-    fsGet(env, `customerOrders/${orderId}`),
-    fsGet(env, `adminOrders/${orderId}`)
-  ]);
-  if (!cOrd) return json({ error: 'Order not found.' }, 404, request, env);
-  const maxRefundable = Math.max(0, Math.round(Number(cOrd.grossTotalPaise ?? cOrd.totalPaise ?? 0)));
-  const amountPaise = b.amountPaise ? Math.min(maxRefundable, Math.round(Number(b.amountPaise))) : maxRefundable;
-  if (amountPaise <= 0) return json({ error: 'Valid refund amount required.' }, 400, request, env);
+  const transaction = await fsBeginTransaction(env);
+  try {
+    const [cDoc, aOrd] = await Promise.all([
+      fsGetRaw(env, `customerOrders/${orderId}`, transaction),
+      fsGet(env, `adminOrders/${orderId}`, transaction)
+    ]);
+    if (!cDoc) {
+      await fsRollback(env, transaction);
+      return json({ error: 'Order not found.' }, 404, request, env);
+    }
+    const cOrd = docToObj(cDoc);
 
-  const nowIso = new Date().toISOString();
-  const refundId = generateSecureId('ref');
-  let gatewayRefundId = null;
-  let refundStatus = 'PROCESSED';
+    // QA-CRIT-01 FIX: Prevent double refunds
+    if (cOrd.paymentStatus === 'REFUNDED' || cOrd.refundId) {
+      await fsRollback(env, transaction);
+      return json({ error: 'Order has already been refunded.' }, 409, request, env);
+    }
 
-  if (mode === 'RAZORPAY') {
-    if (!cOrd.razorpayPaymentId) return json({ error: 'Order has no Razorpay payment ID. Refund to Customer Wallet instead.' }, 400, request, env);
-    const rzpRef = await createRazorpayRefund(env, { paymentId: cOrd.razorpayPaymentId, amountPaise, notes: { orderId, reason } });
-    gatewayRefundId = rzpRef.id || null;
+    // QA-CRIT-01 FIX: Compute actual paid refundable amount (never refund unpaid COD cash)
+    const isOrderPaid = ['PAID', 'COD_COLLECTED'].includes(String(cOrd.paymentStatus || ''));
+    const walletPaidNotRefunded = cOrd.walletRefunded ? 0 : Math.max(0, Math.round(Number(cOrd.walletUsedPaise || 0)));
+    const paidOutsideWallet = isOrderPaid ? Math.max(0, Math.round(Number(cOrd.totalPaise || 0))) : 0;
+    const maxRefundable = paidOutsideWallet + walletPaidNotRefunded;
+
+    if (maxRefundable <= 0) {
+      await fsRollback(env, transaction);
+      return json({ error: 'Cannot issue refund: no payment or unrefunded wallet amount was collected for this order.' }, 400, request, env);
+    }
+
+    const amountPaise = b.amountPaise ? Math.min(maxRefundable, Math.round(Number(b.amountPaise))) : maxRefundable;
+    if (amountPaise <= 0) {
+      await fsRollback(env, transaction);
+      return json({ error: 'Valid positive refund amount required.' }, 400, request, env);
+    }
+
+    let gatewayRefundId = null;
+    if (mode === 'RAZORPAY') {
+      if (!cOrd.razorpayPaymentId || !isOrderPaid) {
+        await fsRollback(env, transaction);
+        return json({ error: 'Order has no verified Razorpay payment. Refund to Customer Wallet instead.' }, 400, request, env);
+      }
+      const rzpRef = await createRazorpayRefund(env, { paymentId: cOrd.razorpayPaymentId, amountPaise, notes: { orderId, reason } });
+      gatewayRefundId = rzpRef.id || null;
+    }
+
+    const nowIso = new Date().toISOString();
+    const refundId = generateSecureId('ref');
+    const writes = [
+      makeUpdateWrite(env, `refunds/${refundId}`, {
+        refundId, orderId, customerUid: cOrd.customerUid, mode, amountPaise, reason,
+        gatewayRefundId, status: 'PROCESSED', createdBy: adminUid, createdAt: nowIso
+      }, { exists: false }),
+      makePatchWrite(env, `customerOrders/${orderId}`, {
+        paymentStatus: 'REFUNDED', refundId, walletRefunded: true, updatedAt: nowIso
+      }, { updateTime: cDoc.updateTime }),
+      ...(aOrd ? [makePatchWrite(env, `adminOrders/${orderId}`, { paymentStatus: 'REFUNDED', refundId, updatedAt: nowIso })] : []),
+      makeNotificationWrite(env, { targetUid: cOrd.customerUid, targetRole: 'customer', title: 'Refund Processed', body: `₹${(amountPaise / 100).toFixed(2)} refunded via ${mode} for Order #${orderId}.`, orderId, type: 'refund' }),
+      makeAuditWrite(env, { actorUid: adminUid, actorRole: 'superadmin', action: 'REFUND_CREATED', targetId: orderId, details: `${mode} ${amountPaise} paise` })
+    ].filter(Boolean);
+
+    if (mode === 'WALLET') {
+      const profileDoc = await fsGetRaw(env, `customerProfiles/${cOrd.customerUid}`, transaction);
+      const profile = profileDoc ? docToObj(profileDoc) : { uid: cOrd.customerUid, walletBalancePaise: 0, savedAddresses: [], favorites: [] };
+      const nextBal = Math.max(0, Math.round(Number(profile.walletBalancePaise || 0))) + amountPaise;
+      const wId = generateSecureId('wlt');
+      const cond = profileDoc ? { updateTime: profileDoc.updateTime } : { exists: false };
+      writes.push(makeUpdateWrite(env, `customerProfiles/${cOrd.customerUid}`, { ...profile, walletBalancePaise: nextBal, updatedAt: nowIso }, cond));
+      writes.push(makeUpdateWrite(env, `walletLedger/${wId}`, {
+        entryId: wId, customerUid: cOrd.customerUid, type: 'REFUND_CREDIT', amountPaise,
+        balanceAfterPaise: nextBal, reason: `Refund #${orderId}: ${reason}`, orderId, createdAt: nowIso
+      }));
+    }
+
+    await fsBatchWrite(env, writes, transaction);
+    return json({ ok: true, refundId, orderId, amountPaise, mode, status: 'PROCESSED' }, 201, request, env);
+  } catch (err) {
+    await fsRollback(env, transaction);
+    if (err.status === 409) return json({ error: 'Order refund state changed concurrently. Please refresh.' }, 409, request, env);
+    throw err;
   }
-
-  const writes = [
-    makeUpdateWrite(env, `refunds/${refundId}`, {
-      refundId, orderId, customerUid: cOrd.customerUid, mode, amountPaise, reason,
-      gatewayRefundId, status: refundStatus, createdBy: adminUid, createdAt: nowIso
-    }),
-    makePatchWrite(env, `customerOrders/${orderId}`, { paymentStatus: 'REFUNDED', refundId, updatedAt: nowIso }),
-    ...(aOrd ? [makePatchWrite(env, `adminOrders/${orderId}`, { paymentStatus: 'REFUNDED', refundId, updatedAt: nowIso })] : []),
-    makeNotificationWrite(env, { targetUid: cOrd.customerUid, targetRole: 'customer', title: 'Refund Processed', body: `₹${(amountPaise / 100).toFixed(2)} refunded via ${mode} for Order #${orderId}.`, orderId, type: 'refund' }),
-    makeAuditWrite(env, { actorUid: adminUid, actorRole: 'superadmin', action: 'REFUND_CREATED', targetId: orderId, details: `${mode} ${amountPaise} paise` })
-  ].filter(Boolean);
-
-  if (mode === 'WALLET') {
-    const profile = (await fsGet(env, `customerProfiles/${cOrd.customerUid}`)) || { uid: cOrd.customerUid, walletBalancePaise: 0, savedAddresses: [], favorites: [] };
-    const nextBal = Math.max(0, Math.round(Number(profile.walletBalancePaise || 0))) + amountPaise;
-    const wId = generateSecureId('wlt');
-    writes.push(makeUpdateWrite(env, `customerProfiles/${cOrd.customerUid}`, { ...profile, walletBalancePaise: nextBal, updatedAt: nowIso }));
-    writes.push(makeUpdateWrite(env, `walletLedger/${wId}`, {
-      entryId: wId, customerUid: cOrd.customerUid, type: 'REFUND_CREDIT', amountPaise, balanceAfterPaise: nextBal, reason: `Refund #${orderId}: ${reason}`, orderId, createdAt: nowIso
-    }));
-  }
-
-  await fsBatchWrite(env, writes);
-  return json({ ok: true, refundId, orderId, amountPaise, mode, status: refundStatus }, 201, request, env);
 }
 
 async function handleAdminGenerateSettlement(request, env) {
@@ -1924,8 +2005,25 @@ async function handleOrderCreate(request, env) {
       createdAt: nowIso, updatedAt: nowIso
     }, { exists: false }),
     makeNotificationWrite(env, { targetUid: uid, targetRole: 'customer', title: 'Order Placed!', body: `Order #${orderId} placed at ${rest.name}.`, orderId, type: 'order' }),
-    ...(rest.ownerUid ? [makeNotificationWrite(env, { targetUid: rest.ownerUid, targetRole: 'restaurant', title: 'New Incoming Order!', body: `Order #${orderId} (${pricing.custItems.length} item(s)) awaiting acceptance.`, orderId, type: 'order' })] : [])
+    ...(initialOrderStatus === 'PLACED' && rest.ownerUid ? [makeNotificationWrite(env, { targetUid: rest.ownerUid, targetRole: 'restaurant', title: 'New Incoming Order!', body: `Order #${orderId} (${pricing.custItems.length} item(s)) awaiting acceptance.`, orderId, type: 'order' })] : [])
   ].filter(Boolean);
+
+  // QA-MED-01 FIX: Decrement finite item stock on both public and private menu records
+  const orderedQtyByItem = new Map();
+  for (const ci of pricing.custItems) {
+    orderedQtyByItem.set(ci.itemId, (orderedQtyByItem.get(ci.itemId) || 0) + Number(ci.quantity || 1));
+  }
+  for (const [itemId, usedQty] of orderedQtyByItem.entries()) {
+    const pair = itemMap.get(itemId);
+    const pubItem = pair?.pubItem;
+    if (pubItem && pubItem.stock !== undefined && pubItem.stock !== null && Number.isFinite(Number(pubItem.stock))) {
+      const nextStock = Math.max(0, Math.round(Number(pubItem.stock)) - usedQty);
+      writes.push(makePatchWrite(env, `menuItems/${itemId}`, { stock: nextStock, availability: nextStock > 0 ? pubItem.availability : false, updatedAt: nowIso }));
+      if (pair?.baseItem) {
+        writes.push(makePatchWrite(env, `restaurantMenuItems/${itemId}`, { stock: nextStock, availability: nextStock > 0 ? pubItem.availability : false, updatedAt: nowIso }));
+      }
+    }
+  }
 
   // Update coupon usage & spent budget
   if (pricing.appliedCoupon && couponDoc) {
@@ -1999,7 +2097,6 @@ async function handleOrderStatus(request, env) {
   const nextStatus = String(body.nextStatus || '').trim();
   const prepMins = body.prepMins !== undefined ? Math.max(5, Math.min(120, Math.round(Number(body.prepMins)))) : null;
 
-  // Check auto-assignment candidate before transaction when moving to READY_FOR_PICKUP
   let autoRider = null;
   let platformSettings = null;
   if (nextStatus === 'READY_FOR_PICKUP') {
@@ -2042,16 +2139,32 @@ async function handleOrderStatus(request, env) {
     if (nextStatus === 'READY_FOR_PICKUP') rPatch.readyAt = nowIso;
 
     const writes = [makePatchWrite(env, `restaurantOrders/${orderId}`, rPatch, { updateTime: rDoc.updateTime })];
+    const shouldRefundWallet = nextStatus === 'REJECTED' && cOrd && Number(cOrd.walletUsedPaise || 0) > 0 && !cOrd.walletRefunded;
+
     if (cOrd) {
       const cPatch = { orderStatus: effectiveStatus, updatedAt: nowIso };
       if (prepMins !== null) cPatch.preparationEstimateMins = prepMins;
       if (assignedRiderUid) cPatch.assignedRiderUid = assignedRiderUid;
+      if (shouldRefundWallet) cPatch.walletRefunded = true;
       writes.push(makePatchWrite(env, `customerOrders/${orderId}`, cPatch));
     }
     if (aOrd) {
       const aPatch = { orderStatus: effectiveStatus, updatedAt: nowIso };
       if (assignedRiderUid) aPatch.assignedRiderUid = assignedRiderUid;
       writes.push(makePatchWrite(env, `adminOrders/${orderId}`, aPatch));
+    }
+    if (shouldRefundWallet) {
+      const walletRefund = Math.round(Number(cOrd.walletUsedPaise));
+      const profileDoc = await fsGetRaw(env, `customerProfiles/${cOrd.customerUid}`, transaction);
+      const profile = profileDoc ? docToObj(profileDoc) : { uid: cOrd.customerUid, walletBalancePaise: 0, savedAddresses: [], favorites: [] };
+      const nextBal = Math.max(0, Math.round(Number(profile.walletBalancePaise || 0))) + walletRefund;
+      const wId = generateSecureId('wlt');
+      const cond = profileDoc ? { updateTime: profileDoc.updateTime } : { exists: false };
+      writes.push(makeUpdateWrite(env, `customerProfiles/${cOrd.customerUid}`, { ...profile, walletBalancePaise: nextBal, updatedAt: nowIso }, cond));
+      writes.push(makeUpdateWrite(env, `walletLedger/${wId}`, {
+        entryId: wId, customerUid: cOrd.customerUid, type: 'REFUND_CREDIT', amountPaise: walletRefund,
+        balanceAfterPaise: nextBal, reason: `Auto wallet refund for rejected Order #${orderId}`, orderId, createdAt: nowIso
+      }));
     }
     if (nextStatus === 'READY_FOR_PICKUP') {
       writes.push(makeUpdateWrite(env, `riderJobs/${orderId}`, buildRiderJobDoc(orderId, { rOrd, cOrd, aOrd, nowIso, assignedRiderUid })));
@@ -2060,7 +2173,9 @@ async function handleOrderStatus(request, env) {
       writes.push(makeNotificationWrite(env, {
         targetUid: cOrd.customerUid, targetRole: 'customer',
         title: `Order #${orderId} ${effectiveStatus.replace(/_/g, ' ')}`,
-        body: autoRider ? `Your food is ready and ${autoRider.name} has been assigned!` : `Status updated to ${effectiveStatus.replace(/_/g, ' ')}.`,
+        body: shouldRefundWallet
+          ? `Order rejected by restaurant. ₹${(Number(cOrd.walletUsedPaise) / 100).toFixed(2)} returned to your Swadzy Wallet.`
+          : (autoRider ? `Your food is ready and ${autoRider.name} has been assigned!` : `Status updated to ${effectiveStatus.replace(/_/g, ' ')}.`),
         orderId, type: 'order'
       }));
     }
@@ -2072,7 +2187,7 @@ async function handleOrderStatus(request, env) {
     }
 
     await fsBatchWrite(env, writes.filter(Boolean), transaction);
-    return json({ ok: true, orderId, orderStatus: effectiveStatus, autoAssignedRiderUid: assignedRiderUid }, 200, request, env);
+    return json({ ok: true, orderId, orderStatus: effectiveStatus, autoAssignedRiderUid: assignedRiderUid, walletRefundedPaise: shouldRefundWallet ? Number(cOrd.walletUsedPaise) : 0 }, 200, request, env);
   } catch (err) {
     await fsRollback(env, transaction);
     if (err.status === 409) return json({ error: 'Order status was updated concurrently. Please refresh.' }, 409, request, env);
@@ -2128,11 +2243,12 @@ async function handleOrderCancel(request, env) {
 
   const transaction = await fsBeginTransaction(env);
   try {
-    const [cOrd, rOrd, aOrd] = await Promise.all([
-      fsGet(env, `customerOrders/${orderId}`, transaction),
+    const [cDoc, rOrd, aOrd] = await Promise.all([
+      fsGetRaw(env, `customerOrders/${orderId}`, transaction),
       fsGet(env, `restaurantOrders/${orderId}`, transaction),
       fsGet(env, `adminOrders/${orderId}`, transaction)
     ]);
+    const cOrd = cDoc ? docToObj(cDoc) : null;
     if (!cOrd && !aOrd && !rOrd) {
       await fsRollback(env, transaction);
       return json({ error: 'Order not found.' }, 404, request, env);
@@ -2156,22 +2272,45 @@ async function handleOrderCancel(request, env) {
     }
 
     const nowIso = new Date().toISOString();
+    const shouldRefundWallet = Boolean(cOrd && Number(cOrd.walletUsedPaise || 0) > 0 && !cOrd.walletRefunded);
     const patch = { orderStatus: 'CANCELLED', cancellationReason: reason, cancelledByRole: role, updatedAt: nowIso };
     const writes = [];
-    if (cOrd) writes.push(makePatchWrite(env, `customerOrders/${orderId}`, patch));
+    if (cOrd) {
+      writes.push(makePatchWrite(env, `customerOrders/${orderId}`, { ...patch, ...(shouldRefundWallet ? { walletRefunded: true } : {}) }, { updateTime: cDoc.updateTime }));
+    }
     if (rOrd) writes.push(makePatchWrite(env, `restaurantOrders/${orderId}`, patch));
     if (aOrd) writes.push(makePatchWrite(env, `adminOrders/${orderId}`, patch));
     writes.push(makeDeleteWrite(env, `riderJobs/${orderId}`));
     writes.push(makeDeleteWrite(env, `riderLocations/${orderId}`));
+
+    if (shouldRefundWallet) {
+      const walletRefund = Math.round(Number(cOrd.walletUsedPaise));
+      const profileDoc = await fsGetRaw(env, `customerProfiles/${cOrd.customerUid}`, transaction);
+      const profile = profileDoc ? docToObj(profileDoc) : { uid: cOrd.customerUid, walletBalancePaise: 0, savedAddresses: [], favorites: [] };
+      const nextBal = Math.max(0, Math.round(Number(profile.walletBalancePaise || 0))) + walletRefund;
+      const wId = generateSecureId('wlt');
+      const cond = profileDoc ? { updateTime: profileDoc.updateTime } : { exists: false };
+      writes.push(makeUpdateWrite(env, `customerProfiles/${cOrd.customerUid}`, { ...profile, walletBalancePaise: nextBal, updatedAt: nowIso }, cond));
+      writes.push(makeUpdateWrite(env, `walletLedger/${wId}`, {
+        entryId: wId, customerUid: cOrd.customerUid, type: 'REFUND_CREDIT', amountPaise: walletRefund,
+        balanceAfterPaise: nextBal, reason: `Auto wallet refund for cancelled Order #${orderId}`, orderId, createdAt: nowIso
+      }));
+    }
+
     if (cOrd?.customerUid) {
-      writes.push(makeNotificationWrite(env, { targetUid: cOrd.customerUid, targetRole: 'customer', title: `Order #${orderId} Cancelled`, body: reason, orderId, type: 'cancel' }));
+      writes.push(makeNotificationWrite(env, {
+        targetUid: cOrd.customerUid, targetRole: 'customer',
+        title: `Order #${orderId} Cancelled`,
+        body: shouldRefundWallet ? `${reason}. ₹${(Number(cOrd.walletUsedPaise) / 100).toFixed(2)} returned to Swadzy Wallet.` : reason,
+        orderId, type: 'cancel'
+      }));
     }
     if (role === 'superadmin') {
       writes.push(makeAuditWrite(env, { actorUid: uid, actorRole: role, action: 'ORDER_CANCELLED', targetId: orderId, details: reason }));
     }
 
     await fsBatchWrite(env, writes.filter(Boolean), transaction);
-    return json({ ok: true, orderId, orderStatus: 'CANCELLED' }, 200, request, env);
+    return json({ ok: true, orderId, orderStatus: 'CANCELLED', walletRefundedPaise: shouldRefundWallet ? Number(cOrd.walletUsedPaise) : 0 }, 200, request, env);
   } catch (err) {
     await fsRollback(env, transaction);
     if (err.status === 409) return json({ error: 'Order was modified concurrently. Please refresh.' }, 409, request, env);
@@ -2204,12 +2343,19 @@ async function handleRiderClaim(request, env) {
   const transaction = await fsBeginTransaction(env);
 
   try {
-    const [jobDoc, cOrd, rOrd, aOrd] = await Promise.all([
+    const [jobDoc, riderProf, cOrd, rOrd, aOrd] = await Promise.all([
       fsGetRaw(env, `riderJobs/${orderId}`, transaction),
+      fsGet(env, `riderProfiles/${uid}`, transaction),
       fsGet(env, `customerOrders/${orderId}`, transaction),
       fsGet(env, `restaurantOrders/${orderId}`, transaction),
       fsGet(env, `adminOrders/${orderId}`, transaction)
     ]);
+
+    // QA-HIGH-03 FIX: Verify rider account approval and active status server-side
+    if (riderProf && (riderProf.suspended === true || riderProf.approvalStatus !== 'approved')) {
+      await fsRollback(env, transaction);
+      return json({ error: 'Your rider account is suspended or pending approval.' }, 403, request, env);
+    }
 
     if (!jobDoc) {
       await fsRollback(env, transaction);
@@ -2307,45 +2453,69 @@ async function handleRiderPickup(request, env) {
   const providedOtp = String(body.pickupOtp || '').trim();
   if (!providedOtp) return json({ error: 'Pickup OTP is required.' }, 400, request, env);
 
-  const [job, rOrd, cOrd, aOrd] = await Promise.all([
-    fsGet(env, `riderJobs/${orderId}`),
-    fsGet(env, `restaurantOrders/${orderId}`),
-    fsGet(env, `customerOrders/${orderId}`),
-    fsGet(env, `adminOrders/${orderId}`)
-  ]);
-  if (!job || job.assignedRiderUid !== uid) return json({ error: 'Job not assigned to you.' }, 403, request, env);
-  if (job.orderStatus !== 'RIDER_ASSIGNED') return json({ error: 'Order is not ready for pickup confirmation.' }, 400, request, env);
-
-  if (!rOrd || !rOrd.pickupOtp) return json({ error: 'Pickup OTP missing on order record. Contact support.' }, 409, request, env);
-  if (rOrd.pickupOtpUsed === true) return json({ error: 'Pickup OTP has already been used.' }, 409, request, env);
-  if (rOrd.pickupOtpExpiresAtMs && Date.now() > Number(rOrd.pickupOtpExpiresAtMs)) {
-    return json({ error: 'Pickup OTP has expired. Contact Super Admin.' }, 400, request, env);
-  }
-  const attempts = Number(rOrd.pickupOtpAttempts || 0);
-  if (attempts >= MAX_OTP_ATTEMPTS) return json({ error: 'Too many invalid Pickup OTP attempts. Contact Super Admin.' }, 429, request, env);
-
-  if (!timingSafeEqualStr(providedOtp, String(rOrd.pickupOtp))) {
-    const nextAttempts = attempts + 1;
-    await fsBatchWrite(env, [
-      makePatchWrite(env, `restaurantOrders/${orderId}`, { pickupOtpAttempts: nextAttempts, updatedAt: new Date().toISOString() })
+  const transaction = await fsBeginTransaction(env);
+  try {
+    const [jobDoc, rDoc, cOrd, aOrd] = await Promise.all([
+      fsGetRaw(env, `riderJobs/${orderId}`, transaction),
+      fsGetRaw(env, `restaurantOrders/${orderId}`, transaction),
+      fsGet(env, `customerOrders/${orderId}`, transaction),
+      fsGet(env, `adminOrders/${orderId}`, transaction)
     ]);
-    const left = Math.max(0, MAX_OTP_ATTEMPTS - nextAttempts);
-    return json({ error: left > 0 ? `Invalid Pickup OTP (${left} attempt(s) left).` : 'Too many invalid Pickup OTP attempts. Contact Super Admin.' }, left > 0 ? 400 : 429, request, env);
-  }
+    const job = jobDoc ? docToObj(jobDoc) : null;
+    const rOrd = rDoc ? docToObj(rDoc) : null;
+    if (!job || job.assignedRiderUid !== uid) {
+      await fsRollback(env, transaction);
+      return json({ error: 'Job not assigned to you.' }, 403, request, env);
+    }
+    if (job.orderStatus !== 'RIDER_ASSIGNED') {
+      await fsRollback(env, transaction);
+      return json({ error: 'Order is not ready for pickup confirmation.' }, 400, request, env);
+    }
+    if (!rOrd || !rOrd.pickupOtp) {
+      await fsRollback(env, transaction);
+      return json({ error: 'Pickup OTP missing on order record. Contact support.' }, 409, request, env);
+    }
+    if (rOrd.pickupOtpUsed === true) {
+      await fsRollback(env, transaction);
+      return json({ error: 'Pickup OTP has already been used.' }, 409, request, env);
+    }
+    if (rOrd.pickupOtpExpiresAtMs && Date.now() > Number(rOrd.pickupOtpExpiresAtMs)) {
+      await fsRollback(env, transaction);
+      return json({ error: 'Pickup OTP has expired. Contact Super Admin.' }, 400, request, env);
+    }
+    const attempts = Number(rOrd.pickupOtpAttempts || 0);
+    if (attempts >= MAX_OTP_ATTEMPTS) {
+      await fsRollback(env, transaction);
+      return json({ error: 'Too many invalid Pickup OTP attempts. Contact Super Admin.' }, 429, request, env);
+    }
 
-  const nowIso = new Date().toISOString();
-  const writes = [
-    makePatchWrite(env, `riderJobs/${orderId}`, { orderStatus: 'OUT_FOR_DELIVERY', pickedUpAt: nowIso, updatedAt: nowIso }),
-    makePatchWrite(env, `restaurantOrders/${orderId}`, { orderStatus: 'OUT_FOR_DELIVERY', pickupOtpUsed: true, updatedAt: nowIso })
-  ];
-  if (cOrd) writes.push(makePatchWrite(env, `customerOrders/${orderId}`, { orderStatus: 'OUT_FOR_DELIVERY', updatedAt: nowIso }));
-  if (aOrd) writes.push(makePatchWrite(env, `adminOrders/${orderId}`, { orderStatus: 'OUT_FOR_DELIVERY', updatedAt: nowIso }));
-  if (cOrd?.customerUid) {
-    writes.push(makeNotificationWrite(env, { targetUid: cOrd.customerUid, targetRole: 'customer', title: 'Out for Delivery!', body: `Order #${orderId} has been picked up and is on its way.`, orderId, type: 'order' }));
-  }
+    if (!timingSafeEqualStr(providedOtp, String(rOrd.pickupOtp))) {
+      const nextAttempts = attempts + 1;
+      await fsBatchWrite(env, [
+        makePatchWrite(env, `restaurantOrders/${orderId}`, { pickupOtpAttempts: nextAttempts, updatedAt: new Date().toISOString() }, { updateTime: rDoc.updateTime })
+      ], transaction);
+      const left = Math.max(0, MAX_OTP_ATTEMPTS - nextAttempts);
+      return json({ error: left > 0 ? `Invalid Pickup OTP (${left} attempt(s) left).` : 'Too many invalid Pickup OTP attempts. Contact Super Admin.' }, left > 0 ? 400 : 429, request, env);
+    }
 
-  await fsBatchWrite(env, writes.filter(Boolean));
-  return json({ ok: true, orderId, orderStatus: 'OUT_FOR_DELIVERY' }, 200, request, env);
+    const nowIso = new Date().toISOString();
+    const writes = [
+      makePatchWrite(env, `riderJobs/${orderId}`, { orderStatus: 'OUT_FOR_DELIVERY', pickedUpAt: nowIso, updatedAt: nowIso }, { updateTime: jobDoc.updateTime }),
+      makePatchWrite(env, `restaurantOrders/${orderId}`, { orderStatus: 'OUT_FOR_DELIVERY', pickupOtpUsed: true, updatedAt: nowIso }, { updateTime: rDoc.updateTime })
+    ];
+    if (cOrd) writes.push(makePatchWrite(env, `customerOrders/${orderId}`, { orderStatus: 'OUT_FOR_DELIVERY', updatedAt: nowIso }));
+    if (aOrd) writes.push(makePatchWrite(env, `adminOrders/${orderId}`, { orderStatus: 'OUT_FOR_DELIVERY', updatedAt: nowIso }));
+    if (cOrd?.customerUid) {
+      writes.push(makeNotificationWrite(env, { targetUid: cOrd.customerUid, targetRole: 'customer', title: 'Out for Delivery!', body: `Order #${orderId} has been picked up and is on its way.`, orderId, type: 'order' }));
+    }
+
+    await fsBatchWrite(env, writes.filter(Boolean), transaction);
+    return json({ ok: true, orderId, orderStatus: 'OUT_FOR_DELIVERY' }, 200, request, env);
+  } catch (err) {
+    await fsRollback(env, transaction);
+    if (err.status === 409) return json({ error: 'Pickup already confirmed concurrently. Please refresh.' }, 409, request, env);
+    throw err;
+  }
 }
 
 async function handleRiderDeliver(request, env) {
@@ -2356,74 +2526,101 @@ async function handleRiderDeliver(request, env) {
   const codCollected = Boolean(body.codCollected);
   if (!providedOtp) return json({ error: 'Customer Delivery OTP is required.' }, 400, request, env);
 
-  const [job, cOrd, rOrd, aOrd, riderProf] = await Promise.all([
-    fsGet(env, `riderJobs/${orderId}`),
-    fsGet(env, `customerOrders/${orderId}`),
-    fsGet(env, `restaurantOrders/${orderId}`),
-    fsGet(env, `adminOrders/${orderId}`),
-    fsGet(env, `riderProfiles/${uid}`)
-  ]);
-  if (!job || job.assignedRiderUid !== uid) return json({ error: 'Job not assigned to you.' }, 403, request, env);
-  if (job.orderStatus !== 'OUT_FOR_DELIVERY') return json({ error: 'Confirm pickup before marking delivered.' }, 400, request, env);
-
-  if (!cOrd || !cOrd.deliveryOtp) return json({ error: 'Customer Delivery OTP missing on order record. Contact support.' }, 409, request, env);
-  if (cOrd.deliveryOtpUsed === true) return json({ error: 'Delivery OTP has already been used.' }, 409, request, env);
-  if (cOrd.deliveryOtpExpiresAtMs && Date.now() > Number(cOrd.deliveryOtpExpiresAtMs)) {
-    return json({ error: 'Delivery OTP has expired. Contact Super Admin.' }, 400, request, env);
-  }
-  const attempts = Number(cOrd.deliveryOtpAttempts || 0);
-  if (attempts >= MAX_OTP_ATTEMPTS) return json({ error: 'Too many invalid Delivery OTP attempts. Contact Super Admin.' }, 429, request, env);
-
-  if (!timingSafeEqualStr(providedOtp, String(cOrd.deliveryOtp))) {
-    const nextAttempts = attempts + 1;
-    await fsBatchWrite(env, [
-      makePatchWrite(env, `customerOrders/${orderId}`, { deliveryOtpAttempts: nextAttempts, updatedAt: new Date().toISOString() })
+  const transaction = await fsBeginTransaction(env);
+  try {
+    const [jobDoc, cDoc, rOrd, aOrd, riderDoc] = await Promise.all([
+      fsGetRaw(env, `riderJobs/${orderId}`, transaction),
+      fsGetRaw(env, `customerOrders/${orderId}`, transaction),
+      fsGet(env, `restaurantOrders/${orderId}`, transaction),
+      fsGet(env, `adminOrders/${orderId}`, transaction),
+      fsGetRaw(env, `riderProfiles/${uid}`, transaction)
     ]);
-    const left = Math.max(0, MAX_OTP_ATTEMPTS - nextAttempts);
-    return json({ error: left > 0 ? `Invalid Customer Delivery OTP (${left} attempt(s) left).` : 'Too many invalid Delivery OTP attempts. Contact Super Admin.' }, left > 0 ? 400 : 429, request, env);
-  }
+    const job = jobDoc ? docToObj(jobDoc) : null;
+    const cOrd = cDoc ? docToObj(cDoc) : null;
+    const riderProf = riderDoc ? docToObj(riderDoc) : null;
 
-  if (job.amountToCollectPaise > 0 && !codCollected) {
-    return json({ error: 'Please confirm COD cash collected before completing delivery.' }, 400, request, env);
-  }
-
-  const nowIso = new Date().toISOString();
-  const payStatus = job.amountToCollectPaise > 0 ? 'COD_COLLECTED' : (cOrd.paymentStatus || 'PAID');
-  const riderPayPaise = Math.max(0, Math.round(Number(job.riderPayPaise ?? aOrd?.estimatedRiderPayPaise ?? 2500)));
-
-  const writes = [
-    makePatchWrite(env, `riderJobs/${orderId}`, { orderStatus: 'DELIVERED', codCollected, riderPayPaise, deliveredAt: nowIso, updatedAt: nowIso }),
-    makePatchWrite(env, `customerOrders/${orderId}`, {
-      orderStatus: 'DELIVERED', paymentStatus: payStatus, deliveryOtpUsed: true,
-      deliveryProofStatus: 'OTP_VERIFIED', deliveredAt: nowIso, updatedAt: nowIso
-    }),
-    makeDeleteWrite(env, `riderLocations/${orderId}`)
-  ];
-  if (rOrd) writes.push(makePatchWrite(env, `restaurantOrders/${orderId}`, { orderStatus: 'DELIVERED', updatedAt: nowIso }));
-  if (aOrd) writes.push(makePatchWrite(env, `adminOrders/${orderId}`, { orderStatus: 'DELIVERED', paymentStatus: payStatus, riderPayPaise, updatedAt: nowIso }));
-  if (riderProf) {
-    const nextHolding = Math.max(0, Math.round(Number(riderProf.codHoldingPaise || 0))) + (job.amountToCollectPaise > 0 ? job.amountToCollectPaise : 0);
-    writes.push(makePatchWrite(env, `riderProfiles/${uid}`, {
-      completedDeliveries: Number(riderProf.completedDeliveries || 0) + 1,
-      totalEarningsPaise: Math.max(0, Math.round(Number(riderProf.totalEarningsPaise || 0))) + riderPayPaise,
-      codHoldingPaise: nextHolding,
-      updatedAt: nowIso
-    }));
-    if (job.amountToCollectPaise > 0) {
-      const codId = generateSecureId('cod');
-      writes.push(makeUpdateWrite(env, `codLedger/${codId}`, {
-        entryId: codId, riderUid: uid, orderId, type: 'COD_COLLECTED',
-        amountPaise: job.amountToCollectPaise, balanceAfterPaise: nextHolding,
-        note: `Collected for Order #${orderId}`, createdAt: nowIso
-      }));
+    if (!job || job.assignedRiderUid !== uid) {
+      await fsRollback(env, transaction);
+      return json({ error: 'Job not assigned to you.' }, 403, request, env);
     }
-  }
-  if (cOrd.customerUid) {
-    writes.push(makeNotificationWrite(env, { targetUid: cOrd.customerUid, targetRole: 'customer', title: 'Order Delivered!', body: `Enjoy your meal from ${cOrd.restaurantName}! Rate your order anytime.`, orderId, type: 'order' }));
-  }
+    if (job.orderStatus !== 'OUT_FOR_DELIVERY') {
+      await fsRollback(env, transaction);
+      return json({ error: 'Confirm pickup before marking delivered.' }, 400, request, env);
+    }
+    if (!cOrd || !cOrd.deliveryOtp) {
+      await fsRollback(env, transaction);
+      return json({ error: 'Customer Delivery OTP missing on order record. Contact support.' }, 409, request, env);
+    }
+    if (cOrd.deliveryOtpUsed === true) {
+      await fsRollback(env, transaction);
+      return json({ error: 'Delivery OTP has already been used.' }, 409, request, env);
+    }
+    if (cOrd.deliveryOtpExpiresAtMs && Date.now() > Number(cOrd.deliveryOtpExpiresAtMs)) {
+      await fsRollback(env, transaction);
+      return json({ error: 'Delivery OTP has expired. Contact Super Admin.' }, 400, request, env);
+    }
+    const attempts = Number(cOrd.deliveryOtpAttempts || 0);
+    if (attempts >= MAX_OTP_ATTEMPTS) {
+      await fsRollback(env, transaction);
+      return json({ error: 'Too many invalid Delivery OTP attempts. Contact Super Admin.' }, 429, request, env);
+    }
 
-  await fsBatchWrite(env, writes.filter(Boolean));
-  return json({ ok: true, orderId, orderStatus: 'DELIVERED', paymentStatus: payStatus, riderPayPaise }, 200, request, env);
+    if (!timingSafeEqualStr(providedOtp, String(cOrd.deliveryOtp))) {
+      const nextAttempts = attempts + 1;
+      await fsBatchWrite(env, [
+        makePatchWrite(env, `customerOrders/${orderId}`, { deliveryOtpAttempts: nextAttempts, updatedAt: new Date().toISOString() }, { updateTime: cDoc.updateTime })
+      ], transaction);
+      const left = Math.max(0, MAX_OTP_ATTEMPTS - nextAttempts);
+      return json({ error: left > 0 ? `Invalid Customer Delivery OTP (${left} attempt(s) left).` : 'Too many invalid Delivery OTP attempts. Contact Super Admin.' }, left > 0 ? 400 : 429, request, env);
+    }
+
+    if (job.amountToCollectPaise > 0 && !codCollected) {
+      await fsRollback(env, transaction);
+      return json({ error: 'Please confirm COD cash collected before completing delivery.' }, 400, request, env);
+    }
+
+    const nowIso = new Date().toISOString();
+    const payStatus = job.amountToCollectPaise > 0 ? 'COD_COLLECTED' : (cOrd.paymentStatus || 'PAID');
+    const riderPayPaise = Math.max(0, Math.round(Number(job.riderPayPaise ?? aOrd?.estimatedRiderPayPaise ?? 2500)));
+
+    const writes = [
+      makePatchWrite(env, `riderJobs/${orderId}`, { orderStatus: 'DELIVERED', codCollected, riderPayPaise, deliveredAt: nowIso, updatedAt: nowIso }, { updateTime: jobDoc.updateTime }),
+      makePatchWrite(env, `customerOrders/${orderId}`, {
+        orderStatus: 'DELIVERED', paymentStatus: payStatus, deliveryOtpUsed: true,
+        deliveryProofStatus: 'OTP_VERIFIED', deliveredAt: nowIso, updatedAt: nowIso
+      }, { updateTime: cDoc.updateTime }),
+      makeDeleteWrite(env, `riderLocations/${orderId}`)
+    ];
+    if (rOrd) writes.push(makePatchWrite(env, `restaurantOrders/${orderId}`, { orderStatus: 'DELIVERED', updatedAt: nowIso }));
+    if (aOrd) writes.push(makePatchWrite(env, `adminOrders/${orderId}`, { orderStatus: 'DELIVERED', paymentStatus: payStatus, riderPayPaise, updatedAt: nowIso }));
+    if (riderProf) {
+      const nextHolding = Math.max(0, Math.round(Number(riderProf.codHoldingPaise || 0))) + (job.amountToCollectPaise > 0 ? job.amountToCollectPaise : 0);
+      writes.push(makePatchWrite(env, `riderProfiles/${uid}`, {
+        completedDeliveries: Number(riderProf.completedDeliveries || 0) + 1,
+        totalEarningsPaise: Math.max(0, Math.round(Number(riderProf.totalEarningsPaise || 0))) + riderPayPaise,
+        codHoldingPaise: nextHolding,
+        updatedAt: nowIso
+      }, { updateTime: riderDoc.updateTime }));
+      if (job.amountToCollectPaise > 0) {
+        const codId = generateSecureId('cod');
+        writes.push(makeUpdateWrite(env, `codLedger/${codId}`, {
+          entryId: codId, riderUid: uid, orderId, type: 'COD_COLLECTED',
+          amountPaise: job.amountToCollectPaise, balanceAfterPaise: nextHolding,
+          note: `Collected for Order #${orderId}`, createdAt: nowIso
+        }));
+      }
+    }
+    if (cOrd.customerUid) {
+      writes.push(makeNotificationWrite(env, { targetUid: cOrd.customerUid, targetRole: 'customer', title: 'Order Delivered!', body: `Enjoy your meal from ${cOrd.restaurantName}! Rate your order anytime.`, orderId, type: 'order' }));
+    }
+
+    await fsBatchWrite(env, writes.filter(Boolean), transaction);
+    return json({ ok: true, orderId, orderStatus: 'DELIVERED', paymentStatus: payStatus, riderPayPaise }, 200, request, env);
+  } catch (err) {
+    await fsRollback(env, transaction);
+    if (err.status === 409) return json({ error: 'Delivery already completed concurrently. Please refresh.' }, 409, request, env);
+    throw err;
+  }
 }
 
 async function handleRiderLocation(request, env) {
@@ -2508,7 +2705,7 @@ export default {
       }
       try {
         if (request.method === 'GET' && url.pathname === '/api/health') {
-          return json({ ok: true, version: '4.0.0', razorpayEnabled: isRazorpayConfigured(env) }, 200, request, env);
+          return json({ ok: true, version: '4.0.1-verified', razorpayEnabled: isRazorpayConfigured(env) }, 200, request, env);
         }
         if (request.method === 'GET' && url.pathname === '/api/payments/config') return await handlePaymentConfig(request, env);
         if (request.method === 'POST' && url.pathname === '/api/login') return await handleLogin(request, env);

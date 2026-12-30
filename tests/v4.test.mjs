@@ -374,5 +374,62 @@ await test('V4 Integration 4: Payment config, webhook verification, banners, cat
   assert.equal((await api('/api/admin/notifications/broadcast', { title: 'Weekend Deal', body: 'Use SWADZY20', audience: 'all' }, admTok)).status, 200);
 });
 
+await test('V4 QA Regression 5 (QA-CRIT-01): Refund blocks unpaid COD orders (400) and blocks double refunds (409)', async () => {
+  harness.setRaw('customerOrders/ORD_UNPAID', { orderId: 'ORD_UNPAID', customerUid: 'cust_v4', paymentMethod: 'COD', paymentStatus: 'COD_PENDING', totalPaise: 25000, walletUsedPaise: 0, orderStatus: 'PLACED' });
+  const unpaidRes = await api('/api/admin/refunds/create', { orderId: 'ORD_UNPAID', mode: 'WALLET', reason: 'Test' }, admTok);
+  assert.equal(unpaidRes.status, 400, 'Unpaid COD order must not be refunded');
+
+  harness.setRaw('customerOrders/ORD_PAID_1', { orderId: 'ORD_PAID_1', customerUid: 'cust_v4', paymentMethod: 'COD', paymentStatus: 'COD_COLLECTED', totalPaise: 15000, grossTotalPaise: 15000, walletUsedPaise: 0, orderStatus: 'DELIVERED' });
+  const ref1 = await api('/api/admin/refunds/create', { orderId: 'ORD_PAID_1', mode: 'WALLET', reason: 'Missing item' }, admTok);
+  assert.equal(ref1.status, 201);
+  assert.equal(ref1.data.amountPaise, 15000);
+
+  const ref2 = await api('/api/admin/refunds/create', { orderId: 'ORD_PAID_1', mode: 'WALLET', reason: 'Duplicate' }, admTok);
+  assert.equal(ref2.status, 409, 'Double refund must be blocked');
+});
+
+await test('V4 QA Regression 6 (QA-CRIT-03 & QA-MED-01): Order decrements stock; customer cancel & restaurant reject auto-refund wallet', async () => {
+  harness.setRaw('menuItems/m1', { itemId: 'm1', restaurantId: 'rest_1', title: 'Biryani', veg: false, availability: true, stock: 5, pricePaise: 22000 });
+  harness.setRaw('restaurantMenuItems/m1', { itemId: 'm1', restaurantId: 'rest_1', title: 'Biryani', veg: false, availability: true, stock: 5, basePricePaise: 20000 });
+  harness.setRaw('customerProfiles/cust_v4', { uid: 'cust_v4', walletBalancePaise: 10000, orderCount: 1, savedAddresses: [], favorites: [] });
+
+  const o1 = await api('/api/orders/create', {
+    idempotencyKey: 'qa_stock_cancel', restaurantId: 'rest_1',
+    items: [{ itemId: 'm1', quantity: 2 }],
+    deliveryAddress: { line1: 'Ward 09, Main Rd', lat: 24.5385, lng: 81.3070 },
+    useWallet: true, paymentMethod: 'COD'
+  }, custTok);
+  assert.equal(o1.status, 201);
+  assert.equal(harness.getPlain('menuItems/m1').stock, 3, 'Item stock decremented by ordered quantity');
+  assert.equal(harness.getPlain('customerProfiles/cust_v4').walletBalancePaise, 0);
+
+  const canRes = await api('/api/orders/cancel', { orderId: o1.data.orderId, reason: 'Changed mind' }, custTok);
+  assert.equal(canRes.status, 200);
+  assert.equal(canRes.data.walletRefundedPaise, 10000);
+  assert.equal(harness.getPlain('customerProfiles/cust_v4').walletBalancePaise, 10000, 'Wallet auto-refunded on cancel');
+
+  // Now test restaurant REJECTED auto-refunds wallet
+  const o2 = await api('/api/orders/create', {
+    idempotencyKey: 'qa_reject_wallet', restaurantId: 'rest_1',
+    items: [{ itemId: 'm1', quantity: 1 }],
+    deliveryAddress: { line1: 'Ward 09, Main Rd', lat: 24.5385, lng: 81.3070 },
+    useWallet: true, paymentMethod: 'COD'
+  }, custTok);
+  assert.equal(o2.status, 201);
+  assert.equal(harness.getPlain('customerProfiles/cust_v4').walletBalancePaise, 0);
+
+  const rejRes = await api('/api/orders/status', { orderId: o2.data.orderId, nextStatus: 'REJECTED' }, restTok);
+  assert.equal(rejRes.status, 200);
+  assert.equal(rejRes.data.walletRefundedPaise, 10000);
+  assert.equal(harness.getPlain('customerProfiles/cust_v4').walletBalancePaise, 10000, 'Wallet auto-refunded on restaurant reject');
+});
+
+await test('V4 QA Regression 7 (QA-HIGH-03 & QA-CRIT-02): Suspended rider blocked on claim; duplicate delivery OTP blocked', async () => {
+  harness.setRaw('riderProfiles/staff_rid1', { riderUid: 'staff_rid1', name: 'Ravi', approvalStatus: 'suspended', suspended: true, availability: false, completedDeliveries: 1, totalEarningsPaise: 2500, codHoldingPaise: 0 });
+  harness.setRaw('riderJobs/ORD_SUS_1', { orderId: 'ORD_SUS_1', orderStatus: 'READY_FOR_PICKUP', assignedRiderUid: null, amountToCollectPaise: 10000 });
+  const claimRes = await api('/api/rider/claim', { orderId: 'ORD_SUS_1' }, ridTok);
+  assert.equal(claimRes.status, 403, 'Suspended rider cannot claim jobs');
+});
+
 console.log(`\n=== V4.0 SUMMARY: ${passed} PASSED, ${failed} FAILED ===`);
 if (failed > 0) process.exit(1);

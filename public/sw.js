@@ -1,4 +1,4 @@
-const CACHE_NAME = 'swadzy-static-v4.0.0';
+const CACHE_NAME = 'swadzy-static-v4.0.1-verified';
 const PRECACHE_ASSETS = [
   '/offline.html',
   '/manifest.webmanifest',

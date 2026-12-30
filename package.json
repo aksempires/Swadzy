@@ -1,6 +1,6 @@
 {
   "name": "swadzy-food-delivery",
-  "version": "4.0.0",
+  "version": "4.0.1",
   "private": true,
   "type": "module",
   "description": "Swadzy V4.0 \u2014 Premium Food Delivery Platform (Cloudflare Worker + Firebase PWA)",

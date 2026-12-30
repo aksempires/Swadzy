@@ -46,6 +46,56 @@ let checkoutIdempotencyKey = null;
 let ordersRenderSeq = 0;
 let pendingBackgroundRender = false;
 let lastNotifIdSeen = null;
+let syncedProfileAddressUid = null;
+
+function loadRazorpaySdk() {
+  return new Promise((resolve, reject) => {
+    if (window.Razorpay) return resolve(window.Razorpay);
+    const s = document.createElement('script');
+    s.src = 'https://checkout.razorpay.com/v1/checkout.js';
+    s.async = true;
+    s.onload = () => window.Razorpay ? resolve(window.Razorpay) : reject(new Error('Razorpay SDK unavailable.'));
+    s.onerror = () => reject(new Error('Failed to load Razorpay Checkout SDK.'));
+    document.head.appendChild(s);
+  });
+}
+
+async function launchRazorpayCheckout(orderId, customer) {
+  const rzpData = await workerApi('/api/payments/razorpay/create-order', { orderId });
+  const RazorpayCtor = await loadRazorpaySdk();
+  return new Promise((resolve, reject) => {
+    const rzp = new RazorpayCtor({
+      key: rzpData.keyId,
+      amount: rzpData.amountPaise,
+      currency: rzpData.currency || 'INR',
+      name: 'Swadzy – Food Delivery',
+      description: `Order #${orderId}`,
+      order_id: rzpData.razorpayOrderId,
+      prefill: { name: customer?.displayName || '', email: customer?.email || '' },
+      theme: { color: '#F25222' },
+      handler: async (resp) => {
+        try {
+          const verified = await workerApi('/api/payments/razorpay/verify', {
+            orderId,
+            razorpay_order_id: resp.razorpay_order_id,
+            razorpay_payment_id: resp.razorpay_payment_id,
+            razorpay_signature: resp.razorpay_signature
+          });
+          resolve(verified);
+        } catch (err) {
+          reject(err);
+        }
+      },
+      modal: {
+        ondismiss: () => reject(new Error('Payment cancelled before completion. Order remains pending.'))
+      }
+    });
+    rzp.on('payment.failed', (resp) => {
+      reject(new Error(resp?.error?.description || 'Online payment failed.'));
+    });
+    rzp.open();
+  });
+}
 
 function persistCart() { saveJsonLS(CART_STORAGE_KEY, cart); }
 function getActiveFavorites() {
@@ -467,7 +517,8 @@ function renderRestaurantMenu(root) {
           <div style="color:var(--text-secondary);font-size:0.9rem">${escapeHtml((rest.cuisines || []).join(' • '))} • ${escapeHtml(rest.address)}${rest.phone ? ` • 📞 ${escapeHtml(rest.phone)}` : ''}</div>
           <div style="font-size:0.84rem;margin-top:6px">Min Order: <strong>${formatINR(rest.minimumOrderPaise)}</strong> • Delivery: <strong>${formatINR(rest.deliveryFeePaise)}</strong> • Radius: ${escapeHtml(rest.deliveryRadiusKm || 10)} km • Hours: ${escapeHtml(rest.openingHours)}</div>
         </div>
-        <div style="display:flex;gap:8px;align-items:center">
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+          <span class="badge ${rest.isOpen ? 'badge-success' : 'badge-danger'}">${rest.isOpen ? 'Open Now' : 'Currently Closed'}</span>
           <span class="badge badge-success">&#9733; ${escapeHtml(rest.ratingAvg || '4.5')} (${rest.ratingCount || 0})</span>
           <label style="font-size:0.85rem;font-weight:600;cursor:pointer"><input type="checkbox" id="veg-toggle" ${vegOnly ? 'checked' : ''}/> Veg Only</label>
         </div>
@@ -493,9 +544,11 @@ function renderRestaurantMenu(root) {
               </div>
             </div>
             <div>
-              ${it.availability && (it.stock === undefined || it.stock > 0)
-                ? `<button class="btn btn-sm btn-primary" data-add="${escapeHtml(it.itemId)}">Add +</button>`
-                : `<span class="badge badge-danger">Out of Stock</span>`}
+              ${!rest.isOpen
+                ? `<span class="badge badge-danger">Closed</span>`
+                : (it.availability && (it.stock === undefined || it.stock > 0)
+                  ? `<button class="btn btn-sm btn-primary" data-add="${escapeHtml(it.itemId)}">Add +</button>`
+                  : `<span class="badge badge-danger">Out of Stock</span>`)}
             </div>
           </div>`;
         }).join('')}
@@ -684,8 +737,12 @@ function renderCart(root) {
       const res = SwadzyAPI.isLive
         ? await workerApi('/api/orders/create', payload)
         : await SwadzyAPI.createOrder({ ...payload, customerUid: currentUser.uid, customerName: currentUser.displayName });
+      if (SwadzyAPI.isLive && res.paymentMethod === 'RAZORPAY' && Number(res.totalPaise || 0) > 0) {
+        submitBtn.textContent = 'Opening Razorpay...';
+        await launchRazorpayCheckout(res.orderId, currentUser);
+      }
       cart = []; appliedCoupon = null; useWallet = false; persistCart(); resetCheckoutIdempotencyKey();
-      showToast(`Order #${res.orderId} placed! Total: ${formatINR(res.totalPaise)}`, 'success');
+      showToast(`Order #${res.orderId} confirmed! Total: ${formatINR(res.totalPaise)}`, 'success');
       activeTab = 'orders'; syncNav(); render(true);
     } catch (err) {
       showToast(err.message || 'Failed to place order', 'error');
@@ -887,6 +944,11 @@ subscribeAuthState((u) => {
 let _custRQ = false;
 SwadzyAPI.subscribeAll((st) => {
   appState = st;
+  if (st.customerProfile?.uid && syncedProfileAddressUid !== st.customerProfile.uid && Array.isArray(st.customerProfile.savedAddresses) && st.customerProfile.savedAddresses.length) {
+    syncedProfileAddressUid = st.customerProfile.uid;
+    selectedAddressId = st.customerProfile.savedAddresses[0].id;
+    deliveryAddress = { ...st.customerProfile.savedAddresses[0], locationConsent: deliveryAddress.locationConsent };
+  }
   const newest = (st.notifications || [])[0];
   if (newest && !newest.read && newest.notifId !== lastNotifIdSeen) {
     if (lastNotifIdSeen !== null) triggerLocalBrowserNotification(newest.title, newest.body);

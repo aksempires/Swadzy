@@ -31,6 +31,7 @@ export async function workerApi(path, body = {}) {
 }
 
 export async function getVerifiedStaffSession(expectedRole) {
+  const allowed = Array.isArray(expectedRole) ? expectedRole : [expectedRole];
   const fb = await getFirebaseServices();
   if (!fb) return { session: null, mismatchRole: null };
   return new Promise((resolve) => {
@@ -38,10 +39,9 @@ export async function getVerifiedStaffSession(expectedRole) {
       unsub();
       if (!user) return resolve({ session: null, mismatchRole: null });
       try {
-        // Fast cached token read first; only force-refresh if role claim is absent
         let tk = await user.getIdTokenResult(false);
         if (!tk.claims.role) tk = await user.getIdTokenResult(true);
-        if (tk.claims.role !== expectedRole) {
+        if (!allowed.includes(tk.claims.role)) {
           return resolve({ session: null, mismatchRole: tk.claims.role || 'customer', mismatchEmail: user.email || '' });
         }
         resolve({ session: { uid: user.uid, email: user.email || '', claims: tk.claims, role: tk.claims.role }, mismatchRole: null });

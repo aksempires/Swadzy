@@ -161,11 +161,7 @@ async function startSession(sess) {
 }
 
 (async function boot() {
-  // Support both restaurant owner and dedicated kitchen staff sessions
-  let res = await getVerifiedStaffSession('kitchen');
-  if (!res.session && res.mismatchRole === 'restaurant') {
-    res = await getVerifiedStaffSession('restaurant');
-  }
+  const res = await getVerifiedStaffSession(['kitchen', 'restaurant']);
   if (res.session) await startSession(res.session);
   else render(res.mismatchRole ? { mismatchRole: res.mismatchRole, mismatchEmail: res.mismatchEmail } : null);
 })();
