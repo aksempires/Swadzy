@@ -1,4 +1,4 @@
-const CACHE_NAME = 'swadzy-static-v3.5.2';
+const CACHE_NAME = 'swadzy-static-v4.0.0';
 const PRECACHE_ASSETS = [
   '/offline.html',
   '/manifest.webmanifest',
@@ -24,7 +24,6 @@ self.addEventListener('fetch', (e) => {
   if (u.pathname.startsWith('/api/')) return;
   if (/googleapis|firebaseio|gstatic|cloudfunctions|razorpay/.test(u.hostname)) return;
 
-  // Network-first for HTML/JS/CSS so updates appear immediately without hard-refresh
   if (e.request.mode === 'navigate' || /\.(js|css|html)$/i.test(u.pathname)) {
     e.respondWith(
       fetch(e.request)
@@ -40,7 +39,6 @@ self.addEventListener('fetch', (e) => {
     return;
   }
 
-  // Cache-first for static images/icons
   e.respondWith(
     caches.match(e.request).then((c) => c || fetch(e.request).then((r) => {
       if (r && r.status === 200 && r.type === 'basic') {

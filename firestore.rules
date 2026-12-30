@@ -19,7 +19,7 @@ service cloud.firestore {
     }
 
     function isRestaurantOwner(restId) {
-      return validStaffSession('restaurant')
+      return (validStaffSession('restaurant') || validStaffSession('kitchen'))
         && request.auth.token.restaurantId == restId;
     }
 
@@ -27,84 +27,139 @@ service cloud.firestore {
       return validStaffSession('rider');
     }
 
-    match /staff_credentials/{docId} {
-      allow read, write: if false;
-    }
-
-    match /login_rate_limits/{docId} {
-      allow read, write: if false;
-    }
+    // Internal sensitive collections — strictly Worker Service Account only
+    match /staff_credentials/{docId} { allow read, write: if false; }
+    match /login_rate_limits/{docId} { allow read, write: if false; }
+    match /order_idempotency/{docId} { allow read, write: if false; }
 
     match /staff_sessions/{uid} {
       allow read: if isSignedIn() && request.auth.uid == uid;
       allow write: if false;
     }
 
+    // Public catalogs & settings (writes strictly via Worker or SuperAdmin)
     match /platformSettings/{docId} {
       allow read: if true;
       allow write: if isSuperAdmin();
     }
-
     match /banners/{docId} {
       allow read: if true;
       allow write: if isSuperAdmin();
     }
-
+    match /categories/{docId} {
+      allow read: if true;
+      allow write: if isSuperAdmin();
+    }
+    match /serviceZones/{docId} {
+      allow read: if true;
+      allow write: if isSuperAdmin();
+    }
     match /coupons/{docId} {
       allow read: if true;
       allow write: if isSuperAdmin();
     }
-
-    match /reviews/{docId} {
-      allow read: if true;
-      allow create: if isSignedIn() && request.resource.data.customerUid == request.auth.uid;
-      allow update, delete: if isSuperAdmin();
-    }
-
-    match /supportTickets/{docId} {
-      allow read: if isSuperAdmin() || (isSignedIn() && resource.data.userUid == request.auth.uid);
-      allow create: if isSignedIn() && request.resource.data.userUid == request.auth.uid;
-      allow update, delete: if isSuperAdmin();
-    }
-
     match /restaurants/{restId} {
       allow read: if true;
       allow write: if false;
     }
-
     match /menuItems/{itemId} {
       allow read: if true;
       allow write: if false;
     }
+    match /reviews/{docId} {
+      allow read: if true;
+      allow write: if false;
+    }
 
+    // Customer profiles, wallet ledger, notifications, payments, refunds
+    match /customerProfiles/{uid} {
+      allow read: if isSuperAdmin() || (isSignedIn() && request.auth.uid == uid);
+      allow write: if false;
+    }
+    match /walletLedger/{entryId} {
+      allow read: if isSuperAdmin() || (isSignedIn() && resource.data.customerUid == request.auth.uid);
+      allow write: if false;
+    }
+    match /notifications/{notifId} {
+      allow read: if isSuperAdmin() || (isSignedIn() && resource.data.targetUid == request.auth.uid);
+      allow write: if false;
+    }
+    match /payments/{paymentId} {
+      allow read: if isSuperAdmin() || (isSignedIn() && resource.data.customerUid == request.auth.uid);
+      allow write: if false;
+    }
+    match /refunds/{refundId} {
+      allow read: if isSuperAdmin() || (isSignedIn() && resource.data.customerUid == request.auth.uid);
+      allow write: if false;
+    }
+
+    // Restaurant private menu, staff, settlements & orders
     match /restaurantMenuItems/{itemId} {
       allow read: if isSuperAdmin() || isRestaurantOwner(resource.data.restaurantId);
       allow write: if false;
     }
-
-    match /customerOrders/{orderId} {
-      allow read: if isSignedIn() && (resource.data.customerUid == request.auth.uid || isSuperAdmin());
+    match /restaurantStaff/{staffUid} {
+      allow read: if isSuperAdmin() || isRestaurantOwner(resource.data.restaurantId);
       allow write: if false;
     }
-
-    match /restaurantOrders/{orderId} {
+    match /settlements/{settlementId} {
       allow read: if isSuperAdmin() || isRestaurantOwner(resource.data.restaurantId);
       allow write: if false;
     }
 
+    // Role-partitioned orders & rider tracking
+    match /customerOrders/{orderId} {
+      allow read: if isSignedIn() && (resource.data.customerUid == request.auth.uid || isSuperAdmin());
+      allow write: if false;
+    }
+    match /restaurantOrders/{orderId} {
+      allow read: if isSuperAdmin() || isRestaurantOwner(resource.data.restaurantId);
+      allow write: if false;
+    }
     match /riderJobs/{orderId} {
       allow read: if isSuperAdmin() || (isRider() && (resource.data.assignedRiderUid == null || resource.data.assignedRiderUid == request.auth.uid));
       allow write: if false;
     }
+    match /riderLocations/{orderId} {
+      allow read: if isSuperAdmin()
+        || (isSignedIn() && resource.data.customerUid == request.auth.uid)
+        || (isRider() && resource.data.riderUid == request.auth.uid);
+      allow write: if false;
+    }
+    match /riderProfiles/{riderUid} {
+      allow read: if isSuperAdmin() || (isRider() && request.auth.uid == riderUid);
+      allow write: if false;
+    }
+    match /codLedger/{entryId} {
+      allow read: if isSuperAdmin() || (isRider() && resource.data.riderUid == request.auth.uid);
+      allow write: if false;
+    }
 
+    // Admin, Support & Security Audit
     match /adminOrders/{orderId} {
       allow read: if isSuperAdmin();
       allow write: if false;
     }
-
-    match /riderProfiles/{riderUid} {
-      allow read: if isSuperAdmin() || (isRider() && request.auth.uid == riderUid);
+    match /auditLogs/{docId} {
+      allow read: if isSuperAdmin();
       allow write: if false;
+    }
+    match /loginHistory/{docId} {
+      allow read: if isSuperAdmin();
+      allow write: if false;
+    }
+    match /supportTickets/{docId} {
+      allow read: if isSuperAdmin() || (isSignedIn() && resource.data.userUid == request.auth.uid);
+      allow create: if isSignedIn()
+        && request.resource.data.userUid == request.auth.uid
+        && request.resource.data.status == 'open'
+        && request.resource.data.subject is string
+        && request.resource.data.subject.size() >= 2
+        && request.resource.data.subject.size() <= 150
+        && request.resource.data.message is string
+        && request.resource.data.message.size() >= 3
+        && request.resource.data.message.size() <= 1500;
+      allow update, delete: if isSuperAdmin();
     }
 
     match /{document=**} {

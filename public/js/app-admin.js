@@ -1,23 +1,38 @@
 import { getFirebaseServices } from './firebase-client.js';
 import { getVerifiedStaffSession, renderStaffLoginCard, workerApi, staffLogout } from './staff-auth.js';
+import { normalizeCoupon } from './api-service.js';
 import { STATUS_LABELS, statusBadgeClass } from './state-machine.js';
-import { escapeHtml, formatINR, showToast, registerServiceWorker } from './ui-utils.js';
+import { escapeHtml, formatINR, formatTimeAgo, showToast, confirmDialog, exportRowsToCsv, registerServiceWorker } from './ui-utils.js';
 
 registerServiceWorker();
 
 let session = null;
 let restaurants = [];
 let riders = [];
+let customers = [];
 let adminOrders = [];
 let coupons = [];
+let banners = [];
+let categories = [];
+let zones = [];
+let settlements = [];
+let refunds = [];
+let platformSettings = {
+  brandName: 'Swadzy – Food Delivery', taxBps: 500, platformFeePaise: 500,
+  defaultCommissionBps: 1500, baseDeliveryFeePaise: 2500, deliveryBaseKm: 3, deliveryPerKmPaise: 0,
+  peakHourEnabled: false, peakHourChargePaise: 0, autoAssignRider: false,
+  riderBasePayPaise: 2000, riderPerKmPayPaise: 500, supportPhone: '', supportEmail: ''
+};
+let auditLogs = [];
+let loginHistory = [];
+let supportTickets = [];
 let activeTab = 'overview';
 let unsubs = [];
 let renderQueued = false;
 let listenError = '';
 
-function scheduleRender() {
-  if ((activeTab === 'restaurants' || activeTab === 'riders' || activeTab === 'coupons') &&
-      document.activeElement?.closest('form')) return;
+function scheduleRender(force = false) {
+  if (!force && document.activeElement?.closest('form')) return;
   if (renderQueued) return;
   renderQueued = true;
   requestAnimationFrame(() => { renderQueued = false; render(); });
@@ -37,7 +52,7 @@ function renderHeader() {
   hdr.innerHTML = `<button class="btn btn-sm btn-outline" id="btn-adm-logout">Logout</button>`;
   hdr.querySelector('#btn-adm-logout').addEventListener('click', () => {
     clearUnsubs();
-    staffLogout(() => { session = null; restaurants = []; riders = []; adminOrders = []; renderHeader(); render(); });
+    staffLogout(() => { session = null; restaurants = []; riders = []; customers = []; adminOrders = []; renderHeader(); render(); });
   });
 }
 
@@ -47,7 +62,7 @@ function render(mismatchInfo = null) {
   if (!session) {
     renderStaffLoginCard(
       root,
-      'Swadzy Super Admin Login',
+      'Swadzy Super Admin V4.0 Login',
       'Sign in with your Super Admin credentials stored in Worker Secrets.',
       (newSess) => {
         if (newSess.role !== 'superadmin') {
@@ -62,70 +77,84 @@ function render(mismatchInfo = null) {
     return;
   }
 
-  const totalMargin = adminOrders.reduce((s, o) => s + Number(o.marginPaise || 0), 0);
-  const gmv = adminOrders.reduce((s, o) => s + Number(o.totalPaise || 0), 0);
   const errBanner = listenError ? `<div class="card" style="background:var(--danger-bg);color:var(--danger);margin-bottom:12px">${escapeHtml(listenError)}</div>` : '';
+  const gmv = adminOrders.reduce((s, o) => s + Number(o.grossTotalPaise ?? o.totalPaise ?? 0), 0);
+  const platformRev = adminOrders.filter((o) => o.orderStatus !== 'CANCELLED' && o.orderStatus !== 'REJECTED')
+    .reduce((s, o) => s + Number(o.platformRevenuePaise ?? (Number(o.marginPaise || 0) + Number(o.commissionPaise || 0) + Number(o.platformFeePaise || 0))), 0);
+  const pendingOrders = adminOrders.filter((o) => !['DELIVERED', 'CANCELLED', 'REJECTED'].includes(o.orderStatus)).length;
+  const completedOrders = adminOrders.filter((o) => o.orderStatus === 'DELIVERED').length;
+  const cancelledOrders = adminOrders.filter((o) => ['CANCELLED', 'REJECTED'].includes(o.orderStatus)).length;
+  const readyCount = adminOrders.filter((o) => o.orderStatus === 'READY_FOR_PICKUP').length;
 
   if (activeTab === 'overview') {
-    const readyCount = adminOrders.filter((o) => o.orderStatus === 'READY_FOR_PICKUP').length;
     root.innerHTML = `
       ${errBanner}
       <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:14px">
-        <h2 style="margin:0">Super Admin Overview</h2>
+        <h2 style="margin:0">Business Overview</h2>
         <button class="btn btn-sm btn-secondary" id="btn-sync-jobs">Sync Missing Rider Jobs (${readyCount})</button>
       </div>
-      <div class="grid-4" style="margin-bottom:18px">
-        <div class="kpi-card"><div class="kpi-label">Orders</div><div class="kpi-value">${adminOrders.length}</div></div>
-        <div class="kpi-card"><div class="kpi-label">GMV</div><div class="kpi-value">${formatINR(gmv)}</div></div>
-        <div class="kpi-card"><div class="kpi-label">Total Markup Margin</div><div class="kpi-value">${formatINR(totalMargin)}</div></div>
-        <div class="kpi-card"><div class="kpi-label">Restaurants / Riders</div><div class="kpi-value">${restaurants.length} / ${riders.length}</div></div>
+      <div class="grid-4" style="margin-bottom:14px">
+        <div class="kpi-card"><div class="kpi-label">Total Orders</div><div class="kpi-value">${adminOrders.length}</div></div>
+        <div class="kpi-card"><div class="kpi-label">Total Sales (GMV)</div><div class="kpi-value">${formatINR(gmv)}</div></div>
+        <div class="kpi-card"><div class="kpi-label">Platform Revenue</div><div class="kpi-value">${formatINR(platformRev)}</div></div>
+        <div class="kpi-card"><div class="kpi-label">Pending / Completed / Cancelled</div><div class="kpi-value" style="font-size:1.15rem">${pendingOrders} / ${completedOrders} / ${cancelledOrders}</div></div>
+      </div>
+      <div class="grid-4">
+        <div class="kpi-card"><div class="kpi-label">Restaurants</div><div class="kpi-value">${restaurants.length}</div></div>
+        <div class="kpi-card"><div class="kpi-label">Customers</div><div class="kpi-value">${customers.length}</div></div>
+        <div class="kpi-card"><div class="kpi-label">Riders</div><div class="kpi-value">${riders.length}</div></div>
+        <div class="kpi-card"><div class="kpi-label">Open Support Tickets</div><div class="kpi-value">${supportTickets.filter((t) => t.status !== 'resolved').length}</div></div>
       </div>`;
     root.querySelector('#btn-sync-jobs').addEventListener('click', async (e) => {
       const btn = e.currentTarget; btn.disabled = true; btn.textContent = 'Syncing...';
-      try {
-        const res = await workerApi('/api/admin/sync-rider-jobs', {});
-        showToast(`Synced ${res.syncedCount} rider job(s)!`, 'success');
-      } catch (err) { showToast(err.message, 'error'); }
+      try { const res = await workerApi('/api/admin/sync-rider-jobs', {}); showToast(`Synced ${res.syncedCount} rider job(s)!`, 'success'); }
+      catch (err) { showToast(err.message, 'error'); }
       finally { btn.disabled = false; btn.textContent = `Sync Missing Rider Jobs (${readyCount})`; }
     });
   } else if (activeTab === 'restaurants') {
     root.innerHTML = `
       ${errBanner}
-      <h2 style="margin-top:0">Restaurants (${restaurants.length})</h2>
+      <h2 style="margin-top:0">Restaurants &amp; Partner Controls (${restaurants.length})</h2>
       <form class="card" id="adm-rest-form" style="margin-bottom:16px">
-        <h3 style="margin-top:0">Add Restaurant (With Dedicated Login &amp; 10% Hidden Markup)</h3>
-        <div class="grid-2">
+        <h3 style="margin-top:0">Onboard New Restaurant</h3>
+        <div class="grid-3">
           <div class="form-group"><label>Restaurant Name *</label><input class="input" name="name" required /></div>
           <div class="form-group"><label>Address *</label><input class="input" name="address" required /></div>
+          <div class="form-group"><label>Cuisines *</label><input class="input" name="cuisines" required placeholder="North Indian, Pizza" /></div>
         </div>
-        <div class="grid-2">
-          <div class="form-group"><label>Login Email (Unique) *</label><input class="input" name="email" type="email" required placeholder="dhaba@swadzy.in" /></div>
-          <div class="form-group"><label>Login Password (min 8 chars) *</label><input class="input" name="password" type="password" minlength="8" required /></div>
+        <div class="grid-3">
+          <div class="form-group"><label>Login Email *</label><input class="input" name="email" type="email" required /></div>
+          <div class="form-group"><label>Password (8+ chars) *</label><input class="input" name="password" type="password" minlength="8" required /></div>
+          <div class="form-group"><label>Phone</label><input class="input" name="phone" /></div>
         </div>
-        <div class="grid-2">
-          <div class="form-group"><label>Cuisines *</label><input class="input" name="cuisines" required placeholder="North Indian, Thali" /></div>
-          <div class="form-group"><label>Phone</label><input class="input" name="phone" placeholder="+91-..." /></div>
+        <div class="grid-4">
+          <div class="form-group"><label>City</label><input class="input" name="city" value="Govindgarh" /></div>
+          <div class="form-group"><label>Commission (%)</label><input class="input" name="commissionPct" type="number" step="0.5" value="15" /></div>
+          <div class="form-group"><label>Markup (%)</label><input class="input" name="markupPct" type="number" step="0.5" value="10" /></div>
+          <div class="form-group"><label>Radius (km)</label><input class="input" name="deliveryRadiusKm" type="number" value="10" /></div>
         </div>
         <button class="btn btn-primary" type="submit" id="btn-add-r">+ Create Restaurant &amp; Login</button>
       </form>
       <div class="card" style="margin-bottom:16px">
-        <h3 style="margin-top:0">Reset Staff Password / Disable Account</h3>
+        <h3 style="margin-top:0">Staff Password Reset / Disable Account</h3>
         <form id="adm-reset-form" style="display:flex;gap:8px;flex-wrap:wrap">
           <input class="input" name="email" type="email" required placeholder="Staff email" style="flex:1;min-width:180px" />
           <input class="input" name="newPassword" type="password" minlength="8" placeholder="New password (optional)" style="flex:1;min-width:180px" />
           <select class="select" name="disabled" style="width:auto"><option value="false">Keep Active</option><option value="true">Disable Account</option></select>
-          <button class="btn btn-secondary" type="submit">Update &amp; Revoke Old Sessions</button>
+          <button class="btn btn-secondary" type="submit">Update &amp; Revoke Sessions</button>
         </form>
       </div>
-      <div class="table-wrap card"><table class="data-table"><thead><tr><th>Restaurant</th><th>Email</th><th>Markup</th><th>Status</th><th>Actions</th></tr></thead><tbody>
+      <div class="table-wrap card"><table class="data-table"><thead><tr><th>Restaurant</th><th>Comm / Markup</th><th>Approval</th><th>Status</th><th>Actions</th></tr></thead><tbody>
         ${restaurants.map((r) => `<tr>
-          <td><strong>${escapeHtml(r.name)}</strong><br/><span style="font-size:0.78rem;color:var(--text-secondary)">${escapeHtml(r.address)}</span></td>
-          <td>${escapeHtml(r.loginEmail || '-')}</td>
-          <td>${r.markupEnabled ? '10% ON' : '0%'}</td>
+          <td><strong>${escapeHtml(r.name)}</strong> ${r.featured ? '<span class="badge badge-warning">Featured</span>' : ''}<br/><span style="font-size:0.78rem;color:var(--text-secondary)">${escapeHtml(r.loginEmail || '-')} • ${escapeHtml(r.city || '')}</span></td>
+          <td>${((r.commissionBps ?? 1500) / 100).toFixed(1)}% / ${r.markupEnabled ? `${((r.markupBps ?? 1000) / 100).toFixed(1)}%` : '0%'}</td>
+          <td><span class="badge ${r.suspended ? 'badge-danger' : 'badge-success'}">${r.suspended ? 'Suspended' : escapeHtml(r.approvalStatus || 'approved')}</span></td>
           <td><span class="badge ${r.isOpen ? 'badge-success' : 'badge-danger'}">${r.isOpen ? 'Open' : 'Closed'}</span></td>
           <td style="display:flex;gap:6px;flex-wrap:wrap">
             <button class="btn btn-sm btn-outline" data-rtog="${escapeHtml(r.restaurantId)}" data-open="${r.isOpen ? '0' : '1'}">${r.isOpen ? 'Close' : 'Open'}</button>
-            <button class="btn btn-sm btn-secondary" data-rmark="${escapeHtml(r.restaurantId)}" data-mk="${r.markupEnabled ? '0' : '1'}">${r.markupEnabled ? '0% Markup' : '10% ON'}</button>
+            <button class="btn btn-sm btn-secondary" data-rmark="${escapeHtml(r.restaurantId)}" data-mk="${r.markupEnabled ? '0' : '1'}">${r.markupEnabled ? '0% Mk' : '10% Mk'}</button>
+            <button class="btn btn-sm btn-outline" data-rfeat="${escapeHtml(r.restaurantId)}" data-f="${r.featured ? '0' : '1'}">${r.featured ? 'Unfeature' : 'Feature'}</button>
+            <button class="btn btn-sm ${r.suspended ? 'btn-success' : 'btn-danger'}" data-rsus="${escapeHtml(r.restaurantId)}" data-s="${r.suspended ? '0' : '1'}">${r.suspended ? 'Reactivate' : 'Suspend'}</button>
           </td>
         </tr>`).join('')}
       </tbody></table></div>`;
@@ -136,116 +165,403 @@ function render(mismatchInfo = null) {
       try {
         await workerApi('/api/admin/restaurants', {
           name: f.name.value, address: f.address.value, email: f.email.value, password: f.password.value,
-          cuisines: f.cuisines.value, phone: f.phone.value
+          cuisines: f.cuisines.value, phone: f.phone.value, city: f.city.value,
+          commissionBps: Math.round(Number(f.commissionPct.value || 15) * 100),
+          markupBps: Math.round(Number(f.markupPct.value || 10) * 100),
+          deliveryRadiusKm: Number(f.deliveryRadiusKm.value || 10)
         });
-        f.reset(); showToast('Restaurant & login created!', 'success');
+        f.reset(); showToast('Restaurant created!', 'success');
       } catch (err) { showToast(err.message, 'error'); }
       finally { btn.disabled = false; btn.textContent = '+ Create Restaurant & Login'; }
     });
     root.querySelector('#adm-reset-form').addEventListener('submit', async (e) => {
       e.preventDefault(); const f = e.target;
+      if (!(await confirmDialog('Update Staff Credentials?', `Revoke active sessions for ${f.email.value}?`, 'Confirm Update'))) return;
       try {
-        await workerApi('/api/admin/staff/reset', {
-          email: f.email.value, newPassword: f.newPassword.value || undefined, disabled: f.disabled.value === 'true'
-        });
-        f.reset(); showToast('Password/status updated & old sessions revoked!', 'success');
+        await workerApi('/api/admin/staff/reset', { email: f.email.value, newPassword: f.newPassword.value || undefined, disabled: f.disabled.value === 'true' });
+        f.reset(); showToast('Updated & old sessions revoked!', 'success');
       } catch (err) { showToast(err.message, 'error'); }
     });
     root.querySelectorAll('[data-rtog]').forEach((b) => b.addEventListener('click', async () => {
-      b.disabled = true;
-      try {
-        await workerApi('/api/admin/restaurant/toggle', { restaurantId: b.dataset.rtog, isOpen: b.dataset.open === '1' });
-        showToast('Status updated', 'success');
-      } catch (err) { showToast(err.message, 'error'); b.disabled = false; }
+      try { await workerApi('/api/admin/restaurant/update', { restaurantId: b.dataset.rtog, isOpen: b.dataset.open === '1' }); showToast('Updated', 'success'); scheduleRender(true); }
+      catch (err) { showToast(err.message, 'error'); }
     }));
     root.querySelectorAll('[data-rmark]').forEach((b) => b.addEventListener('click', async () => {
-      b.disabled = true;
-      try {
-        await workerApi('/api/admin/restaurant/toggle', { restaurantId: b.dataset.rmark, markupEnabled: b.dataset.mk === '1' });
-        showToast('Markup updated (applies on next menu save/order)', 'success');
-      } catch (err) { showToast(err.message, 'error'); b.disabled = false; }
+      try { await workerApi('/api/admin/restaurant/update', { restaurantId: b.dataset.rmark, markupEnabled: b.dataset.mk === '1' }); showToast('Markup updated', 'success'); scheduleRender(true); }
+      catch (err) { showToast(err.message, 'error'); }
+    }));
+    root.querySelectorAll('[data-rfeat]').forEach((b) => b.addEventListener('click', async () => {
+      try { await workerApi('/api/admin/restaurant/update', { restaurantId: b.dataset.rfeat, featured: b.dataset.f === '1' }); showToast('Featured updated', 'success'); scheduleRender(true); }
+      catch (err) { showToast(err.message, 'error'); }
+    }));
+    root.querySelectorAll('[data-rsus]').forEach((b) => b.addEventListener('click', async () => {
+      const sus = b.dataset.s === '1';
+      if (!(await confirmDialog(sus ? 'Suspend Restaurant?' : 'Reactivate Restaurant?', 'Confirm this status change.', sus ? 'Suspend' : 'Reactivate'))) return;
+      try { await workerApi('/api/admin/restaurant/update', { restaurantId: b.dataset.rsus, suspended: sus, approvalStatus: sus ? 'suspended' : 'approved' }); showToast('Status updated', 'info'); scheduleRender(true); }
+      catch (err) { showToast(err.message, 'error'); }
     }));
   } else if (activeTab === 'riders') {
     root.innerHTML = `
       ${errBanner}
-      <h2 style="margin-top:0">Riders (${riders.length})</h2>
+      <h2 style="margin-top:0">Riders, COD Reconciliation &amp; Incentives (${riders.length})</h2>
       <form class="card" id="adm-rider-form" style="margin-bottom:16px">
         <h3 style="margin-top:0">Create Rider Account</h3>
-        <div class="grid-2">
+        <div class="grid-3">
           <div class="form-group"><label>Name *</label><input class="input" name="name" required /></div>
           <div class="form-group"><label>Phone</label><input class="input" name="phone" /></div>
-        </div>
-        <div class="grid-3">
           <div class="form-group"><label>Vehicle</label><input class="input" name="vehicle" placeholder="MP-17-..." /></div>
+        </div>
+        <div class="grid-2">
           <div class="form-group"><label>Login Email *</label><input class="input" name="email" type="email" required /></div>
           <div class="form-group"><label>Password (8+ chars) *</label><input class="input" name="password" type="password" minlength="8" required /></div>
         </div>
         <button class="btn btn-primary" type="submit" id="btn-add-rider">+ Create Rider</button>
       </form>
-      <div class="table-wrap card"><table class="data-table"><thead><tr><th>Name</th><th>Email</th><th>Phone</th><th>Vehicle</th></tr></thead><tbody>
-        ${riders.map((r) => `<tr><td><strong>${escapeHtml(r.name)}</strong></td><td>${escapeHtml(r.email || '')}</td><td>${escapeHtml(r.phone || '-')}</td><td>${escapeHtml(r.vehicle || '')}</td></tr>`).join('')}
+      <div class="table-wrap card"><table class="data-table"><thead><tr><th>Rider</th><th>Status</th><th>Done / Rej</th><th>Earnings</th><th>COD Holding</th><th>Actions</th></tr></thead><tbody>
+        ${riders.map((r) => `<tr>
+          <td><strong>${escapeHtml(r.name)}</strong><br/><span style="font-size:0.78rem;color:var(--text-secondary)">${escapeHtml(r.email || '')} • ${escapeHtml(r.vehicle || '')}</span></td>
+          <td><span class="badge ${r.suspended ? 'badge-danger' : (r.availability ? 'badge-success' : 'badge-warning')}">${r.suspended ? 'Suspended' : (r.availability ? 'Online' : 'Offline')}</span></td>
+          <td>${r.completedDeliveries || 0} / ${r.rejectedCount || 0}</td>
+          <td>${formatINR(r.totalEarningsPaise || 0)}</td>
+          <td><strong>${formatINR(r.codHoldingPaise || 0)}</strong></td>
+          <td style="display:flex;gap:6px;flex-wrap:wrap">
+            ${(r.codHoldingPaise || 0) > 0 ? `<button class="btn btn-sm btn-secondary" data-codrec="${escapeHtml(r.riderUid)}" data-amt="${r.codHoldingPaise}">Settle COD</button>` : ''}
+            <button class="btn btn-sm btn-outline" data-inc="${escapeHtml(r.riderUid)}">+₹50 Bonus</button>
+            <button class="btn btn-sm ${r.suspended ? 'btn-success' : 'btn-danger'}" data-ridsus="${escapeHtml(r.riderUid)}" data-s="${r.suspended ? '0' : '1'}">${r.suspended ? 'Reactivate' : 'Suspend'}</button>
+          </td>
+        </tr>`).join('')}
       </tbody></table></div>`;
     root.querySelector('#adm-rider-form').addEventListener('submit', async (e) => {
       e.preventDefault(); const f = e.target; const btn = root.querySelector('#btn-add-rider');
       btn.disabled = true; btn.textContent = 'Creating...';
-      try {
-        await workerApi('/api/admin/riders', { name: f.name.value, phone: f.phone.value, vehicle: f.vehicle.value, email: f.email.value, password: f.password.value });
-        f.reset(); showToast('Rider created!', 'success');
-      } catch (err) { showToast(err.message, 'error'); }
+      try { await workerApi('/api/admin/riders', { name: f.name.value, phone: f.phone.value, vehicle: f.vehicle.value, email: f.email.value, password: f.password.value }); f.reset(); showToast('Rider created!', 'success'); }
+      catch (err) { showToast(err.message, 'error'); }
       finally { btn.disabled = false; btn.textContent = '+ Create Rider'; }
     });
+    root.querySelectorAll('[data-codrec]').forEach((b) => b.addEventListener('click', async () => {
+      if (!(await confirmDialog('Reconcile Rider COD?', `Confirm rider deposited ${formatINR(Number(b.dataset.amt))} cash?`, 'Mark Settled'))) return;
+      try { await workerApi('/api/admin/rider/cod-reconcile', { riderUid: b.dataset.codrec, amountPaise: Number(b.dataset.amt) }); showToast('COD reconciled!', 'success'); }
+      catch (err) { showToast(err.message, 'error'); }
+    }));
+    root.querySelectorAll('[data-inc]').forEach((b) => b.addEventListener('click', async () => {
+      if (!(await confirmDialog('Credit Rider Incentive?', 'Credit ₹50 performance incentive to this rider?', 'Credit ₹50'))) return;
+      try { await workerApi('/api/admin/rider/incentive', { riderUid: b.dataset.inc, amountPaise: 5000, reason: 'Admin performance bonus' }); showToast('Incentive credited!', 'success'); }
+      catch (err) { showToast(err.message, 'error'); }
+    }));
+    root.querySelectorAll('[data-ridsus]').forEach((b) => b.addEventListener('click', async () => {
+      const sus = b.dataset.s === '1';
+      if (!(await confirmDialog(sus ? 'Suspend Rider?' : 'Reactivate Rider?', 'Confirm rider access change.', sus ? 'Suspend' : 'Reactivate'))) return;
+      try { await workerApi('/api/admin/rider/update', { riderUid: b.dataset.ridsus, suspended: sus, approvalStatus: sus ? 'suspended' : 'approved' }); showToast('Rider updated', 'info'); }
+      catch (err) { showToast(err.message, 'error'); }
+    }));
+  } else if (activeTab === 'customers') {
+    root.innerHTML = `
+      ${errBanner}
+      <h2 style="margin-top:0">Customers &amp; Wallet Management (${customers.length})</h2>
+      <form class="card" id="adm-wallet-form" style="margin-bottom:16px">
+        <h3 style="margin-top:0">Credit / Debit Customer Wallet</h3>
+        <div class="grid-3">
+          <input class="input" name="customerUid" required placeholder="Customer UID" />
+          <input class="input" name="amountInr" type="number" step="1" required placeholder="Amount INR (+credit / -debit)" />
+          <input class="input" name="reason" required placeholder="Reason (e.g. Goodwill refund)" />
+        </div>
+        <button class="btn btn-primary btn-sm" style="margin-top:10px" type="submit">Update Wallet</button>
+      </form>
+      <div class="table-wrap card"><table class="data-table"><thead><tr><th>Customer UID</th><th>Name / Email</th><th>Orders</th><th>Wallet Balance</th><th>City</th></tr></thead><tbody>
+        ${customers.length ? customers.map((c) => `<tr>
+          <td><code>${escapeHtml(c.uid)}</code></td>
+          <td><strong>${escapeHtml(c.displayName || '-')}</strong><br/><span style="font-size:0.78rem;color:var(--text-secondary)">${escapeHtml(c.email || '')}</span></td>
+          <td>${c.orderCount || 0}</td><td><strong>${formatINR(c.walletBalancePaise || 0)}</strong></td><td>${escapeHtml(c.city || '-')}</td>
+        </tr>`).join('') : '<tr><td colspan="5">No customer profiles recorded yet.</td></tr>'}
+      </tbody></table></div>`;
+    root.querySelector('#adm-wallet-form').addEventListener('submit', async (e) => {
+      e.preventDefault(); const f = e.target;
+      if (!(await confirmDialog('Adjust Customer Wallet?', `Apply ₹${f.amountInr.value} to ${f.customerUid.value}?`, 'Confirm'))) return;
+      try {
+        await workerApi('/api/admin/customer/wallet-credit', { customerUid: f.customerUid.value.trim(), amountPaise: Math.round(Number(f.amountInr.value) * 100), reason: f.reason.value.trim() });
+        f.reset(); showToast('Wallet updated!', 'success');
+      } catch (err) { showToast(err.message, 'error'); }
+    });
   } else if (activeTab === 'orders') {
+    const approvedRiders = riders.filter((r) => r.approvalStatus === 'approved' && !r.suspended);
     root.innerHTML = `
       ${errBanner}
       <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:12px">
-        <h2 style="margin:0">All Orders (Base vs Selling vs Margin)</h2>
-        <button class="btn btn-sm btn-secondary" id="btn-sync-jobs-ord">Sync Rider Jobs</button>
+        <h2 style="margin:0">Order Monitoring, Dispatch &amp; Refunds (${adminOrders.length})</h2>
+        <button class="btn btn-sm btn-secondary" id="btn-export-orders">Export Orders CSV</button>
       </div>
-      <div class="table-wrap card"><table class="data-table"><thead><tr><th>Order</th><th>Restaurant</th><th>Base</th><th>Selling</th><th>Margin</th><th>Status</th><th>Action</th></tr></thead><tbody>
-        ${adminOrders.map((o) => `<tr><td><strong>#${escapeHtml(o.orderId)}</strong></td><td>${escapeHtml(o.restaurantName)}</td>
-          <td>${formatINR(o.baseSubtotalPaise)}</td><td>${formatINR(o.sellingSubtotalPaise)}</td>
-          <td><strong>${formatINR(o.marginPaise)}</strong></td>
-          <td><span class="badge ${statusBadgeClass(o.orderStatus)}">${escapeHtml(STATUS_LABELS[o.orderStatus] || o.orderStatus)}</span></td>
-          <td>${!['DELIVERED', 'CANCELLED', 'REJECTED'].includes(o.orderStatus) ? `<button class="btn btn-sm btn-danger" data-acancel="${escapeHtml(o.orderId)}">Cancel</button>` : '-'}</td>
+      <div class="table-wrap card"><table class="data-table"><thead><tr><th>Order</th><th>Restaurant</th><th>Base / Sell / Margin</th><th>Status</th><th>Manual Dispatch / Actions</th></tr></thead><tbody>
+        ${adminOrders.map((o) => `<tr>
+          <td><strong>#${escapeHtml(o.orderId)}</strong><br/><span style="font-size:0.75rem;color:var(--text-secondary)">${formatTimeAgo(o.createdAt)}</span></td>
+          <td>${escapeHtml(o.restaurantName)}</td>
+          <td>${formatINR(o.baseSubtotalPaise)} / ${formatINR(o.sellingSubtotalPaise)} / <strong>${formatINR(o.marginPaise)}</strong></td>
+          <td><span class="badge ${statusBadgeClass(o.orderStatus)}">${escapeHtml(STATUS_LABELS[o.orderStatus] || o.orderStatus)}</span><br/><span style="font-size:0.75rem">${escapeHtml(o.paymentStatus || '')}</span></td>
+          <td style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">
+            ${['READY_FOR_PICKUP', 'RIDER_ASSIGNED'].includes(o.orderStatus) && approvedRiders.length ? `
+              <select class="select" id="assign-${escapeHtml(o.orderId)}" style="width:auto;min-height:32px;padding:2px 6px;font-size:0.8rem">
+                ${approvedRiders.map((r) => `<option value="${escapeHtml(r.riderUid)}" ${o.assignedRiderUid === r.riderUid ? 'selected' : ''}>${escapeHtml(r.name)}</option>`).join('')}
+              </select>
+              <button class="btn btn-sm btn-secondary" data-assign="${escapeHtml(o.orderId)}">Assign</button>` : ''}
+            ${!['DELIVERED', 'CANCELLED', 'REJECTED'].includes(o.orderStatus) ? `<button class="btn btn-sm btn-danger" data-acancel="${escapeHtml(o.orderId)}">Cancel</button>` : ''}
+            ${o.paymentStatus !== 'REFUNDED' ? `<button class="btn btn-sm btn-outline" data-refund="${escapeHtml(o.orderId)}">Refund Wallet</button>` : ''}
+          </td>
         </tr>`).join('')}
       </tbody></table></div>`;
-    root.querySelector('#btn-sync-jobs-ord').addEventListener('click', async () => {
-      try {
-        const res = await workerApi('/api/admin/sync-rider-jobs', {});
-        showToast(`Synced ${res.syncedCount} rider job(s)!`, 'success');
-      } catch (err) { showToast(err.message, 'error'); }
+    root.querySelector('#btn-export-orders').addEventListener('click', () => {
+      exportRowsToCsv('swadzy_v4_orders.csv', ['OrderId', 'Restaurant', 'Status', 'Payment', 'Total INR', 'Margin INR', 'CreatedAt'],
+        adminOrders.map((o) => [o.orderId, o.restaurantName, o.orderStatus, o.paymentStatus, ((o.grossTotalPaise ?? o.totalPaise ?? 0) / 100).toFixed(2), ((o.marginPaise || 0) / 100).toFixed(2), o.createdAt]));
     });
-    root.querySelectorAll('[data-acancel]').forEach((b) => b.addEventListener('click', async () => {
-      b.disabled = true;
-      try {
-        await workerApi('/api/orders/cancel', { orderId: b.dataset.acancel, reason: 'Cancelled by Super Admin' });
-        showToast('Order cancelled', 'info');
-      } catch (err) { showToast(err.message, 'error'); b.disabled = false; }
+    root.querySelectorAll('[data-assign]').forEach((b) => b.addEventListener('click', async () => {
+      const sel = document.getElementById(`assign-${b.dataset.assign}`);
+      if (!sel) return;
+      try { await workerApi('/api/admin/rider/assign', { orderId: b.dataset.assign, riderUid: sel.value }); showToast('Rider assigned!', 'success'); }
+      catch (err) { showToast(err.message, 'error'); }
     }));
-  } else if (activeTab === 'coupons') {
+    root.querySelectorAll('[data-acancel]').forEach((b) => b.addEventListener('click', async () => {
+      if (!(await confirmDialog('Cancel Order?', `Force-cancel order #${b.dataset.acancel}?`, 'Cancel Order'))) return;
+      try { await workerApi('/api/orders/cancel', { orderId: b.dataset.acancel, reason: 'Cancelled by Super Admin' }); showToast('Order cancelled', 'info'); }
+      catch (err) { showToast(err.message, 'error'); }
+    }));
+    root.querySelectorAll('[data-refund]').forEach((b) => b.addEventListener('click', async () => {
+      if (!(await confirmDialog('Issue Wallet Refund?', `Refund full order amount for #${b.dataset.refund} to customer wallet?`, 'Issue Refund'))) return;
+      try { await workerApi('/api/admin/refunds/create', { orderId: b.dataset.refund, mode: 'WALLET', reason: 'Admin refund' }); showToast('Refund credited to customer wallet!', 'success'); }
+      catch (err) { showToast(err.message, 'error'); }
+    }));
+  } else if (activeTab === 'finance') {
+    const now = Date.now();
+    const sumSince = (msAgo) => adminOrders
+      .filter((o) => o.orderStatus === 'DELIVERED' && (now - Date.parse(o.createdAt || '')) <= msAgo)
+      .reduce((s, o) => s + Number(o.grossTotalPaise ?? o.totalPaise ?? 0), 0);
     root.innerHTML = `
-      <h2 style="margin-top:0">Coupons (${coupons.length})</h2>
-      <div class="card"><p style="margin:0;color:var(--text-secondary)">Manage promo codes from Firestore <code>coupons</code> collection or add a new code below.</p>
-      <form id="adm-cpn-form" class="grid-3" style="margin-top:12px">
-        <input class="input" name="code" required placeholder="CODE (e.g. SWADZY20)" />
-        <input class="input" name="discountInr" type="number" min="1" required placeholder="Flat Off (INR)" />
-        <input class="input" name="minOrderInr" type="number" min="0" value="199" placeholder="Min Order (INR)" />
-        <button class="btn btn-primary btn-sm" type="submit">+ Save Coupon</button>
-      </form></div>`;
+      ${errBanner}
+      <h2 style="margin-top:0">Financial Reports, Settlements &amp; Ledger</h2>
+      <div class="grid-3" style="margin-bottom:16px">
+        <div class="kpi-card"><div class="kpi-label">Delivered Sales (24h)</div><div class="kpi-value">${formatINR(sumSince(86400000))}</div></div>
+        <div class="kpi-card"><div class="kpi-label">Delivered Sales (7 Days)</div><div class="kpi-value">${formatINR(sumSince(7 * 86400000))}</div></div>
+        <div class="kpi-card"><div class="kpi-label">Delivered Sales (30 Days)</div><div class="kpi-value">${formatINR(sumSince(30 * 86400000))}</div></div>
+      </div>
+      <div class="card" style="margin-bottom:16px">
+        <h3 style="margin-top:0">Generate Restaurant Settlement</h3>
+        <form id="adm-settle-form" style="display:flex;gap:8px;flex-wrap:wrap">
+          <select class="select" name="restaurantId" style="flex:1;min-width:220px" required>
+            ${restaurants.map((r) => `<option value="${escapeHtml(r.restaurantId)}">${escapeHtml(r.name)}</option>`).join('')}
+          </select>
+          <button class="btn btn-primary" type="submit">Generate Settlement Statement</button>
+        </form>
+      </div>
+      <div class="table-wrap card"><table class="data-table"><thead><tr><th>Settlement</th><th>Restaurant</th><th>Orders</th><th>Base</th><th>Commission</th><th>Net Payout</th><th>Status</th><th>Action</th></tr></thead><tbody>
+        ${settlements.length ? settlements.map((s) => `<tr>
+          <td><code>${escapeHtml(s.settlementId)}</code></td><td>${escapeHtml(s.restaurantName)}</td><td>${s.orderCount}</td>
+          <td>${formatINR(s.baseTotalPaise)}</td><td>${formatINR(s.commissionTotalPaise)}</td><td><strong>${formatINR(s.netPayoutPaise)}</strong></td>
+          <td><span class="badge ${s.status === 'PAID' ? 'badge-success' : 'badge-warning'}">${escapeHtml(s.status)}</span></td>
+          <td>${s.status !== 'PAID' ? `<button class="btn btn-sm btn-success" data-spaid="${escapeHtml(s.settlementId)}">Mark Paid</button>` : 'Paid'}</td>
+        </tr>`).join('') : '<tr><td colspan="8">No settlements generated yet.</td></tr>'}
+      </tbody></table></div>`;
+    root.querySelector('#adm-settle-form').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      try { await workerApi('/api/admin/settlements/generate', { restaurantId: e.target.restaurantId.value }); showToast('Settlement generated!', 'success'); }
+      catch (err) { showToast(err.message, 'error'); }
+    });
+    root.querySelectorAll('[data-spaid]').forEach((b) => b.addEventListener('click', async () => {
+      if (!(await confirmDialog('Mark Settlement Paid?', `Confirm bank/UPI transfer completed for ${b.dataset.spaid}?`, 'Mark Paid'))) return;
+      try { await workerApi('/api/admin/settlements/mark-paid', { settlementId: b.dataset.spaid, referenceNo: 'MANUAL_BANK_TRANSFER' }); showToast('Marked as PAID!', 'success'); }
+      catch (err) { showToast(err.message, 'error'); }
+    }));
+  } else if (activeTab === 'content') {
+    root.innerHTML = `
+      ${errBanner}
+      <h2 style="margin-top:0">Banners, Categories, Coupons, Multi-City Zones &amp; Broadcasts</h2>
+      <div class="grid-2" style="margin-bottom:16px">
+        <form class="card" id="adm-banner-form">
+          <h3 style="margin-top:0">Homepage Banners (${banners.length})</h3>
+          <div class="form-group"><input class="input" name="title" required placeholder="Banner Headline (e.g. Flat 20% OFF)" /></div>
+          <div class="form-group"><input class="input" name="subtitle" placeholder="Subtitle / Promo Details" /></div>
+          <button class="btn btn-primary btn-sm" type="submit">+ Save Banner</button>
+          <div style="margin-top:10px">${banners.map((b) => `<div style="display:flex;justify-content:space-between;padding:6px 0;border-bottom:1px solid var(--border-color)"><span><strong>${escapeHtml(b.title)}</strong></span><button type="button" class="btn btn-sm btn-danger" data-bdel="${escapeHtml(b.bannerId)}">&times;</button></div>`).join('')}</div>
+        </form>
+        <form class="card" id="adm-cat-form">
+          <h3 style="margin-top:0">Food Categories (${categories.length})</h3>
+          <div class="grid-2">
+            <input class="input" name="name" required placeholder="Category (Biryani, Pizza)" />
+            <input class="input" name="icon" value="🍽️" placeholder="Emoji" />
+          </div>
+          <button class="btn btn-primary btn-sm" style="margin-top:10px" type="submit">+ Save Category</button>
+          <div style="margin-top:10px;display:flex;gap:6px;flex-wrap:wrap">${categories.map((c) => `<span class="badge badge-orange">${escapeHtml(c.name)} <button type="button" style="border:none;background:none;cursor:pointer" data-cdel="${escapeHtml(c.categoryId)}">&times;</button></span>`).join('')}</div>
+        </form>
+      </div>
+      <div class="card" style="margin-bottom:16px">
+        <h3 style="margin-top:0">Coupons &amp; Offer Budgets (${coupons.length})</h3>
+        <form id="adm-cpn-form" class="grid-3">
+          <input class="input" name="code" required placeholder="CODE (SWADZY20)" />
+          <select class="select" name="discountType"><option value="FLAT">Flat Off (INR)</option><option value="PERCENT">Percent (%)</option></select>
+          <input class="input" name="discountValue" type="number" min="1" required placeholder="Value (INR or %)" />
+          <input class="input" name="minOrderInr" type="number" min="0" value="199" placeholder="Min Order INR" />
+          <input class="input" name="budgetInr" type="number" min="0" placeholder="Total Budget Cap INR" />
+          <button class="btn btn-primary btn-sm" type="submit">+ Save Coupon</button>
+        </form>
+        <div class="table-wrap" style="margin-top:12px"><table class="data-table"><thead><tr><th>Code</th><th>Discount</th><th>Min</th><th>Spent / Budget</th><th>Status</th><th>Action</th></tr></thead><tbody>
+          ${coupons.map((c) => `<tr>
+            <td><strong>${escapeHtml(c.code)}</strong></td>
+            <td>${c.discountType === 'PERCENT' ? `${c.discountValue}%` : formatINR(c.discountValue)}</td>
+            <td>${formatINR(c.minimumOrderPaise)}</td>
+            <td>${formatINR(c.spentPaise || 0)} / ${c.budgetPaise ? formatINR(c.budgetPaise) : 'Unlimited'}</td>
+            <td><span class="badge ${c.active ? 'badge-success' : 'badge-danger'}">${c.active ? 'Active' : 'Inactive'}</span></td>
+            <td><button class="btn btn-sm btn-outline" data-ctog="${escapeHtml(c.code)}" data-active="${c.active ? '0' : '1'}">${c.active ? 'Disable' : 'Enable'}</button></td>
+          </tr>`).join('')}
+        </tbody></table></div>
+      </div>
+      <div class="grid-2">
+        <form class="card" id="adm-zone-form">
+          <h3 style="margin-top:0">Multi-City &amp; Service Zones (${zones.length})</h3>
+          <div class="grid-2">
+            <input class="input" name="city" required placeholder="City (e.g. Rewa)" />
+            <input class="input" name="zoneName" required placeholder="Zone (e.g. Govindgarh)" />
+          </div>
+          <button class="btn btn-secondary btn-sm" style="margin-top:10px" type="submit">+ Add Service Zone</button>
+          <div style="margin-top:10px;display:flex;gap:6px;flex-wrap:wrap">${zones.map((z) => `<span class="badge badge-info">${escapeHtml(z.city)} — ${escapeHtml(z.zoneName)}</span>`).join('')}</div>
+        </form>
+        <form class="card" id="adm-bcast-form">
+          <h3 style="margin-top:0">Send In-App Notification Broadcast</h3>
+          <div class="form-group"><input class="input" name="title" required placeholder="Alert Title" /></div>
+          <div class="form-group"><input class="input" name="body" required placeholder="Announcement message..." /></div>
+          <div style="display:flex;gap:8px">
+            <select class="select" name="audience" style="width:auto"><option value="customers">Customers</option><option value="riders">Riders</option><option value="all">All Users</option></select>
+            <button class="btn btn-primary btn-sm" type="submit">Send Broadcast</button>
+          </div>
+        </form>
+      </div>`;
+    root.querySelector('#adm-banner-form').addEventListener('submit', async (e) => {
+      e.preventDefault(); const f = e.target;
+      try { await workerApi('/api/admin/banners/save', { title: f.title.value, subtitle: f.subtitle.value, active: true }); f.reset(); showToast('Banner saved!', 'success'); }
+      catch (err) { showToast(err.message, 'error'); }
+    });
+    root.querySelectorAll('[data-bdel]').forEach((b) => b.addEventListener('click', async () => {
+      try { await workerApi('/api/admin/banners/delete', { bannerId: b.dataset.bdel }); showToast('Banner deleted', 'info'); } catch (err) { showToast(err.message, 'error'); }
+    }));
+    root.querySelector('#adm-cat-form').addEventListener('submit', async (e) => {
+      e.preventDefault(); const f = e.target;
+      try { await workerApi('/api/admin/categories/save', { name: f.name.value, icon: f.icon.value }); f.reset(); showToast('Category saved!', 'success'); }
+      catch (err) { showToast(err.message, 'error'); }
+    });
+    root.querySelectorAll('[data-cdel]').forEach((b) => b.addEventListener('click', async () => {
+      try { await workerApi('/api/admin/categories/delete', { categoryId: b.dataset.cdel }); showToast('Category deleted', 'info'); } catch (err) { showToast(err.message, 'error'); }
+    }));
     root.querySelector('#adm-cpn-form').addEventListener('submit', async (e) => {
       e.preventDefault(); const f = e.target;
       try {
-        const fb = await getFirebaseServices();
-        const code = f.code.value.trim().toUpperCase();
-        await fb.fsMod.setDoc(fb.fsMod.doc(fb.db, 'coupons', code), {
-          code, type: 'FLAT', valuePaise: Math.round(Number(f.discountInr.value) * 100),
-          minOrderPaise: Math.round(Number(f.minOrderInr.value || 0) * 100), active: true
+        const dt = f.discountType.value; const val = Number(f.discountValue.value);
+        await workerApi('/api/admin/coupons/save', {
+          code: f.code.value.trim().toUpperCase(), discountType: dt,
+          discountValue: dt === 'PERCENT' ? Math.round(val) : Math.round(val * 100),
+          minimumOrderPaise: Math.round(Number(f.minOrderInr.value || 0) * 100),
+          budgetPaise: f.budgetInr.value ? Math.round(Number(f.budgetInr.value) * 100) : null,
+          active: true
         });
-        f.reset(); showToast(`Coupon ${code} saved!`, 'success');
+        f.reset(); showToast('Coupon saved!', 'success');
       } catch (err) { showToast(err.message, 'error'); }
     });
-  } else {
-    root.innerHTML = `<div class="card"><p>Select Live Overview, Restaurants, Riders, All Orders, or Coupons from the menu.</p></div>`;
+    root.querySelectorAll('[data-ctog]').forEach((b) => b.addEventListener('click', async () => {
+      try { await workerApi('/api/admin/coupons/toggle', { code: b.dataset.ctog, active: b.dataset.active === '1' }); showToast('Coupon toggled', 'success'); } catch (err) { showToast(err.message, 'error'); }
+    }));
+    root.querySelector('#adm-zone-form').addEventListener('submit', async (e) => {
+      e.preventDefault(); const f = e.target;
+      try { await workerApi('/api/admin/zones/save', { city: f.city.value, zoneName: f.zoneName.value }); f.reset(); showToast('Zone added!', 'success'); } catch (err) { showToast(err.message, 'error'); }
+    });
+    root.querySelector('#adm-bcast-form').addEventListener('submit', async (e) => {
+      e.preventDefault(); const f = e.target;
+      try { const res = await workerApi('/api/admin/notifications/broadcast', { title: f.title.value, body: f.body.value, audience: f.audience.value }); f.reset(); showToast(`Sent to ${res.sentCount} user(s)!`, 'success'); } catch (err) { showToast(err.message, 'error'); }
+    });
+  } else if (activeTab === 'settings') {
+    root.innerHTML = `
+      ${errBanner}
+      <h2 style="margin-top:0">Automation, Pricing &amp; Global Settings</h2>
+      <form class="card" id="adm-settings-form" style="max-width:720px">
+        <div class="grid-2">
+          <div class="form-group"><label>Brand Name</label><input class="input" name="brandName" required value="${escapeHtml(platformSettings.brandName || 'Swadzy – Food Delivery')}" /></div>
+          <div class="form-group"><label>Default Commission (%)</label><input class="input" name="defaultCommissionPct" type="number" step="0.5" value="${((platformSettings.defaultCommissionBps ?? 1500) / 100).toFixed(1)}" /></div>
+        </div>
+        <div class="grid-3">
+          <div class="form-group"><label>GST / Tax (%)</label><input class="input" name="taxPct" type="number" step="0.1" value="${((platformSettings.taxBps ?? 500) / 100).toFixed(1)}" /></div>
+          <div class="form-group"><label>Platform Fee (INR)</label><input class="input" name="platformFeeInr" type="number" step="0.5" value="${((platformSettings.platformFeePaise ?? 500) / 100).toFixed(2)}" /></div>
+          <div class="form-group"><label>Base Delivery Fee (INR)</label><input class="input" name="baseDeliveryInr" type="number" step="1" value="${((platformSettings.baseDeliveryFeePaise ?? 2500) / 100).toFixed(0)}" /></div>
+        </div>
+        <div class="grid-3">
+          <div class="form-group"><label>Base Distance (km)</label><input class="input" name="deliveryBaseKm" type="number" step="0.5" value="${platformSettings.deliveryBaseKm ?? 3}" /></div>
+          <div class="form-group"><label>Extra Delivery Per-KM (INR)</label><input class="input" name="deliveryPerKmInr" type="number" step="1" value="${((platformSettings.deliveryPerKmPaise ?? 0) / 100).toFixed(0)}" /></div>
+          <div class="form-group"><label>Peak-Hour Charge (INR)</label><input class="input" name="peakHourInr" type="number" step="1" value="${((platformSettings.peakHourChargePaise ?? 0) / 100).toFixed(0)}" /></div>
+        </div>
+        <div class="grid-2">
+          <div class="form-group"><label>Rider Base Pay (INR)</label><input class="input" name="riderBasePayInr" type="number" step="1" value="${((platformSettings.riderBasePayPaise ?? 2000) / 100).toFixed(0)}" /></div>
+          <div class="form-group"><label>Rider Per-KM Pay (INR)</label><input class="input" name="riderPerKmPayInr" type="number" step="1" value="${((platformSettings.riderPerKmPayPaise ?? 500) / 100).toFixed(0)}" /></div>
+        </div>
+        <div class="form-group" style="display:flex;gap:18px;flex-wrap:wrap">
+          <label><input type="checkbox" name="peakHourEnabled" ${platformSettings.peakHourEnabled ? 'checked' : ''} /> Enable Peak-Hour Surcharge</label>
+          <label><input type="checkbox" name="autoAssignRider" ${platformSettings.autoAssignRider ? 'checked' : ''} /> Auto-Assign Nearest Online Rider on Ready</label>
+        </div>
+        <div class="grid-2">
+          <div class="form-group"><label>Support Phone</label><input class="input" name="supportPhone" value="${escapeHtml(platformSettings.supportPhone || '')}" /></div>
+          <div class="form-group"><label>Support Email</label><input class="input" name="supportEmail" type="email" value="${escapeHtml(platformSettings.supportEmail || '')}" /></div>
+        </div>
+        <button class="btn btn-primary" type="submit" id="btn-save-settings">Save Automation &amp; Settings</button>
+      </form>`;
+    root.querySelector('#adm-settings-form').addEventListener('submit', async (e) => {
+      e.preventDefault(); const f = e.target; const btn = root.querySelector('#btn-save-settings');
+      btn.disabled = true; btn.textContent = 'Saving...';
+      try {
+        await workerApi('/api/admin/settings', {
+          brandName: f.brandName.value.trim(),
+          defaultCommissionBps: Math.round(Number(f.defaultCommissionPct.value) * 100),
+          taxBps: Math.round(Number(f.taxPct.value) * 100),
+          platformFeePaise: Math.round(Number(f.platformFeeInr.value) * 100),
+          baseDeliveryFeePaise: Math.round(Number(f.baseDeliveryInr.value) * 100),
+          deliveryBaseKm: Number(f.deliveryBaseKm.value),
+          deliveryPerKmPaise: Math.round(Number(f.deliveryPerKmInr.value) * 100),
+          peakHourEnabled: Boolean(f.peakHourEnabled.checked),
+          peakHourChargePaise: Math.round(Number(f.peakHourInr.value) * 100),
+          autoAssignRider: Boolean(f.autoAssignRider.checked),
+          riderBasePayPaise: Math.round(Number(f.riderBasePayInr.value) * 100),
+          riderPerKmPayPaise: Math.round(Number(f.riderPerKmPayInr.value) * 100),
+          supportPhone: f.supportPhone.value.trim(),
+          supportEmail: f.supportEmail.value.trim()
+        });
+        showToast('Automation & global settings saved!', 'success');
+      } catch (err) { showToast(err.message, 'error'); }
+      finally { btn.disabled = false; btn.textContent = 'Save Automation & Settings'; }
+    });
+  } else if (activeTab === 'security') {
+    root.innerHTML = `
+      ${errBanner}
+      <h2 style="margin-top:0">Support Tickets, Audit Trail &amp; Login History</h2>
+      <h3>Support Tickets (${supportTickets.length})</h3>
+      <div class="table-wrap card" style="margin-bottom:18px"><table class="data-table"><thead><tr><th>Ticket</th><th>Subject &amp; Message</th><th>Status</th><th>Action</th></tr></thead><tbody>
+        ${supportTickets.length ? supportTickets.map((t) => `<tr>
+          <td><strong>${escapeHtml(t.ticketId)}</strong><br/><span style="font-size:0.75rem">${formatTimeAgo(t.createdAt)}</span></td>
+          <td><strong>${escapeHtml(t.subject)}</strong><br/><span style="font-size:0.82rem;color:var(--text-secondary)">${escapeHtml(t.message)}</span></td>
+          <td><span class="badge ${t.status === 'resolved' ? 'badge-success' : 'badge-warning'}">${escapeHtml(t.status || 'open')}</span></td>
+          <td><button class="btn btn-sm btn-outline" data-tkt="${escapeHtml(t.ticketId)}" data-next="${t.status === 'resolved' ? 'open' : 'resolved'}">${t.status === 'resolved' ? 'Reopen' : 'Resolve'}</button></td>
+        </tr>`).join('') : '<tr><td colspan="4">No support tickets.</td></tr>'}
+      </tbody></table></div>
+
+      <h3>Recent Staff Login History (${loginHistory.length})</h3>
+      <div class="table-wrap card" style="margin-bottom:18px"><table class="data-table"><thead><tr><th>Time</th><th>Email</th><th>Role</th><th>Result</th></tr></thead><tbody>
+        ${loginHistory.length ? loginHistory.slice(0, 40).map((h) => `<tr>
+          <td>${formatTimeAgo(h.createdAt)}</td><td>${escapeHtml(h.email || h.emailHash)}</td><td>${escapeHtml(h.role)}</td>
+          <td><span class="badge ${h.success ? 'badge-success' : 'badge-danger'}">${h.success ? 'SUCCESS' : 'FAILED'}</span></td>
+        </tr>`).join('') : '<tr><td colspan="4">No login history recorded yet.</td></tr>'}
+      </tbody></table></div>
+
+      <h3>Admin Audit Logs (${auditLogs.length})</h3>
+      <div class="table-wrap card"><table class="data-table"><thead><tr><th>Time</th><th>Actor</th><th>Action</th><th>Target</th><th>Details</th></tr></thead><tbody>
+        ${auditLogs.length ? auditLogs.slice(0, 80).map((l) => `<tr>
+          <td>${formatTimeAgo(l.createdAt)}</td><td>${escapeHtml(l.actorRole || '-')}</td>
+          <td><code>${escapeHtml(l.action || '')}</code></td><td>${escapeHtml(l.targetId || '')}</td>
+          <td style="font-size:0.82rem;color:var(--text-secondary)">${escapeHtml(l.details || '')}</td>
+        </tr>`).join('') : '<tr><td colspan="5">No audit logs yet.</td></tr>'}
+      </tbody></table></div>`;
+    root.querySelectorAll('[data-tkt]').forEach((b) => b.addEventListener('click', async () => {
+      try { await workerApi('/api/admin/support/update', { ticketId: b.dataset.tkt, status: b.dataset.next }); showToast('Ticket updated', 'success'); }
+      catch (err) { showToast(err.message, 'error'); }
+    }));
   }
 }
 
@@ -257,16 +573,37 @@ async function startSession(sess) {
   render();
   const fb = await getFirebaseServices();
   const { db, fsMod } = fb;
-  const onErr = (label) => (err) => { listenError = `${label}: ${err.message || err.code}`; scheduleRender(); };
+  const onErr = (label) => (err) => { listenError = `${label}: ${err.message || err.code}`; scheduleRender(true); };
   unsubs.push(
     fsMod.onSnapshot(fsMod.collection(db, 'restaurants'), (s) => { restaurants = s.docs.map((d) => ({ restaurantId: d.id, ...d.data() })); scheduleRender(); }, onErr('restaurants')),
     fsMod.onSnapshot(fsMod.collection(db, 'riderProfiles'), (s) => { riders = s.docs.map((d) => ({ riderUid: d.id, ...d.data() })); scheduleRender(); }, onErr('riders')),
+    fsMod.onSnapshot(fsMod.collection(db, 'customerProfiles'), (s) => { customers = s.docs.map((d) => ({ uid: d.id, ...d.data() })); scheduleRender(); }, () => {}),
     fsMod.onSnapshot(fsMod.collection(db, 'adminOrders'), (s) => {
-      adminOrders = s.docs.map((d) => ({ orderId: d.id, ...d.data() }))
-        .sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
+      adminOrders = s.docs.map((d) => ({ orderId: d.id, ...d.data() })).sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
       scheduleRender();
     }, onErr('orders')),
-    fsMod.onSnapshot(fsMod.collection(db, 'coupons'), (s) => { coupons = s.docs.map((d) => ({ couponId: d.id, ...d.data() })); scheduleRender(); }, () => {})
+    fsMod.onSnapshot(fsMod.collection(db, 'coupons'), (s) => { coupons = s.docs.map((d) => normalizeCoupon({ couponId: d.id, ...d.data() })).filter(Boolean); scheduleRender(); }, () => {}),
+    fsMod.onSnapshot(fsMod.collection(db, 'banners'), (s) => { banners = s.docs.map((d) => ({ bannerId: d.id, ...d.data() })); scheduleRender(); }, () => {}),
+    fsMod.onSnapshot(fsMod.collection(db, 'categories'), (s) => { categories = s.docs.map((d) => ({ categoryId: d.id, ...d.data() })); scheduleRender(); }, () => {}),
+    fsMod.onSnapshot(fsMod.collection(db, 'serviceZones'), (s) => { zones = s.docs.map((d) => ({ zoneId: d.id, ...d.data() })); scheduleRender(); }, () => {}),
+    fsMod.onSnapshot(fsMod.collection(db, 'settlements'), (s) => {
+      settlements = s.docs.map((d) => ({ settlementId: d.id, ...d.data() })).sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
+      scheduleRender();
+    }, () => {}),
+    fsMod.onSnapshot(fsMod.collection(db, 'refunds'), (s) => { refunds = s.docs.map((d) => ({ refundId: d.id, ...d.data() })); scheduleRender(); }, () => {}),
+    fsMod.onSnapshot(fsMod.doc(db, 'platformSettings', 'public'), (s) => { if (s.exists()) { platformSettings = { ...platformSettings, ...s.data() }; scheduleRender(); } }, () => {}),
+    fsMod.onSnapshot(fsMod.collection(db, 'supportTickets'), (s) => {
+      supportTickets = s.docs.map((d) => ({ ticketId: d.id, ...d.data() })).sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
+      scheduleRender();
+    }, onErr('supportTickets')),
+    fsMod.onSnapshot(fsMod.collection(db, 'auditLogs'), (s) => {
+      auditLogs = s.docs.map((d) => ({ logId: d.id, ...d.data() })).sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
+      scheduleRender();
+    }, onErr('auditLogs')),
+    fsMod.onSnapshot(fsMod.collection(db, 'loginHistory'), (s) => {
+      loginHistory = s.docs.map((d) => ({ entryId: d.id, ...d.data() })).sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
+      scheduleRender();
+    }, () => {})
   );
 }
 

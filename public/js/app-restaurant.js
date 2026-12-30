@@ -1,7 +1,7 @@
 import { getFirebaseServices } from './firebase-client.js';
 import { getVerifiedStaffSession, renderStaffLoginCard, workerApi, staffLogout } from './staff-auth.js';
 import { STATUS_LABELS, statusBadgeClass } from './state-machine.js';
-import { escapeHtml, formatINR, formatTimeAgo, showToast, playOrderAlertTone, registerServiceWorker } from './ui-utils.js';
+import { escapeHtml, formatINR, formatTimeAgo, showToast, confirmDialog, playOrderAlertTone, exportRowsToCsv, registerServiceWorker } from './ui-utils.js';
 
 registerServiceWorker();
 
@@ -9,14 +9,18 @@ let session = null;
 let restaurantDoc = null;
 let menuItems = [];
 let orders = [];
-let activeTab = 'orders';
+let settlements = [];
+let staffList = [];
+let activeTab = 'orders'; // orders | menu | reports | staff | profile
+let orderFilter = 'active'; // active | history
+let editingItemId = null;
 let lastPlacedCount = 0;
 let unsubs = [];
 let renderQueued = false;
 let listenError = '';
 
 function scheduleRender(force = false) {
-  if (!force && activeTab === 'menu' && document.activeElement?.closest('#add-item-form')) return;
+  if (!force && ['menu', 'profile', 'staff'].includes(activeTab) && document.activeElement?.closest('form')) return;
   if (renderQueued) return;
   renderQueued = true;
   requestAnimationFrame(() => { renderQueued = false; render(); });
@@ -36,8 +40,21 @@ function renderHeader() {
     <button class="btn btn-sm btn-outline" id="btn-rest-logout">Logout</button>`;
   hdr.querySelector('#btn-rest-logout').addEventListener('click', () => {
     clearUnsubs();
-    staffLogout(() => { session = null; restaurantDoc = null; menuItems = []; orders = []; renderHeader(); render(); });
+    staffLogout(() => { session = null; restaurantDoc = null; menuItems = []; orders = []; settlements = []; staffList = []; renderHeader(); render(); });
   });
+}
+
+function parseVariantLines(text) {
+  return String(text || '').split('\n').map((l) => l.trim()).filter(Boolean).map((l) => {
+    const [name, inr] = l.split(':').map((x) => x.trim());
+    return { name, priceDeltaPaise: Math.max(0, Math.round(Number(inr || 0) * 100)) };
+  }).filter((v) => v.name);
+}
+function parseAddOnLines(text) {
+  return String(text || '').split('\n').map((l) => l.trim()).filter(Boolean).map((l) => {
+    const [name, inr] = l.split(':').map((x) => x.trim());
+    return { name, pricePaise: Math.max(0, Math.round(Number(inr || 0) * 100)) };
+  }).filter((a) => a.name);
 }
 
 function render(mismatchInfo = null) {
@@ -72,95 +89,263 @@ function render(mismatchInfo = null) {
   lastPlacedCount = placedCount;
 
   if (activeTab === 'orders') {
+    const activeOrders = orders.filter((o) => !['DELIVERED', 'CANCELLED', 'REJECTED'].includes(o.orderStatus));
+    const historyOrders = orders.filter((o) => ['DELIVERED', 'CANCELLED', 'REJECTED'].includes(o.orderStatus));
+    const shown = orderFilter === 'active' ? activeOrders : historyOrders;
+
     root.innerHTML = `
       ${errBanner}
       <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:14px;flex-wrap:wrap;gap:8px">
-        <h2 style="margin:0">${escapeHtml(restName)} — Live Orders (${orders.length})</h2>
-        <span class="badge ${restaurantDoc?.isOpen ? 'badge-success' : 'badge-danger'}">${restaurantDoc ? (restaurantDoc.isOpen ? 'Open' : 'Closed') : 'Syncing...'}</span>
+        <h2 style="margin:0">${escapeHtml(restName)} — Orders</h2>
+        <div style="display:flex;gap:8px;align-items:center">
+          <button class="btn btn-sm ${restaurantDoc?.isOpen ? 'btn-success' : 'btn-danger'}" id="btn-toggle-open">${restaurantDoc?.isOpen ? 'Store: OPEN' : 'Store: CLOSED'}</button>
+        </div>
       </div>
-      ${orders.length ? orders.map((o) => `
+      <div class="tab-pills">
+        <button class="chip ${orderFilter === 'active' ? 'active' : ''}" data-of="active">Live Incoming (${activeOrders.length})</button>
+        <button class="chip ${orderFilter === 'history' ? 'active' : ''}" data-of="history">Order History (${historyOrders.length})</button>
+      </div>
+      ${shown.length ? shown.map((o) => `
         <div class="card" style="margin-bottom:12px">
           <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px">
             <div><strong>#${escapeHtml(o.orderId)}</strong> • ${formatTimeAgo(o.createdAt)} • Base: <strong>${formatINR(o.baseSubtotalPaise)}</strong></div>
             <span class="badge ${statusBadgeClass(o.orderStatus)}">${escapeHtml(STATUS_LABELS[o.orderStatus] || o.orderStatus)}</span>
           </div>
-          <div style="margin:8px 0;font-size:0.9rem">${(o.itemSnapshots || []).map((i) => `${i.quantity}x ${escapeHtml(i.title)} (${formatINR(i.basePricePaise)})`).join(', ')}</div>
+          <div style="margin:8px 0;font-size:0.9rem">${(o.itemSnapshots || []).map((i) => `${i.quantity}x ${escapeHtml(i.title)}${i.variantName ? ` (${escapeHtml(i.variantName)})` : ''} (${formatINR(i.basePricePaise)})`).join(', ')}</div>
           ${o.customerInstructions ? `<div class="badge badge-warning" style="margin-bottom:8px">Note: ${escapeHtml(o.customerInstructions)}</div>` : ''}
           ${o.orderStatus === 'RIDER_ASSIGNED' ? `<div class="badge badge-info" style="margin-bottom:8px">Rider Pickup OTP: <strong>${escapeHtml(o.pickupOtp)}</strong></div>` : ''}
-          <div style="display:flex;gap:8px;flex-wrap:wrap">
-            ${o.orderStatus === 'PLACED' ? `<button class="btn btn-sm btn-success" data-st="${escapeHtml(o.orderId)}" data-next="ACCEPTED">Accept</button><button class="btn btn-sm btn-danger" data-st="${escapeHtml(o.orderId)}" data-next="REJECTED">Reject</button>` : ''}
+          <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+            ${o.orderStatus === 'PLACED' ? `
+              <select class="select" id="prep-${escapeHtml(o.orderId)}" style="width:auto;min-height:36px;padding:4px 8px">
+                <option value="15">15 min prep</option><option value="20" selected>20 min prep</option><option value="30">30 min prep</option><option value="45">45 min prep</option>
+              </select>
+              <button class="btn btn-sm btn-success" data-st="${escapeHtml(o.orderId)}" data-next="ACCEPTED">Accept</button>
+              <button class="btn btn-sm btn-danger" data-st="${escapeHtml(o.orderId)}" data-next="REJECTED">Reject</button>` : ''}
             ${o.orderStatus === 'ACCEPTED' ? `<button class="btn btn-sm btn-primary" data-st="${escapeHtml(o.orderId)}" data-next="PREPARING">Start Preparing</button>` : ''}
             ${o.orderStatus === 'PREPARING' ? `<button class="btn btn-sm btn-success" data-st="${escapeHtml(o.orderId)}" data-next="READY_FOR_PICKUP">Mark Ready for Pickup</button>` : ''}
           </div>
-        </div>`).join('') : '<div class="empty-state">No orders yet.</div>'}
+        </div>`).join('') : '<div class="empty-state">No orders in this view.</div>'}
     `;
+    root.querySelectorAll('[data-of]').forEach((b) => b.addEventListener('click', () => { orderFilter = b.dataset.of; render(); }));
+    root.querySelector('#btn-toggle-open')?.addEventListener('click', async (e) => {
+      e.currentTarget.disabled = true;
+      try {
+        await workerApi('/api/restaurant/profile', { isOpen: !restaurantDoc?.isOpen });
+        showToast('Store status updated!', 'success');
+      } catch (err) { showToast(err.message, 'error'); e.currentTarget.disabled = false; }
+    });
     root.querySelectorAll('[data-st]').forEach((b) => b.addEventListener('click', async () => {
       const orig = b.textContent;
       b.disabled = true; b.textContent = 'Updating...';
       try {
-        await workerApi('/api/orders/status', { orderId: b.dataset.st, nextStatus: b.dataset.next });
+        const prepSel = document.getElementById(`prep-${b.dataset.st}`);
+        await workerApi('/api/orders/status', {
+          orderId: b.dataset.st, nextStatus: b.dataset.next,
+          ...(prepSel ? { prepMins: Number(prepSel.value) } : {})
+        });
         showToast(`Order updated to ${STATUS_LABELS[b.dataset.next] || b.dataset.next}`, 'success');
-      } catch (err) {
-        showToast(err.message, 'error');
-        b.disabled = false; b.textContent = orig;
-      }
+      } catch (err) { showToast(err.message, 'error'); b.disabled = false; b.textContent = orig; }
     }));
   } else if (activeTab === 'menu') {
+    const editing = editingItemId ? menuItems.find((x) => x.itemId === editingItemId) : null;
+    const varText = (editing?.variants || []).map((v) => `${v.name}: ${(Number(v.priceDeltaPaise || 0) / 100).toFixed(0)}`).join('\n');
+    const addText = (editing?.addOns || []).map((a) => `${a.name}: ${(Number(a.pricePaise || 0) / 100).toFixed(0)}`).join('\n');
+
     root.innerHTML = `
       ${errBanner}
-      <h2 style="margin-top:0">Menu &amp; Stock (${menuItems.length})</h2>
+      <h2 style="margin-top:0">Menu, Categories, Variants &amp; Stock (${menuItems.length})</h2>
       <form class="card" id="add-item-form" style="margin-bottom:16px">
-        <h3 style="margin-top:0">Add Menu Item (Base Price)</h3>
-        <div class="grid-3">
-          <input class="input" name="title" required placeholder="Dish Name" />
-          <input class="input" name="price" type="number" min="1" step="0.5" required placeholder="Base Price (INR)" />
-          <select class="select" name="veg"><option value="true">Veg</option><option value="false">Non-Veg</option></select>
+        <div style="display:flex;justify-content:space-between;align-items:center">
+          <h3 style="margin-top:0">${editing ? `Edit Dish: ${escapeHtml(editing.title)}` : 'Add New Menu Item (Base Price)'}</h3>
+          ${editing ? '<button type="button" class="btn btn-sm btn-outline" id="btn-cancel-edit">Cancel Edit</button>' : ''}
         </div>
-        <div class="form-group" style="margin-top:10px"><input class="input" name="description" placeholder="Short description" /></div>
-        <button class="btn btn-primary btn-sm" type="submit" id="btn-save-item">+ Save Item</button>
+        <div class="grid-3">
+          <div class="form-group"><label>Dish Name *</label><input class="input" name="title" required value="${escapeHtml(editing?.title || '')}" placeholder="Paneer Tikka" /></div>
+          <div class="form-group"><label>Category *</label><input class="input" name="category" required value="${escapeHtml(editing?.category || 'Main Course')}" placeholder="Biryani, Starters..." /></div>
+          <div class="form-group"><label>Base Price (INR) *</label><input class="input" name="price" type="number" min="1" step="0.5" required value="${editing ? (editing.basePricePaise / 100).toFixed(2) : ''}" /></div>
+        </div>
+        <div class="grid-3">
+          <div class="form-group"><label>Diet</label><select class="select" name="veg"><option value="true" ${editing?.veg !== false ? 'selected' : ''}>Veg</option><option value="false" ${editing?.veg === false ? 'selected' : ''}>Non-Veg</option></select></div>
+          <div class="form-group"><label>Stock Qty</label><input class="input" name="stock" type="number" min="0" value="${editing?.stock ?? 50}" /></div>
+          <div class="form-group"><label>Food Image URL (https://)</label><input class="input" name="imageUrl" value="${escapeHtml(editing?.imageUrl || '')}" placeholder="https://..." /></div>
+        </div>
+        <div class="form-group"><label>Description</label><input class="input" name="description" value="${escapeHtml(editing?.description || '')}" placeholder="Short appetizing description" /></div>
+        <div class="grid-2">
+          <div class="form-group"><label>Variants (one per line: Name: +INR)</label><textarea class="textarea" name="variants" rows="2" placeholder="Half: 0&#10;Full: 120">${escapeHtml(varText)}</textarea></div>
+          <div class="form-group"><label>Add-Ons (one per line: Name: INR)</label><textarea class="textarea" name="addOns" rows="2" placeholder="Butter Naan: 45&#10;Extra Cheese: 40">${escapeHtml(addText)}</textarea></div>
+        </div>
+        <button class="btn btn-primary btn-sm" type="submit" id="btn-save-item">${editing ? 'Update Menu Item' : '+ Save Menu Item'}</button>
       </form>
       <div class="grid-2">
-        ${menuItems.length ? menuItems.map((it) => `<div class="card" style="display:flex;justify-content:space-between;align-items:center;gap:10px">
-          <div><span class="diet-mark ${it.veg ? 'veg' : 'nonveg'}"></span> <strong>${escapeHtml(it.title)}</strong> — ${formatINR(it.basePricePaise)}</div>
-          <button class="btn btn-sm ${it.availability ? 'btn-secondary' : 'btn-outline'}" data-tog="${escapeHtml(it.itemId)}">${it.availability ? 'In Stock' : 'Out'}</button>
+        ${menuItems.length ? menuItems.map((it) => `<div class="card" style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap">
+          <div>
+            <span class="diet-mark ${it.veg ? 'veg' : 'nonveg'}"></span>
+            <strong>${escapeHtml(it.title)}</strong> — ${formatINR(it.basePricePaise)}
+            <div style="font-size:0.78rem;color:var(--text-secondary)">${escapeHtml(it.category || 'Main Course')} • Stock: ${it.stock ?? 50} • ${(it.variants || []).length} var / ${(it.addOns || []).length} add-ons</div>
+          </div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap">
+            <button class="btn btn-sm btn-outline" data-edit="${escapeHtml(it.itemId)}">Edit</button>
+            <button class="btn btn-sm ${it.availability ? 'btn-secondary' : 'btn-outline'}" data-tog="${escapeHtml(it.itemId)}">${it.availability ? 'In Stock' : 'Out'}</button>
+            <button class="btn btn-sm btn-danger" data-del="${escapeHtml(it.itemId)}">Delete</button>
+          </div>
         </div>`).join('') : '<div class="empty-state">No dishes added yet.</div>'}
       </div>
     `;
+    root.querySelector('#btn-cancel-edit')?.addEventListener('click', () => { editingItemId = null; render(); });
     root.querySelector('#add-item-form').addEventListener('submit', async (e) => {
       e.preventDefault(); const f = e.target; const btn = root.querySelector('#btn-save-item');
       btn.disabled = true; btn.textContent = 'Saving...';
       try {
         await workerApi('/api/menu/save', {
+          ...(editingItemId ? { itemId: editingItemId } : {}),
           title: f.title.value.trim(),
+          category: f.category.value.trim() || 'Main Course',
           description: f.description.value.trim(),
+          imageUrl: f.imageUrl.value.trim(),
           basePricePaise: Math.round(Number(f.price.value) * 100),
           veg: f.veg.value === 'true',
+          stock: Math.max(0, Math.round(Number(f.stock.value || 50))),
+          variants: parseVariantLines(f.variants.value),
+          addOns: parseAddOnLines(f.addOns.value),
           availability: true
         });
-        f.reset(); showToast('Menu item saved!', 'success');
+        editingItemId = null;
+        f.reset(); showToast('Menu item saved!', 'success'); scheduleRender(true);
       } catch (err) { showToast(err.message, 'error'); }
-      finally { btn.disabled = false; btn.textContent = '+ Save Item'; }
+      finally { btn.disabled = false; btn.textContent = '+ Save Menu Item'; }
     });
+    root.querySelectorAll('[data-edit]').forEach((b) => b.addEventListener('click', () => { editingItemId = b.dataset.edit; render(); }));
     root.querySelectorAll('[data-tog]').forEach((b) => b.addEventListener('click', async () => {
       const it = menuItems.find((x) => x.itemId === b.dataset.tog);
       if (!it) return;
       b.disabled = true;
       try {
         await workerApi('/api/menu/save', { ...it, availability: !it.availability });
-        showToast('Stock updated', 'info');
+        showToast('Stock updated', 'info'); scheduleRender(true);
+      } catch (err) { showToast(err.message, 'error'); b.disabled = false; }
+    }));
+    root.querySelectorAll('[data-del]').forEach((b) => b.addEventListener('click', async () => {
+      const it = menuItems.find((x) => x.itemId === b.dataset.del);
+      if (!it) return;
+      if (!(await confirmDialog('Delete Menu Item?', `Remove "${it.title}" from your menu?`, 'Delete'))) return;
+      b.disabled = true;
+      try {
+        await workerApi('/api/menu/delete', { itemId: it.itemId });
+        showToast('Menu item deleted', 'info'); scheduleRender(true);
+      } catch (err) { showToast(err.message, 'error'); b.disabled = false; }
+    }));
+  } else if (activeTab === 'reports') {
+    const delivered = orders.filter((o) => o.orderStatus === 'DELIVERED');
+    const todayStr = new Date().toISOString().slice(0, 10);
+    const monthStr = todayStr.slice(0, 7);
+    const todaySales = delivered.filter((o) => String(o.createdAt || '').startsWith(todayStr)).reduce((s, o) => s + Number(o.baseSubtotalPaise || 0), 0);
+    const monthSales = delivered.filter((o) => String(o.createdAt || '').startsWith(monthStr)).reduce((s, o) => s + Number(o.baseSubtotalPaise || 0), 0);
+    const commBps = Number(restaurantDoc?.commissionBps ?? 1500);
+    const totalBase = delivered.reduce((s, o) => s + Number(o.baseSubtotalPaise || 0), 0);
+    const totalComm = delivered.reduce((s, o) => s + Number(o.commissionPaise ?? Math.round((Number(o.baseSubtotalPaise || 0) * commBps) / 10000)), 0);
+    const netReceivable = Math.max(0, totalBase - totalComm);
+
+    root.innerHTML = `
+      ${errBanner}
+      <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:14px">
+        <h2 style="margin:0">Sales, Commission &amp; Settlement Reports</h2>
+        <button class="btn btn-sm btn-secondary" id="btn-export-sales">Export CSV</button>
+      </div>
+      <div class="grid-4" style="margin-bottom:18px">
+        <div class="kpi-card"><div class="kpi-label">Today's Base Sales</div><div class="kpi-value">${formatINR(todaySales)}</div></div>
+        <div class="kpi-card"><div class="kpi-label">This Month Sales</div><div class="kpi-value">${formatINR(monthSales)}</div></div>
+        <div class="kpi-card"><div class="kpi-label">Commission (${(commBps / 100).toFixed(1)}%)</div><div class="kpi-value">${formatINR(totalComm)}</div></div>
+        <div class="kpi-card"><div class="kpi-label">Net Payout Earned</div><div class="kpi-value">${formatINR(netReceivable)}</div></div>
+      </div>
+      <h3>Settlement Statements (${settlements.length})</h3>
+      <div class="table-wrap card"><table class="data-table"><thead><tr><th>Settlement</th><th>Orders</th><th>Base Total</th><th>Commission</th><th>Net Payout</th><th>Status</th></tr></thead><tbody>
+        ${settlements.length ? settlements.map((s) => `<tr>
+          <td><code>${escapeHtml(s.settlementId)}</code><br/><span style="font-size:0.75rem;color:var(--text-secondary)">${formatTimeAgo(s.createdAt)}</span></td>
+          <td>${s.orderCount}</td><td>${formatINR(s.baseTotalPaise)}</td><td>${formatINR(s.commissionTotalPaise)}</td>
+          <td><strong>${formatINR(s.netPayoutPaise)}</strong></td>
+          <td><span class="badge ${s.status === 'PAID' ? 'badge-success' : 'badge-warning'}">${escapeHtml(s.status)}</span></td>
+        </tr>`).join('') : '<tr><td colspan="6">No settlements generated by Super Admin yet.</td></tr>'}
+      </tbody></table></div>`;
+    root.querySelector('#btn-export-sales').addEventListener('click', () => {
+      exportRowsToCsv('swadzy_restaurant_sales.csv', ['Order ID', 'Date', 'Status', 'Base INR', 'Commission INR'],
+        delivered.map((o) => [o.orderId, o.createdAt, o.orderStatus, (o.baseSubtotalPaise / 100).toFixed(2), ((o.commissionPaise || 0) / 100).toFixed(2)]));
+    });
+  } else if (activeTab === 'staff') {
+    root.innerHTML = `
+      ${errBanner}
+      <h2 style="margin-top:0">Restaurant &amp; Kitchen Staff (${staffList.length})</h2>
+      <form class="card" id="rest-staff-form" style="margin-bottom:16px">
+        <h3 style="margin-top:0">Add Kitchen / Manager Staff</h3>
+        <div class="grid-4">
+          <input class="input" name="name" required placeholder="Staff Name" />
+          <input class="input" name="email" type="email" required placeholder="kitchen@restaurant.in" />
+          <input class="input" name="password" type="password" minlength="8" required placeholder="Password (8+ chars)" />
+          <select class="select" name="staffRole"><option value="kitchen">Kitchen KDS Only</option><option value="restaurant">Restaurant Manager</option></select>
+        </div>
+        <button class="btn btn-primary btn-sm" style="margin-top:10px" type="submit" id="btn-add-staff">+ Create Staff Login</button>
+      </form>
+      <div class="table-wrap card"><table class="data-table"><thead><tr><th>Name</th><th>Email</th><th>Role</th><th>Status</th><th>Action</th></tr></thead><tbody>
+        ${staffList.length ? staffList.map((st) => `<tr>
+          <td><strong>${escapeHtml(st.name)}</strong></td><td>${escapeHtml(st.email)}</td><td>${escapeHtml(st.role)}</td>
+          <td><span class="badge ${st.disabled ? 'badge-danger' : 'badge-success'}">${st.disabled ? 'Disabled' : 'Active'}</span></td>
+          <td><button class="btn btn-sm btn-outline" data-stog="${escapeHtml(st.staffUid)}" data-dis="${st.disabled ? '0' : '1'}">${st.disabled ? 'Reactivate' : 'Disable'}</button></td>
+        </tr>`).join('') : '<tr><td colspan="5">No extra staff accounts added yet.</td></tr>'}
+      </tbody></table></div>`;
+    root.querySelector('#rest-staff-form').addEventListener('submit', async (e) => {
+      e.preventDefault(); const f = e.target; const btn = root.querySelector('#btn-add-staff');
+      btn.disabled = true; btn.textContent = 'Creating...';
+      try {
+        await workerApi('/api/restaurant/staff/create', { name: f.name.value, email: f.email.value, password: f.password.value, staffRole: f.staffRole.value });
+        f.reset(); showToast('Staff login created!', 'success');
+      } catch (err) { showToast(err.message, 'error'); }
+      finally { btn.disabled = false; btn.textContent = '+ Create Staff Login'; }
+    });
+    root.querySelectorAll('[data-stog]').forEach((b) => b.addEventListener('click', async () => {
+      b.disabled = true;
+      try {
+        await workerApi('/api/restaurant/staff/toggle', { staffUid: b.dataset.stog, disabled: b.dataset.dis === '1' });
+        showToast('Staff access updated!', 'info');
       } catch (err) { showToast(err.message, 'error'); b.disabled = false; }
     }));
   } else if (activeTab === 'profile') {
     root.innerHTML = `
-      <h2 style="margin-top:0">Restaurant Profile</h2>
-      <div class="card" style="max-width:540px">
-        <p><strong>Name:</strong> ${escapeHtml(restaurantDoc?.name || restName)}<br/>
-        <strong>Address:</strong> ${escapeHtml(restaurantDoc?.address || '-')}<br/>
-        <strong>Hours:</strong> ${escapeHtml(restaurantDoc?.openingHours || '-')}<br/>
-        <strong>Status:</strong> ${restaurantDoc?.isOpen ? 'Open' : 'Closed'}<br/>
-        <strong>Restaurant ID:</strong> <code>${escapeHtml(session.claims.restaurantId || '')}</code></p>
-        <p style="font-size:0.82rem;color:var(--text-secondary)">To update restaurant credentials or Open/Closed status, contact Swadzy Super Admin.</p>
-      </div>`;
+      ${errBanner}
+      <h2 style="margin-top:0">Restaurant Profile, Branding &amp; Schedule</h2>
+      <form class="card" id="rest-prof-form" style="max-width:640px">
+        <div class="grid-2">
+          <div class="form-group"><label>Phone</label><input class="input" name="phone" value="${escapeHtml(restaurantDoc?.phone || '')}" /></div>
+          <div class="form-group"><label>Opening / Closing Schedule</label><input class="input" name="openingHours" value="${escapeHtml(restaurantDoc?.openingHours || '10:00 AM - 11:00 PM')}" /></div>
+        </div>
+        <div class="form-group"><label>Description</label><textarea class="textarea" name="description" rows="2">${escapeHtml(restaurantDoc?.description || '')}</textarea></div>
+        <div class="grid-2">
+          <div class="form-group"><label>Logo Image URL (https://)</label><input class="input" name="logoUrl" value="${escapeHtml(restaurantDoc?.logoUrl || '')}" /></div>
+          <div class="form-group"><label>Banner Image URL (https://)</label><input class="input" name="bannerUrl" value="${escapeHtml(restaurantDoc?.bannerUrl || restaurantDoc?.imageUrl || '')}" /></div>
+        </div>
+        <div class="grid-3">
+          <div class="form-group"><label>Default Prep (mins)</label><input class="input" name="defaultPrepMins" type="number" min="5" max="120" value="${restaurantDoc?.defaultPrepMins ?? 20}" /></div>
+          <div class="form-group"><label>Delivery Radius (km)</label><input class="input" name="deliveryRadiusKm" type="number" min="1" max="50" value="${restaurantDoc?.deliveryRadiusKm ?? 10}" /></div>
+          <div class="form-group"><label>Min Order (INR)</label><input class="input" name="minimumOrderInr" type="number" min="0" value="${((restaurantDoc?.minimumOrderPaise ?? 9900) / 100).toFixed(0)}" /></div>
+        </div>
+        <button class="btn btn-primary" type="submit" id="btn-save-prof">Save Profile Changes</button>
+      </form>`;
+    root.querySelector('#rest-prof-form').addEventListener('submit', async (e) => {
+      e.preventDefault(); const f = e.target; const btn = root.querySelector('#btn-save-prof');
+      btn.disabled = true; btn.textContent = 'Saving...';
+      try {
+        await workerApi('/api/restaurant/profile', {
+          phone: f.phone.value.trim(),
+          openingHours: f.openingHours.value.trim(),
+          description: f.description.value.trim(),
+          logoUrl: f.logoUrl.value.trim(),
+          bannerUrl: f.bannerUrl.value.trim(),
+          defaultPrepMins: Number(f.defaultPrepMins.value),
+          deliveryRadiusKm: Number(f.deliveryRadiusKm.value),
+          minimumOrderPaise: Math.round(Number(f.minimumOrderInr.value || 0) * 100)
+        });
+        showToast('Restaurant profile saved!', 'success');
+      } catch (err) { showToast(err.message, 'error'); }
+      finally { btn.disabled = false; btn.textContent = 'Save Profile Changes'; }
+    });
   }
 }
 
@@ -172,34 +357,29 @@ async function startSession(sess) {
   render();
 
   const restId = session.claims?.restaurantId;
-  if (!restId) {
-    listenError = 'Account is missing restaurantId claim. Ask Super Admin to re-create this restaurant account.';
-    render();
-    return;
-  }
-
+  if (!restId) { listenError = 'Account is missing restaurantId claim.'; render(); return; }
   const fb = await getFirebaseServices();
   const { db, fsMod } = fb;
-  const onErr = (label) => (err) => {
-    console.error(`[Restaurant ${label}]`, err);
-    listenError = `${label}: ${err.message || err.code}`;
-    scheduleRender(true);
-  };
+  const onErr = (label) => (err) => { console.error(`[Restaurant ${label}]`, err); listenError = `${label}: ${err.message || err.code}`; scheduleRender(true); };
 
   unsubs.push(
-    fsMod.onSnapshot(fsMod.doc(db, 'restaurants', restId), (s) => {
-      if (s.exists()) { restaurantDoc = s.data(); scheduleRender(); }
-    }, onErr('restaurant')),
+    fsMod.onSnapshot(fsMod.doc(db, 'restaurants', restId), (s) => { if (s.exists()) { restaurantDoc = s.data(); scheduleRender(); } }, onErr('restaurant')),
     fsMod.onSnapshot(fsMod.query(fsMod.collection(db, 'restaurantMenuItems'), fsMod.where('restaurantId', '==', restId)), (snap) => {
-      menuItems = snap.docs.map((d) => ({ itemId: d.id, ...d.data() }))
-        .sort((a, b) => String(a.title || '').localeCompare(String(b.title || '')));
+      menuItems = snap.docs.map((d) => ({ itemId: d.id, ...d.data() })).sort((a, b) => String(a.title || '').localeCompare(String(b.title || '')));
       scheduleRender();
     }, onErr('menu')),
     fsMod.onSnapshot(fsMod.query(fsMod.collection(db, 'restaurantOrders'), fsMod.where('restaurantId', '==', restId)), (snap) => {
-      orders = snap.docs.map((d) => ({ orderId: d.id, ...d.data() }))
-        .sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
+      orders = snap.docs.map((d) => ({ orderId: d.id, ...d.data() })).sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
       scheduleRender();
-    }, onErr('orders'))
+    }, onErr('orders')),
+    fsMod.onSnapshot(fsMod.query(fsMod.collection(db, 'settlements'), fsMod.where('restaurantId', '==', restId)), (snap) => {
+      settlements = snap.docs.map((d) => ({ settlementId: d.id, ...d.data() })).sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
+      scheduleRender();
+    }, () => {}),
+    fsMod.onSnapshot(fsMod.query(fsMod.collection(db, 'restaurantStaff'), fsMod.where('restaurantId', '==', restId)), (snap) => {
+      staffList = snap.docs.map((d) => ({ staffUid: d.id, ...d.data() }));
+      scheduleRender();
+    }, () => {})
   );
 }
 

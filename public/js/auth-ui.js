@@ -1,6 +1,6 @@
 import { isFirebaseConfigured } from './firebase-config.js';
 import { getFirebaseServices } from './firebase-client.js';
-import { escapeHtml, showToast } from './ui-utils.js';
+import { showToast } from './ui-utils.js';
 
 const KEY = 'swadzy_demo_user';
 
@@ -101,7 +101,8 @@ export function openAuthModal(onSuccess) {
         } catch (_) {}
         const displayName = cred.user.displayName || name || email.split('@')[0];
         b.remove();
-        showToast(`Signed in as ${escapeHtml(displayName)}`, 'success');
+        // MED-06 FIX: showToast uses textContent; do not double-escape HTML entities
+        showToast(`Signed in as ${displayName}`, 'success');
         onSuccess && onSuccess({ uid: cred.user.uid, displayName, email: cred.user.email, role, isGuest: false });
       } else {
         const u = { uid: 'demo_customer_1', displayName: name || email.split('@')[0], email, role: 'customer', isGuest: false };

@@ -72,3 +72,21 @@ body.customer-page.staff-mode .portal-switcher { display: flex; }
   .dash-main { padding: 14px; }
 }
 .staff-login-card { max-width: 420px; margin: 40px auto; padding: 24px; }
+
+/* ==================== SWADZY V4.0 PREMIUM UI ENHANCEMENTS ==================== */
+.skeleton-card { background: linear-gradient(90deg, #F5EFEA 25%, #FFF8F0 50%, #F5EFEA 75%); background-size: 200% 100%; animation: sw-shimmer 1.3s infinite; border-radius: var(--radius-md); height: 180px; }
+@keyframes sw-shimmer { 0% { background-position: 200% 0; } 100% { background-position: -200% 0; } }
+.filter-bar { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin: 8px 0 14px; }
+.filter-bar .select { width: auto; min-height: 36px; padding: 6px 12px; font-size: 0.84rem; }
+.fav-btn { position: absolute; top: 10px; left: 10px; width: 34px; height: 34px; border-radius: 50%; border: none; background: rgba(255,255,255,0.92); color: var(--brand-red-orange); font-size: 1.05rem; cursor: pointer; display: inline-flex; align-items: center; justify-content: center; box-shadow: var(--shadow-sm); }
+.fav-btn.active { background: var(--brand-red-orange); color: #FFF; }
+.featured-ribbon { position: absolute; bottom: 10px; right: 10px; background: var(--brand-gold); color: var(--brand-burgundy); font-size: 0.7rem; font-weight: 800; padding: 3px 8px; border-radius: var(--radius-pill); text-transform: uppercase; }
+.notif-btn { position: relative; }
+.notif-dot { position: absolute; top: -4px; right: -4px; background: var(--danger); color: #FFF; font-size: 0.68rem; font-weight: 800; min-width: 18px; height: 18px; border-radius: 999px; display: inline-flex; align-items: center; justify-content: center; padding: 0 4px; }
+.kds-card.priority-high { border-color: #FF4D4F; box-shadow: 0 0 0 2px rgba(255,77,79,0.28); }
+.kds-card.delayed { border-color: #FAA61A; }
+.stat-pill { display: inline-flex; align-items: center; gap: 6px; padding: 6px 12px; border-radius: var(--radius-pill); background: var(--bg-subtle); font-size: 0.82rem; font-weight: 700; color: var(--brand-burgundy); }
+.tab-pills { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 14px; }
+.menu-thumb { width: 72px; height: 72px; border-radius: 12px; object-fit: cover; flex-shrink: 0; border: 1px solid var(--border-color); }
+.rest-card { transition: transform 0.16s ease, box-shadow 0.16s ease; }
+.rest-card:hover { transform: translateY(-2px); box-shadow: var(--shadow-md); }

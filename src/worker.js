@@ -1,19 +1,55 @@
 /**
- * SWADZY V3.5.2 — PRODUCTION CLOUDFLARE WORKER BACKEND
- * Upgrades over V3.5.1:
- * - Module-level caching of Service Account JSON, RS256 Private Key & JWK Public Keys (fast warm requests)
- * - Parallel Firestore reads (Promise.all) + atomic batch commits (:commit) instead of 6 sequential calls
- * - Conditional writes on login (skip resetting rate limits / rewriting identical staff_sessions)
- * - Safe Firestore transaction rollback on 404/409 in /api/rider/claim
- * - Unconditional riderJobs creation on READY_FOR_PICKUP (fallback if customerOrders missing)
- * - Complete Rider lifecycle: /api/rider/claim, /api/rider/reject, /api/rider/pickup (OTP), /api/rider/deliver (OTP + COD)
- * - Customer/Admin cancel: /api/orders/cancel
- * - Super Admin tools: /api/admin/sync-rider-jobs, /api/admin/restaurant/toggle, /api/admin/menu/delete
+ * SWADZY V4.0 — PREMIUM PRODUCTION CLOUDFLARE WORKER BACKEND
+ * Built strictly atop the approved Stage 1 Bug-Fixed foundation.
+ * Preserves every Stage 1 security fix while adding V4.0 enterprise automation,
+ * Razorpay gateway structure (credential-gated), wallet ledger, settlements,
+ * auto/manual rider dispatch, KDS priority/delay alerts, restaurant staff RBAC,
+ * multi-city/zone support, notifications, and login/audit trails.
  */
+import {
+  assertValidDocId,
+  haversineKm,
+  computeSellingPricePaise,
+  normalizeCouponDoc,
+  computeDeliveryFeePaise,
+  computePeakHourChargePaise,
+  computeCommissionAndSettlement,
+  computeRiderEarningsPaise,
+  calculateOrderPricing
+} from './pricing.js';
+import {
+  isRazorpayConfigured,
+  verifyRazorpayPaymentSignature,
+  verifyRazorpayWebhookSignature,
+  createRazorpayOrder,
+  createRazorpayRefund
+} from './razorpay.js';
+
+export {
+  assertValidDocId,
+  haversineKm,
+  computeSellingPricePaise,
+  normalizeCouponDoc,
+  computeDeliveryFeePaise,
+  computePeakHourChargePaise,
+  computeCommissionAndSettlement,
+  computeRiderEarningsPaise,
+  calculateOrderPricing,
+  isRazorpayConfigured,
+  verifyRazorpayPaymentSignature,
+  verifyRazorpayWebhookSignature
+};
 
 const ITERATIONS = 100000;
+const MIN_PBKDF2_ITERATIONS = 10000;
+const MAX_PBKDF2_ITERATIONS = 100000;
 const MAX_LOGIN_FAILURES = 5;
+const MAX_IP_LOGIN_FAILURES = 20;
 const LOCK_DURATION_MS = 15 * 60 * 1000;
+const OTP_TTL_MS = 6 * 60 * 60 * 1000;
+const MAX_OTP_ATTEMPTS = 5;
+const MAX_BATCH_OPS = 450;
+const TERMINAL_ORDER_STATES = ['DELIVERED', 'CANCELLED', 'REJECTED'];
 
 let cachedSaRaw = null;
 let cachedSa = null;
@@ -24,14 +60,89 @@ let cachedCerts = null;
 let cachedCertsExp = 0;
 const cachedPubKeys = new Map();
 
-function json(data, status = 200) {
+export function __resetWorkerCachesForTests() {
+  cachedSaRaw = null;
+  cachedSa = null;
+  cachedPrivKey = null;
+  cachedAccessToken = null;
+  cachedAccessTokenExp = 0;
+  cachedCerts = null;
+  cachedCertsExp = 0;
+  cachedPubKeys.clear();
+}
+
+function getCorsHeaders(request, env) {
+  const origin = request?.headers?.get('Origin');
+  if (!origin) return {};
+  const reqOrigin = request?.url ? new URL(request.url).origin : '';
+  const allowedList = String(env?.ALLOWED_ORIGINS || '')
+    .split(',')
+    .map((x) => x.trim())
+    .filter(Boolean);
+  if (origin === reqOrigin || allowedList.includes(origin)) {
+    return {
+      'Access-Control-Allow-Origin': origin,
+      'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+      'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Razorpay-Signature',
+      'Vary': 'Origin'
+    };
+  }
+  return { 'Vary': 'Origin' };
+}
+
+function json(data, status = 200, request = null, env = null) {
   return new Response(JSON.stringify(data), {
     status,
     headers: {
       'Content-Type': 'application/json; charset=utf-8',
-      'Cache-Control': 'no-store'
+      'Cache-Control': 'no-store',
+      'X-Content-Type-Options': 'nosniff',
+      'X-Frame-Options': 'DENY',
+      'Referrer-Policy': 'strict-origin-when-cross-origin',
+      ...getCorsHeaders(request, env)
     }
   });
+}
+
+async function readJsonBody(request) {
+  let parsed;
+  try {
+    parsed = await request.json();
+  } catch (_) {
+    throw Object.assign(new Error('Invalid JSON request body.'), { status: 400 });
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw Object.assign(new Error('Request body must be a JSON object.'), { status: 400 });
+  }
+  return parsed;
+}
+
+export function generateSecureId(prefix = 'id') {
+  const rand = new Uint8Array(6);
+  crypto.getRandomValues(rand);
+  const hex = Array.from(rand).map((b) => b.toString(16).padStart(2, '0')).join('');
+  return `${prefix}_${Date.now().toString(36)}_${hex}`;
+}
+
+export function generateSecureOtp(digits = 4) {
+  const min = 10 ** (digits - 1);
+  const range = 9 * min;
+  const maxUint32 = 0x100000000;
+  const limit = maxUint32 - (maxUint32 % range);
+  const buf = new Uint32Array(1);
+  while (true) {
+    crypto.getRandomValues(buf);
+    if (buf[0] < limit) return String(min + (buf[0] % range));
+  }
+}
+
+function timingSafeEqualStr(a, b) {
+  const s1 = String(a ?? '');
+  const s2 = String(b ?? '');
+  const len = Math.max(s1.length, s2.length);
+  let diff = s1.length ^ s2.length;
+  for (let i = 0; i < len; i++) diff |= (s1.charCodeAt(i) || 0) ^ (s2.charCodeAt(i) || 0);
+  return diff === 0;
 }
 
 function b64urlEncode(bytes) {
@@ -42,6 +153,7 @@ function b64urlEncode(bytes) {
 }
 
 function b64urlDecode(str) {
+  if (typeof str !== 'string' || !str.length) throw new Error('Empty base64url segment');
   const pad = str.length % 4 === 0 ? '' : '='.repeat(4 - (str.length % 4));
   const b64 = str.replace(/-/g, '+').replace(/_/g, '/') + pad;
   const bin = atob(b64);
@@ -51,15 +163,15 @@ function b64urlDecode(str) {
 }
 
 function pemToArrayBuffer(pem) {
-  const clean = pem.replace(/-----BEGIN [^-]+-----/, '').replace(/-----END [^-]+-----/, '').replace(/\s+/g, '');
+  const clean = String(pem || '').replace(/-----BEGIN [^-]+-----/, '').replace(/-----END [^-]+-----/, '').replace(/\s+/g, '');
   const bin = atob(clean);
   const buf = new Uint8Array(bin.length);
   for (let i = 0; i < bin.length; i++) buf[i] = bin.charCodeAt(i);
   return buf.buffer;
 }
 
-// ==================== PBKDF2 PASSWORD HASHING (WebCrypto) ====================
-async function hashPassword(password) {
+// ==================== PBKDF2 PASSWORD HASHING ====================
+export async function hashPassword(password) {
   const salt = crypto.getRandomValues(new Uint8Array(16));
   const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(password), 'PBKDF2', false, ['deriveBits']);
   const bits = await crypto.subtle.deriveBits({ name: 'PBKDF2', salt, iterations: ITERATIONS, hash: 'SHA-256' }, key, 256);
@@ -67,35 +179,31 @@ async function hashPassword(password) {
   return `pbkdf2_sha256$${ITERATIONS}$${toB64(salt)}$${toB64(new Uint8Array(bits))}`;
 }
 
-async function verifyPassword(password, storedHash) {
-  if (!storedHash || !storedHash.startsWith('pbkdf2_sha256$')) return false;
-  const parts = storedHash.split('$');
-  if (parts.length !== 4) return false;
-  const iters = Number(parts[1]);
-  const fromB64 = (s) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
-  const salt = fromB64(parts[2]);
-  const expected = fromB64(parts[3]);
-  const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(password), 'PBKDF2', false, ['deriveBits']);
-  const bits = new Uint8Array(await crypto.subtle.deriveBits({ name: 'PBKDF2', salt, iterations: iters, hash: 'SHA-256' }, key, 256));
-  if (bits.length !== expected.length) return false;
-  let diff = 0;
-  for (let i = 0; i < bits.length; i++) diff |= bits[i] ^ expected[i];
-  return diff === 0;
+export async function verifyPassword(password, storedHash) {
+  try {
+    if (!storedHash || typeof storedHash !== 'string' || !storedHash.startsWith('pbkdf2_sha256$')) return false;
+    const parts = storedHash.split('$');
+    if (parts.length !== 4) return false;
+    const iters = Number(parts[1]);
+    if (!Number.isInteger(iters) || iters < MIN_PBKDF2_ITERATIONS || iters > MAX_PBKDF2_ITERATIONS) return false;
+    const fromB64 = (s) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
+    const salt = fromB64(parts[2]);
+    const expected = fromB64(parts[3]);
+    if (!salt.length || expected.length !== 32) return false;
+    const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(String(password ?? '')), 'PBKDF2', false, ['deriveBits']);
+    const bits = new Uint8Array(await crypto.subtle.deriveBits({ name: 'PBKDF2', salt, iterations: iters, hash: 'SHA-256' }, key, 256));
+    if (bits.length !== expected.length) return false;
+    let diff = 0;
+    for (let i = 0; i < bits.length; i++) diff |= bits[i] ^ expected[i];
+    return diff === 0;
+  } catch (_) {
+    return false;
+  }
 }
 
 async function sha256Hex(text) {
   const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
   return Array.from(new Uint8Array(buf)).map((b) => b.toString(16).padStart(2, '0')).join('');
-}
-
-// ==================== SERVER-SIDE MARKUP CALCULATION ====================
-export function computeSellingPricePaise(basePricePaise, { markupEnabled = true, noMarkup = false, mrpPaise = null } = {}) {
-  const base = Math.max(0, Math.round(Number(basePricePaise || 0)));
-  let selling = (markupEnabled && !noMarkup) ? Math.round(base * 1.10) : base;
-  if (mrpPaise !== null && mrpPaise !== undefined && Number(mrpPaise) > 0) {
-    selling = Math.min(selling, Math.round(Number(mrpPaise)));
-  }
-  return selling;
 }
 
 // ==================== FIREBASE SERVICE ACCOUNT & CACHED JWT KEYS ====================
@@ -227,72 +335,136 @@ function fsDocName(env, path) {
   return `projects/${sa.project_id}/databases/(default)/documents/${path}`;
 }
 
-async function fsGet(env, path) {
+async function fsGetRaw(env, path, transaction = undefined) {
   const token = await getGoogleAccessToken(env);
-  const res = await fetch(`${fsBaseUrl(env)}/${path}`, { headers: { Authorization: `Bearer ${token}` } });
+  const qs = transaction ? `?transaction=${encodeURIComponent(transaction)}` : '';
+  const res = await fetch(`${fsBaseUrl(env)}/${path}${qs}`, { headers: { Authorization: `Bearer ${token}` } });
   if (res.status === 404) return null;
   if (!res.ok) throw new Error(`Firestore GET ${path} failed: ${res.status}`);
-  return docToObj(await res.json());
+  return await res.json();
 }
 
-async function fsList(env, collection, pageSize = 200) {
-  const token = await getGoogleAccessToken(env);
-  const res = await fetch(`${fsBaseUrl(env)}/${collection}?pageSize=${pageSize}`, {
-    headers: { Authorization: `Bearer ${token}` }
-  });
-  if (res.status === 404) return [];
-  if (!res.ok) throw new Error(`Firestore LIST ${collection} failed: ${res.status}`);
-  const data = await res.json();
-  return (data.documents || []).map((d) => ({
-    _id: d.name.split('/').pop(),
-    ...docToObj(d)
-  }));
+async function fsGet(env, path, transaction = undefined) {
+  const doc = await fsGetRaw(env, path, transaction);
+  return doc ? docToObj(doc) : null;
 }
 
-async function fsSet(env, path, obj) {
+async function fsList(env, collection, pageSize = 200, maxPages = 20) {
   const token = await getGoogleAccessToken(env);
-  const res = await fetch(`${fsBaseUrl(env)}/${path}`, {
-    method: 'PATCH',
+  const results = [];
+  let pageToken = '';
+  for (let page = 0; page < maxPages; page++) {
+    const qs = new URLSearchParams({ pageSize: String(pageSize) });
+    if (pageToken) qs.set('pageToken', pageToken);
+    const res = await fetch(`${fsBaseUrl(env)}/${collection}?${qs.toString()}`, {
+      headers: { Authorization: `Bearer ${token}` }
+    });
+    if (res.status === 404) return results;
+    if (!res.ok) throw new Error(`Firestore LIST ${collection} failed: ${res.status}`);
+    const data = await res.json();
+    for (const d of (data.documents || [])) {
+      results.push({ _id: d.name.split('/').pop(), ...docToObj(d) });
+    }
+    if (!data.nextPageToken) break;
+    pageToken = data.nextPageToken;
+  }
+  return results;
+}
+
+async function fsBeginTransaction(env) {
+  const token = await getGoogleAccessToken(env);
+  const res = await fetch(`${fsBaseUrl(env)}:beginTransaction`, {
+    method: 'POST',
     headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ fields: toFsFields(obj) })
+    body: JSON.stringify({ options: { readWrite: {} } })
   });
-  if (!res.ok) throw new Error(`Firestore SET ${path} failed: ${await res.text()}`);
-  return true;
+  if (!res.ok) throw new Error('Could not start Firestore transaction.');
+  const { transaction } = await res.json();
+  return transaction;
 }
 
 async function fsBatchWrite(env, writes, transaction = undefined) {
   if (!writes.length) return true;
   const token = await getGoogleAccessToken(env);
-  const body = { writes };
-  if (transaction) body.transaction = transaction;
-  const res = await fetch(`${fsBaseUrl(env)}:commit`, {
-    method: 'POST',
-    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
-    body: JSON.stringify(body)
-  });
-  if (!res.ok) {
-    const txt = await res.text();
-    const err = new Error(`Firestore batch commit failed: ${res.status} ${txt}`);
-    err.status = res.status === 409 || /FAILED_PRECONDITION|ABORTED/.test(txt) ? 409 : 500;
-    throw err;
+  if (transaction) {
+    const res = await fetch(`${fsBaseUrl(env)}:commit`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ writes, transaction })
+    });
+    if (!res.ok) {
+      const txt = await res.text();
+      const err = new Error(`Firestore transaction commit failed: ${res.status} ${txt}`);
+      err.status = res.status === 409 || /FAILED_PRECONDITION|ABORTED|ALREADY_EXISTS/.test(txt) ? 409 : 500;
+      throw err;
+    }
+    return true;
+  }
+
+  for (let i = 0; i < writes.length; i += MAX_BATCH_OPS) {
+    const chunk = writes.slice(i, i + MAX_BATCH_OPS);
+    const res = await fetch(`${fsBaseUrl(env)}:commit`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ writes: chunk })
+    });
+    if (!res.ok) {
+      const txt = await res.text();
+      const err = new Error(`Firestore batch commit failed: ${res.status} ${txt}`);
+      err.status = res.status === 409 || /FAILED_PRECONDITION|ABORTED|ALREADY_EXISTS/.test(txt) ? 409 : 500;
+      throw err;
+    }
   }
   return true;
 }
 
-function makeUpdateWrite(env, path, obj) {
-  return { update: { name: fsDocName(env, path), fields: toFsFields(obj) } };
+function makeUpdateWrite(env, path, obj, currentDocument = undefined) {
+  const w = { update: { name: fsDocName(env, path), fields: toFsFields(obj) } };
+  if (currentDocument) w.currentDocument = currentDocument;
+  return w;
 }
 
-function makePatchWrite(env, path, partialObj) {
+function makePatchWrite(env, path, partialObj, currentDocument = undefined) {
   const fieldPaths = Object.keys(partialObj).filter((k) => partialObj[k] !== undefined);
-  return {
+  const w = {
     update: { name: fsDocName(env, path), fields: toFsFields(partialObj) },
     updateMask: { fieldPaths }
   };
+  if (currentDocument) w.currentDocument = currentDocument;
+  return w;
 }
 
 function makeDeleteWrite(env, path) {
   return { delete: fsDocName(env, path) };
+}
+
+function makeAuditWrite(env, { actorUid, actorRole, action, targetId, details = '' }) {
+  const logId = generateSecureId('log');
+  return makeUpdateWrite(env, `auditLogs/${logId}`, {
+    logId,
+    actorUid: String(actorUid || 'system'),
+    actorRole: String(actorRole || 'system'),
+    action: String(action || ''),
+    targetId: String(targetId || ''),
+    details: String(details || '').slice(0, 300),
+    createdAt: new Date().toISOString()
+  });
+}
+
+function makeNotificationWrite(env, { targetUid, targetRole = 'customer', title, body, orderId = null, type = 'order' }) {
+  if (!targetUid) return null;
+  const notifId = generateSecureId('ntf');
+  return makeUpdateWrite(env, `notifications/${notifId}`, {
+    notifId,
+    targetUid: String(targetUid),
+    targetRole: String(targetRole),
+    type: String(type),
+    title: String(title || '').slice(0, 120),
+    body: String(body || '').slice(0, 400),
+    orderId: orderId || null,
+    read: false,
+    createdAt: new Date().toISOString()
+  });
 }
 
 async function fsRollback(env, transaction) {
@@ -310,21 +482,35 @@ async function fsRollback(env, transaction) {
 // ==================== FIREBASE ID TOKEN VERIFICATION ====================
 async function verifyFirebaseIdToken(env, idToken) {
   if (!idToken) throw Object.assign(new Error('Missing Authorization Bearer token.'), { status: 401 });
-  const parts = idToken.split('.');
+  const parts = String(idToken).split('.');
   if (parts.length !== 3) throw Object.assign(new Error('Malformed token.'), { status: 401 });
-  const header = JSON.parse(new TextDecoder().decode(b64urlDecode(parts[0])));
-  const payload = JSON.parse(new TextDecoder().decode(b64urlDecode(parts[1])));
+
+  let header, payload;
+  try {
+    header = JSON.parse(new TextDecoder().decode(b64urlDecode(parts[0])));
+    payload = JSON.parse(new TextDecoder().decode(b64urlDecode(parts[1])));
+  } catch (_) {
+    throw Object.assign(new Error('Malformed token encoding.'), { status: 401 });
+  }
+
+  if (header?.alg !== 'RS256' || !header?.kid) {
+    throw Object.assign(new Error('Invalid token algorithm or key ID.'), { status: 401 });
+  }
+
   const sa = getServiceAccount(env);
   const now = Math.floor(Date.now() / 1000);
 
   if (payload.aud !== sa.project_id) throw Object.assign(new Error('Invalid token audience.'), { status: 401 });
   if (payload.iss !== `https://securetoken.google.com/${sa.project_id}`) throw Object.assign(new Error('Invalid token issuer.'), { status: 401 });
-  if (!payload.exp || payload.exp < now) throw Object.assign(new Error('Token expired. Please sign in again.'), { status: 401 });
+  if (!payload.sub || typeof payload.sub !== 'string') throw Object.assign(new Error('Invalid token subject.'), { status: 401 });
+  if (!payload.exp || Number(payload.exp) <= now) throw Object.assign(new Error('Token expired. Please sign in again.'), { status: 401 });
+  if (payload.iat && Number(payload.iat) > now + 300) throw Object.assign(new Error('Token issued in the future.'), { status: 401 });
 
   let pubKey = cachedPubKeys.get(header.kid);
   if (!pubKey || !cachedCerts || now > cachedCertsExp) {
     if (!cachedCerts || now > cachedCertsExp) {
       const r = await fetch('https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com');
+      if (!r.ok) throw Object.assign(new Error('Failed to fetch Firebase signing keys.'), { status: 503 });
       const jwks = await r.json();
       cachedCerts = jwks.keys || [];
       cachedCertsExp = now + 3600;
@@ -336,10 +522,17 @@ async function verifyFirebaseIdToken(env, idToken) {
     cachedPubKeys.set(header.kid, pubKey);
   }
 
+  let sigBytes;
+  try {
+    sigBytes = b64urlDecode(parts[2]);
+  } catch (_) {
+    throw Object.assign(new Error('Malformed token signature.'), { status: 401 });
+  }
+
   const valid = await crypto.subtle.verify(
     'RSASSA-PKCS1-v1_5',
     pubKey,
-    b64urlDecode(parts[2]),
+    sigBytes,
     new TextEncoder().encode(`${parts[0]}.${parts[1]}`)
   );
   if (!valid) throw Object.assign(new Error('Invalid token signature.'), { status: 401 });
@@ -357,7 +550,7 @@ async function requireAuth(request, env, allowedRoles = []) {
     throw Object.assign(new Error(`Forbidden: requires ${allowedRoles.join(' or ')} role (current: ${role}).`), { status: 403 });
   }
 
-  if (['superadmin', 'restaurant', 'rider'].includes(role)) {
+  if (['superadmin', 'restaurant', 'kitchen', 'rider'].includes(role)) {
     const sess = await fsGet(env, `staff_sessions/${uid}`);
     if (!sess || sess.disabled === true || Number(sess.sessionVersion) !== Number(claims.sessionVersion)) {
       throw Object.assign(new Error('Session revoked or expired. Please login again.'), { status: 401 });
@@ -366,7 +559,7 @@ async function requireAuth(request, env, allowedRoles = []) {
   return { uid, role, claims };
 }
 
-function buildRiderJobDoc(orderId, { rOrd, cOrd, aOrd, nowIso }) {
+function buildRiderJobDoc(orderId, { rOrd, cOrd, aOrd, nowIso, assignedRiderUid = null, estimatedRiderPayPaise = 2500 }) {
   const src = cOrd || rOrd || aOrd || {};
   const paymentMethod = cOrd?.paymentMethod || 'COD';
   const totalPaise = Number(cOrd?.totalPaise ?? aOrd?.totalPaise ?? rOrd?.baseSubtotalPaise ?? 0);
@@ -378,68 +571,139 @@ function buildRiderJobDoc(orderId, { rOrd, cOrd, aOrd, nowIso }) {
     customerInstructions: cOrd?.customerInstructions || rOrd?.customerInstructions || '',
     amountToCollectPaise: paymentMethod === 'COD' ? totalPaise : 0,
     paymentMethod,
+    distanceKm: cOrd?.distanceKm ?? aOrd?.distanceKm ?? null,
+    riderPayPaise: Number(aOrd?.estimatedRiderPayPaise ?? estimatedRiderPayPaise),
     itemCount: (rOrd?.itemSnapshots || cOrd?.itemSnapshots || []).reduce((s, i) => s + Number(i.quantity || 1), 0),
-    orderStatus: 'READY_FOR_PICKUP',
-    assignedRiderUid: null,
+    orderStatus: assignedRiderUid ? 'RIDER_ASSIGNED' : 'READY_FOR_PICKUP',
+    assignedRiderUid,
     rejectedByUids: [],
     createdAt: src.createdAt || nowIso,
     updatedAt: nowIso
   };
 }
 
-// ==================== API ROUTE HANDLERS ====================
+// Finds nearest approved, non-suspended, online rider with no active job
+async function findAutoAssignRider(env, rest) {
+  const [riders, jobs] = await Promise.all([
+    fsList(env, 'riderProfiles'),
+    fsList(env, 'riderJobs')
+  ]);
+  const busyUids = new Set(
+    jobs
+      .filter((j) => j.assignedRiderUid && ['RIDER_ASSIGNED', 'OUT_FOR_DELIVERY'].includes(j.orderStatus))
+      .map((j) => j.assignedRiderUid)
+  );
+  const eligible = riders.filter((r) =>
+    r.approvalStatus === 'approved' &&
+    r.suspended !== true &&
+    r.availability === true &&
+    !busyUids.has(r.riderUid || r._id)
+  );
+  if (!eligible.length) return null;
+
+  eligible.sort((a, b) => {
+    const da = (rest && Number.isFinite(Number(a.lastLat)) && Number.isFinite(Number(a.lastLng)))
+      ? (haversineKm(rest.lat, rest.lng, a.lastLat, a.lastLng) ?? 999)
+      : 500;
+    const db = (rest && Number.isFinite(Number(b.lastLat)) && Number.isFinite(Number(b.lastLng)))
+      ? (haversineKm(rest.lat, rest.lng, b.lastLat, b.lastLng) ?? 999)
+      : 500;
+    return da - db;
+  });
+  return eligible[0];
+}
+
+// ==================== AUTH & LOGIN ====================
 async function handleLogin(request, env) {
-  const body = await request.json().catch(() => ({}));
+  const body = await readJsonBody(request);
   const email = String(body.email || '').trim().toLowerCase();
   const password = String(body.password || '');
-  if (!email || !password) return json({ error: 'Email and password are required.' }, 400);
+  if (!email || !password) return json({ error: 'Email and password are required.' }, 400, request, env);
 
+  const clientIp = (request.headers.get('CF-Connecting-IP') || request.headers.get('X-Forwarded-For') || '').split(',')[0].trim();
   const emailKey = await sha256Hex(email);
+  const ipKey = clientIp ? `ip_${await sha256Hex(clientIp)}` : null;
   const rlPath = `login_rate_limits/${emailKey}`;
+  const ipRlPath = ipKey ? `login_rate_limits/${ipKey}` : null;
+
   const saEmail = String(env.SUPERADMIN_EMAIL || '').trim().toLowerCase();
   const saHash = String(env.SUPERADMIN_PASSWORD_HASH || '').trim();
   const isSuperAttempt = Boolean(saEmail && email === saEmail);
 
-  // Parallel read cuts login latency roughly in half
-  const [rlDoc, secondDoc] = await Promise.all([
+  const [rlDoc, ipRlDoc, secondDoc] = await Promise.all([
     fsGet(env, rlPath),
+    ipRlPath ? fsGet(env, ipRlPath) : Promise.resolve(null),
     isSuperAttempt ? fsGet(env, 'staff_sessions/superadmin_primary') : fsGet(env, `staff_credentials/${emailKey}`)
   ]);
-  const rl = rlDoc || { failures: 0, lockedUntilMs: 0 };
-  if (rl.lockedUntilMs && Date.now() < rl.lockedUntilMs) {
-    const minsLeft = Math.ceil((rl.lockedUntilMs - Date.now()) / 60000);
-    return json({ error: `Too many failed attempts. Try again in ${minsLeft} min(s).` }, 429);
+
+  const nowMs = Date.now();
+  const normalizeRl = (doc) => {
+    if (!doc) return { failures: 0, lockedUntilMs: 0 };
+    if (doc.lockedUntilMs && nowMs >= Number(doc.lockedUntilMs)) return { failures: 0, lockedUntilMs: 0 };
+    return { failures: Number(doc.failures || 0), lockedUntilMs: Number(doc.lockedUntilMs || 0) };
+  };
+  const rl = normalizeRl(rlDoc);
+  const ipRl = normalizeRl(ipRlDoc);
+
+  if (rl.lockedUntilMs && nowMs < rl.lockedUntilMs) {
+    const minsLeft = Math.ceil((rl.lockedUntilMs - nowMs) / 60000);
+    return json({ error: `Too many failed attempts. Try again in ${minsLeft} min(s).` }, 429, request, env);
+  }
+  if (ipRl.lockedUntilMs && nowMs < ipRl.lockedUntilMs) {
+    const minsLeft = Math.ceil((ipRl.lockedUntilMs - nowMs) / 60000);
+    return json({ error: `Too many failed login attempts from this network. Try again in ${minsLeft} min(s).` }, 429, request, env);
   }
 
-  const recordFailure = async (msg) => {
-    const failures = Number(rl.failures || 0) + 1;
-    await fsSet(env, rlPath, { failures, lockedUntilMs: failures >= MAX_LOGIN_FAILURES ? Date.now() + LOCK_DURATION_MS : 0 });
-    return json({ error: msg }, 401);
+  const recordLoginHistory = (success, role, uid = '') => {
+    const id = generateSecureId('lgn');
+    return makeUpdateWrite(env, `loginHistory/${id}`, {
+      entryId: id,
+      emailHash: emailKey.slice(0, 16),
+      email,
+      uid,
+      role,
+      success,
+      ipHash: ipKey ? ipKey.slice(0, 19) : 'local',
+      createdAt: new Date(nowMs).toISOString()
+    });
+  };
+
+  const recordFailure = async (msg, roleGuess = 'unknown') => {
+    const failures = rl.failures + 1;
+    const writes = [
+      makeUpdateWrite(env, rlPath, { failures, lockedUntilMs: failures >= MAX_LOGIN_FAILURES ? nowMs + LOCK_DURATION_MS : 0 }),
+      recordLoginHistory(false, roleGuess)
+    ];
+    if (ipRlPath) {
+      const ipFailures = ipRl.failures + 1;
+      writes.push(makeUpdateWrite(env, ipRlPath, { failures: ipFailures, lockedUntilMs: ipFailures >= MAX_IP_LOGIN_FAILURES ? nowMs + LOCK_DURATION_MS : 0 }));
+    }
+    await fsBatchWrite(env, writes);
+    return json({ error: msg }, 401, request, env);
   };
 
   if (isSuperAttempt) {
-    if (!saHash) return json({ error: 'Worker secret SUPERADMIN_PASSWORD_HASH is not configured.' }, 500);
-    const ok = await verifyPassword(password, saHash);
-    if (!ok) return recordFailure('Invalid credentials.');
+    if (!saHash) return json({ error: 'Worker secret SUPERADMIN_PASSWORD_HASH is not configured.' }, 500, request, env);
+    if (!(await verifyPassword(password, saHash))) return recordFailure('Invalid credentials.', 'superadmin');
 
     const uid = 'superadmin_primary';
     const existingSess = secondDoc;
     const sessionVersion = Number(existingSess?.sessionVersion || 1);
-    const writes = [];
-    if (rl.failures > 0 || rl.lockedUntilMs > 0) writes.push(makeUpdateWrite(env, rlPath, { failures: 0, lockedUntilMs: 0 }));
+    const writes = [recordLoginHistory(true, 'superadmin', uid)];
+    if (rlDoc && (rlDoc.failures > 0 || rlDoc.lockedUntilMs > 0)) writes.push(makeUpdateWrite(env, rlPath, { failures: 0, lockedUntilMs: 0 }));
     if (!existingSess || existingSess.disabled === true || existingSess.role !== 'superadmin' || Number(existingSess.sessionVersion) !== sessionVersion) {
       writes.push(makeUpdateWrite(env, `staff_sessions/${uid}`, { sessionVersion, disabled: false, role: 'superadmin' }));
     }
     const [customToken] = await Promise.all([
       createFirebaseCustomToken(env, uid, { role: 'superadmin', sessionVersion }),
-      writes.length ? fsBatchWrite(env, writes) : Promise.resolve()
+      fsBatchWrite(env, writes)
     ]);
-    return json({ customToken, role: 'superadmin', uid, email });
+    return json({ customToken, role: 'superadmin', uid, email }, 200, request, env);
   }
 
   const cred = secondDoc;
   if (!cred || cred.disabled === true || !(await verifyPassword(password, cred.passwordHash))) {
-    return recordFailure('Invalid email or password.');
+    return recordFailure('Invalid email or password.', cred?.role || 'staff');
   }
 
   const sessionVersion = Number(cred.sessionVersion || 1);
@@ -454,9 +718,10 @@ async function handleLogin(request, env) {
       riderId: cred.riderId || null,
       sessionVersion,
       disabled: false
-    })
+    }),
+    recordLoginHistory(true, cred.role, cred.uid)
   ];
-  if (rl.failures > 0 || rl.lockedUntilMs > 0) writes.push(makeUpdateWrite(env, rlPath, { failures: 0, lockedUntilMs: 0 }));
+  if (rlDoc && (rlDoc.failures > 0 || rlDoc.lockedUntilMs > 0)) writes.push(makeUpdateWrite(env, rlPath, { failures: 0, lockedUntilMs: 0 }));
 
   const [customToken] = await Promise.all([
     createFirebaseCustomToken(env, cred.uid, claims),
@@ -469,81 +734,413 @@ async function handleLogin(request, env) {
     email: cred.email || email,
     restaurantId: cred.restaurantId || null,
     riderId: cred.riderId || null
-  });
+  }, 200, request, env);
 }
 
+// ==================== CUSTOMER PROFILE, ADDRESSES, WISHLIST & NOTIFICATIONS ====================
+async function handleCustomerProfileSave(request, env) {
+  const { uid, claims } = await requireAuth(request, env, ['customer', 'superadmin']);
+  const b = await readJsonBody(request);
+  const existing = (await fsGet(env, `customerProfiles/${uid}`)) || {
+    uid,
+    email: claims.email || '',
+    displayName: claims.name || '',
+    walletBalancePaise: 0,
+    savedAddresses: [],
+    favorites: [],
+    city: 'Govindgarh',
+    zone: 'Central Zone',
+    orderCount: 0
+  };
+
+  const next = { ...existing, uid, updatedAt: new Date().toISOString() };
+  if (b.displayName !== undefined) next.displayName = String(b.displayName || '').trim().slice(0, 80);
+  if (b.phone !== undefined) next.phone = String(b.phone || '').trim().slice(0, 20);
+  if (b.city !== undefined) next.city = String(b.city || '').trim().slice(0, 60);
+  if (b.zone !== undefined) next.zone = String(b.zone || '').trim().slice(0, 60);
+  if (b.pushPermission !== undefined) next.pushPermission = String(b.pushPermission).slice(0, 20);
+  if (b.fcmToken !== undefined) next.fcmToken = String(b.fcmToken || '').slice(0, 300);
+
+  if (Array.isArray(b.savedAddresses)) {
+    next.savedAddresses = b.savedAddresses.slice(0, 10).map((a) => ({
+      id: String(a?.id || generateSecureId('addr')).slice(0, 48),
+      label: String(a?.label || 'Home').trim().slice(0, 40),
+      line1: String(a?.line1 || '').trim().slice(0, 200),
+      landmark: String(a?.landmark || '').trim().slice(0, 120),
+      city: String(a?.city || next.city || '').trim().slice(0, 60),
+      lat: Number.isFinite(Number(a?.lat)) ? Number(a.lat) : null,
+      lng: Number.isFinite(Number(a?.lng)) ? Number(a.lng) : null
+    })).filter((a) => a.line1.length >= 3);
+  }
+  if (Array.isArray(b.favorites)) {
+    next.favorites = [...new Set(b.favorites.map((x) => String(x || '').trim()).filter((x) => /^[A-Za-z0-9_-]{2,96}$/.test(x)))].slice(0, 50);
+  }
+  // Never allow client to mutate walletBalancePaise or orderCount
+  next.walletBalancePaise = Math.max(0, Math.round(Number(existing.walletBalancePaise || 0)));
+  next.orderCount = Math.max(0, Math.round(Number(existing.orderCount || 0)));
+
+  await fsBatchWrite(env, [makeUpdateWrite(env, `customerProfiles/${uid}`, next)]);
+  return json({ ok: true, profile: next }, 200, request, env);
+}
+
+async function handleNotificationsRead(request, env) {
+  const { uid, role } = await requireAuth(request, env, ['customer', 'restaurant', 'kitchen', 'rider', 'superadmin']);
+  const b = await readJsonBody(request);
+  const ids = Array.isArray(b.notifIds) ? b.notifIds.slice(0, 50) : (b.notifId ? [b.notifId] : []);
+  if (!ids.length) return json({ error: 'notifId or notifIds required.' }, 400, request, env);
+  const writes = [];
+  for (const rawId of ids) {
+    const id = assertValidDocId(rawId, 'notifId');
+    const doc = await fsGet(env, `notifications/${id}`);
+    if (doc && (doc.targetUid === uid || role === 'superadmin')) {
+      writes.push(makePatchWrite(env, `notifications/${id}`, { read: true, readAt: new Date().toISOString() }));
+    }
+  }
+  if (writes.length) await fsBatchWrite(env, writes);
+  return json({ ok: true, updated: writes.length }, 200, request, env);
+}
+
+// ==================== PAYMENT GATEWAY (RAZORPAY + COD) ====================
+async function handlePaymentConfig(request, env) {
+  const enabled = isRazorpayConfigured(env);
+  return json({
+    codEnabled: true,
+    razorpayEnabled: enabled,
+    razorpayKeyId: enabled ? env.RAZORPAY_KEY_ID : null,
+    statusNote: enabled ? 'Razorpay configured' : 'NOT_VERIFIED_CREDENTIALS_MISSING'
+  }, 200, request, env);
+}
+
+async function handleRazorpayCreateOrder(request, env) {
+  const { uid } = await requireAuth(request, env, ['customer']);
+  if (!isRazorpayConfigured(env)) {
+    return json({ error: 'Online payment is not configured on this server. Please use Cash on Delivery (COD).' }, 503, request, env);
+  }
+  const b = await readJsonBody(request);
+  const orderId = assertValidDocId(b.orderId, 'orderId');
+  const cOrd = await fsGet(env, `customerOrders/${orderId}`);
+  if (!cOrd) return json({ error: 'Order not found.' }, 404, request, env);
+  if (cOrd.customerUid !== uid) return json({ error: 'Forbidden.' }, 403, request, env);
+  if (cOrd.paymentMethod !== 'RAZORPAY' || cOrd.paymentStatus === 'PAID') {
+    return json({ error: 'Order is not awaiting Razorpay payment.' }, 400, request, env);
+  }
+
+  const rzpOrder = await createRazorpayOrder(env, {
+    amountPaise: cOrd.totalPaise,
+    receipt: orderId,
+    notes: { orderId, customerUid: uid }
+  });
+
+  const nowIso = new Date().toISOString();
+  const paymentId = generateSecureId('pay');
+  await fsBatchWrite(env, [
+    makeUpdateWrite(env, `payments/${paymentId}`, {
+      paymentId,
+      orderId,
+      customerUid: uid,
+      gateway: 'RAZORPAY',
+      razorpayOrderId: rzpOrder.id,
+      amountPaise: cOrd.totalPaise,
+      status: 'CREATED',
+      createdAt: nowIso,
+      updatedAt: nowIso
+    }),
+    makePatchWrite(env, `customerOrders/${orderId}`, { razorpayOrderId: rzpOrder.id, updatedAt: nowIso }),
+    makePatchWrite(env, `adminOrders/${orderId}`, { razorpayOrderId: rzpOrder.id, updatedAt: nowIso })
+  ]);
+  return json({ ok: true, keyId: env.RAZORPAY_KEY_ID, razorpayOrderId: rzpOrder.id, amountPaise: cOrd.totalPaise, currency: 'INR' }, 200, request, env);
+}
+
+async function handleRazorpayVerify(request, env) {
+  const { uid } = await requireAuth(request, env, ['customer']);
+  if (!isRazorpayConfigured(env)) {
+    return json({ error: 'Razorpay is not configured.' }, 503, request, env);
+  }
+  const b = await readJsonBody(request);
+  const orderId = assertValidDocId(b.orderId, 'orderId');
+  const razorpayOrderId = String(b.razorpay_order_id || b.razorpayOrderId || '').trim();
+  const razorpayPaymentId = String(b.razorpay_payment_id || b.razorpayPaymentId || '').trim();
+  const razorpaySignature = String(b.razorpay_signature || b.razorpaySignature || '').trim();
+
+  const [cOrd, aOrd] = await Promise.all([
+    fsGet(env, `customerOrders/${orderId}`),
+    fsGet(env, `adminOrders/${orderId}`)
+  ]);
+  if (!cOrd) return json({ error: 'Order not found.' }, 404, request, env);
+  if (cOrd.customerUid !== uid) return json({ error: 'Forbidden.' }, 403, request, env);
+  if (cOrd.razorpayOrderId !== razorpayOrderId) {
+    return json({ error: 'Razorpay order ID mismatch.' }, 400, request, env);
+  }
+
+  const valid = await verifyRazorpayPaymentSignature({
+    razorpayOrderId,
+    razorpayPaymentId,
+    razorpaySignature,
+    secret: env.RAZORPAY_KEY_SECRET
+  });
+  const nowIso = new Date().toISOString();
+  if (!valid) {
+    await fsBatchWrite(env, [
+      makePatchWrite(env, `customerOrders/${orderId}`, { paymentStatus: 'PAYMENT_FAILED', orderStatus: 'PAYMENT_FAILED', updatedAt: nowIso }),
+      ...(aOrd ? [makePatchWrite(env, `adminOrders/${orderId}`, { paymentStatus: 'PAYMENT_FAILED', orderStatus: 'PAYMENT_FAILED', updatedAt: nowIso })] : [])
+    ]);
+    return json({ error: 'Invalid payment signature.' }, 400, request, env);
+  }
+
+  if (cOrd.paymentStatus === 'PAID') {
+    return json({ ok: true, orderId, paymentStatus: 'PAID', idempotent: true }, 200, request, env);
+  }
+
+  const payDocId = generateSecureId('payv');
+  await fsBatchWrite(env, [
+    makePatchWrite(env, `customerOrders/${orderId}`, { paymentStatus: 'PAID', razorpayPaymentId, orderStatus: 'PLACED', updatedAt: nowIso }),
+    makePatchWrite(env, `restaurantOrders/${orderId}`, { orderStatus: 'PLACED', updatedAt: nowIso }),
+    ...(aOrd ? [makePatchWrite(env, `adminOrders/${orderId}`, { paymentStatus: 'PAID', razorpayPaymentId, orderStatus: 'PLACED', updatedAt: nowIso })] : []),
+    makeUpdateWrite(env, `payments/${payDocId}`, {
+      paymentId: payDocId, orderId, customerUid: uid, gateway: 'RAZORPAY',
+      razorpayOrderId, razorpayPaymentId, amountPaise: cOrd.totalPaise, status: 'PAID', createdAt: nowIso
+    }),
+    makeNotificationWrite(env, { targetUid: uid, targetRole: 'customer', title: 'Payment Verified', body: `Payment confirmed for Order #${orderId}.`, orderId, type: 'payment' })
+  ].filter(Boolean));
+  return json({ ok: true, orderId, paymentStatus: 'PAID' }, 200, request, env);
+}
+
+async function handleRazorpayWebhook(request, env) {
+  const webhookSecret = String(env?.RAZORPAY_WEBHOOK_SECRET || '').trim();
+  if (!webhookSecret) return json({ error: 'Razorpay webhook secret not configured.' }, 503, request, env);
+  const rawBody = await request.text();
+  const signature = request.headers.get('X-Razorpay-Signature') || '';
+  const valid = await verifyRazorpayWebhookSignature({ rawBody, signature, webhookSecret });
+  if (!valid) return json({ error: 'Invalid webhook signature.' }, 401, request, env);
+
+  const event = JSON.parse(rawBody);
+  const eventName = String(event.event || '');
+  const payEntity = event?.payload?.payment?.entity || {};
+  const orderId = payEntity?.notes?.orderId;
+  if (orderId && /^[A-Za-z0-9_-]{2,96}$/.test(orderId)) {
+    const nowIso = new Date().toISOString();
+    const [cOrd, aOrd] = await Promise.all([
+      fsGet(env, `customerOrders/${orderId}`),
+      fsGet(env, `adminOrders/${orderId}`)
+    ]);
+    if (cOrd) {
+      if (eventName === 'payment.captured' && cOrd.paymentStatus !== 'PAID') {
+        await fsBatchWrite(env, [
+          makePatchWrite(env, `customerOrders/${orderId}`, { paymentStatus: 'PAID', razorpayPaymentId: payEntity.id || null, updatedAt: nowIso }),
+          ...(aOrd ? [makePatchWrite(env, `adminOrders/${orderId}`, { paymentStatus: 'PAID', razorpayPaymentId: payEntity.id || null, updatedAt: nowIso })] : [])
+        ]);
+      } else if (eventName === 'payment.failed' && cOrd.paymentStatus !== 'PAID') {
+        await fsBatchWrite(env, [
+          makePatchWrite(env, `customerOrders/${orderId}`, { paymentStatus: 'PAYMENT_FAILED', orderStatus: 'PAYMENT_FAILED', updatedAt: nowIso }),
+          ...(aOrd ? [makePatchWrite(env, `adminOrders/${orderId}`, { paymentStatus: 'PAYMENT_FAILED', orderStatus: 'PAYMENT_FAILED', updatedAt: nowIso })] : [])
+        ]);
+      }
+    }
+  }
+  return json({ ok: true, received: eventName }, 200, request, env);
+}
+
+// ==================== ADMIN MANAGEMENT, CONTENT, FINANCE & AUTOMATION ====================
 async function handleAdminCreateRestaurant(request, env) {
-  await requireAuth(request, env, ['superadmin']);
-  const b = await request.json();
+  const { uid: adminUid } = await requireAuth(request, env, ['superadmin']);
+  const b = await readJsonBody(request);
   const name = String(b.name || '').trim();
   const address = String(b.address || '').trim();
   const email = String(b.email || '').trim().toLowerCase();
   const password = String(b.password || '');
-  const cuisines = Array.isArray(b.cuisines) ? b.cuisines : String(b.cuisines || '').split(',').map((x) => x.trim()).filter(Boolean);
+  const cuisines = Array.isArray(b.cuisines) ? b.cuisines.map((x) => String(x).trim()).filter(Boolean) : String(b.cuisines || '').split(',').map((x) => x.trim()).filter(Boolean);
+  const imageUrl = String(b.imageUrl || '').trim();
 
   if (name.length < 2 || address.length < 3 || !email.includes('@') || password.length < 8 || !cuisines.length) {
-    return json({ error: 'Name, address, cuisines, valid email and 8+ char password are required.' }, 400);
+    return json({ error: 'Name, address, cuisines, valid email and 8+ char password are required.' }, 400, request, env);
+  }
+  if (imageUrl && !/^https?:\/\//i.test(imageUrl)) {
+    return json({ error: 'Image URL must start with http:// or https://' }, 400, request, env);
   }
 
   const emailKey = await sha256Hex(email);
   const existing = await fsGet(env, `staff_credentials/${emailKey}`);
-  if (existing) return json({ error: 'This email is already registered to another staff/restaurant account.' }, 409);
+  if (existing) return json({ error: 'This email is already registered to another staff/restaurant account.' }, 409, request, env);
 
   const slug = name.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '').slice(0, 20) || 'rest';
-  const restaurantId = `rest_${slug}_${Date.now().toString(36)}`;
+  const restaurantId = generateSecureId(`rest_${slug}`);
   const uid = `staff_${restaurantId}`;
   const passwordHash = await hashPassword(password);
   const nowIso = new Date().toISOString();
 
   const restDoc = {
-    restaurantId, ownerUid: uid, name, phone: String(b.phone || '').trim(), imageUrl: String(b.imageUrl || '').trim(),
+    restaurantId, ownerUid: uid, name, phone: String(b.phone || '').trim(), imageUrl,
+    logoUrl: String(b.logoUrl || '').trim(),
+    bannerUrl: String(b.bannerUrl || imageUrl).trim(),
     description: String(b.description || '').trim(), address, loginEmail: email,
-    lat: Number(b.lat ?? 24.5385), lng: Number(b.lng ?? 81.3070),
+    city: String(b.city || 'Govindgarh').trim().slice(0, 60),
+    zone: String(b.zone || 'Central Zone').trim().slice(0, 60),
+    lat: Number.isFinite(Number(b.lat)) ? Number(b.lat) : 24.5385,
+    lng: Number.isFinite(Number(b.lng)) ? Number(b.lng) : 81.3070,
+    deliveryRadiusKm: Math.max(1, Math.min(50, Number(b.deliveryRadiusKm ?? 10))),
     cuisines, openingHours: String(b.openingHours || '10:00 AM - 11:00 PM'),
-    isOpen: true, approvalStatus: 'approved', markupEnabled: true,
+    isOpen: true, approvalStatus: 'approved', suspended: false, featured: Boolean(b.featured),
+    markupEnabled: b.markupEnabled !== false,
+    markupBps: Math.max(0, Math.min(5000, Math.round(Number(b.markupBps ?? 1000)))),
+    commissionBps: Math.max(0, Math.min(5000, Math.round(Number(b.commissionBps ?? 1500)))),
     deliveryFeePaise: Math.max(0, Math.round(Number(b.deliveryFeeInr ?? 25) * 100)),
     minimumOrderPaise: Math.max(0, Math.round(Number(b.minimumOrderInr ?? 99) * 100)),
-    defaultPrepMins: Math.max(5, Math.round(Number(b.defaultPrepMins ?? 20))),
+    defaultPrepMins: Math.max(5, Math.min(120, Math.round(Number(b.defaultPrepMins ?? 20)))),
     ratingAvg: 4.5, ratingCount: 0, createdAt: nowIso, updatedAt: nowIso
   };
 
   await fsBatchWrite(env, [
     makeUpdateWrite(env, `staff_credentials/${emailKey}`, {
       uid, email, role: 'restaurant', restaurantId, passwordHash, sessionVersion: 1, disabled: false, createdAt: nowIso
-    }),
+    }, { exists: false }),
     makeUpdateWrite(env, `staff_sessions/${uid}`, { role: 'restaurant', restaurantId, sessionVersion: 1, disabled: false }),
-    makeUpdateWrite(env, `restaurants/${restaurantId}`, restDoc)
+    makeUpdateWrite(env, `restaurants/${restaurantId}`, restDoc),
+    makeAuditWrite(env, { actorUid: adminUid, actorRole: 'superadmin', action: 'RESTAURANT_CREATED', targetId: restaurantId, details: name })
   ]);
-  return json({ ok: true, restaurantId, restaurant: restDoc }, 201);
+  return json({ ok: true, restaurantId, restaurant: restDoc }, 201, request, env);
 }
 
 async function handleAdminToggleRestaurant(request, env) {
-  await requireAuth(request, env, ['superadmin']);
-  const b = await request.json();
-  const restaurantId = String(b.restaurantId || '');
-  if (!restaurantId) return json({ error: 'restaurantId required.' }, 400);
+  const { uid: adminUid } = await requireAuth(request, env, ['superadmin']);
+  const b = await readJsonBody(request);
+  const restaurantId = assertValidDocId(b.restaurantId, 'restaurantId');
+  const existing = await fsGet(env, `restaurants/${restaurantId}`);
+  if (!existing) return json({ error: 'Restaurant not found.' }, 404, request, env);
+
   const patch = { updatedAt: new Date().toISOString() };
   if (typeof b.isOpen === 'boolean') patch.isOpen = b.isOpen;
   if (typeof b.markupEnabled === 'boolean') patch.markupEnabled = b.markupEnabled;
-  if (b.approvalStatus) patch.approvalStatus = String(b.approvalStatus);
-  await fsBatchWrite(env, [makePatchWrite(env, `restaurants/${restaurantId}`, patch)]);
-  return json({ ok: true, restaurantId, patch });
+  if (typeof b.featured === 'boolean') patch.featured = b.featured;
+  if (typeof b.suspended === 'boolean') patch.suspended = b.suspended;
+  if (b.markupBps !== undefined) patch.markupBps = Math.max(0, Math.min(5000, Math.round(Number(b.markupBps))));
+  if (b.commissionBps !== undefined) patch.commissionBps = Math.max(0, Math.min(5000, Math.round(Number(b.commissionBps))));
+  if (b.deliveryRadiusKm !== undefined) patch.deliveryRadiusKm = Math.max(1, Math.min(50, Number(b.deliveryRadiusKm)));
+  if (b.deliveryFeePaise !== undefined) patch.deliveryFeePaise = Math.max(0, Math.round(Number(b.deliveryFeePaise)));
+  if (b.minimumOrderPaise !== undefined) patch.minimumOrderPaise = Math.max(0, Math.round(Number(b.minimumOrderPaise)));
+  if (b.city !== undefined) patch.city = String(b.city).trim().slice(0, 60);
+  if (b.zone !== undefined) patch.zone = String(b.zone).trim().slice(0, 60);
+  if (b.approvalStatus && ['approved', 'pending', 'suspended'].includes(String(b.approvalStatus))) {
+    patch.approvalStatus = String(b.approvalStatus);
+    if (patch.approvalStatus === 'suspended') patch.suspended = true;
+    if (patch.approvalStatus === 'approved' && b.suspended === undefined) patch.suspended = false;
+  }
+
+  await fsBatchWrite(env, [
+    makePatchWrite(env, `restaurants/${restaurantId}`, patch),
+    makeAuditWrite(env, { actorUid: adminUid, actorRole: 'superadmin', action: 'RESTAURANT_UPDATED', targetId: restaurantId, details: JSON.stringify(patch).slice(0, 280) })
+  ]);
+  return json({ ok: true, restaurantId, patch }, 200, request, env);
+}
+
+async function handleRestaurantProfileUpdate(request, env) {
+  const { uid, role, claims } = await requireAuth(request, env, ['restaurant', 'superadmin']);
+  const b = await readJsonBody(request);
+  const restaurantId = role === 'restaurant' ? claims.restaurantId : String(b.restaurantId || '');
+  assertValidDocId(restaurantId, 'restaurantId');
+  const existing = await fsGet(env, `restaurants/${restaurantId}`);
+  if (!existing) return json({ error: 'Restaurant not found.' }, 404, request, env);
+
+  const checkUrl = (u) => {
+    const clean = String(u || '').trim();
+    if (!clean) return '';
+    if (!/^https?:\/\//i.test(clean)) throw Object.assign(new Error('Image URL must start with http:// or https://'), { status: 400 });
+    return clean.slice(0, 500);
+  };
+
+  const patch = { updatedAt: new Date().toISOString() };
+  if (b.description !== undefined) patch.description = String(b.description).trim().slice(0, 400);
+  if (b.phone !== undefined) patch.phone = String(b.phone).trim().slice(0, 30);
+  if (b.openingHours !== undefined) patch.openingHours = String(b.openingHours).trim().slice(0, 120);
+  if (b.schedule !== undefined && typeof b.schedule === 'object') patch.schedule = b.schedule;
+  if (b.logoUrl !== undefined) patch.logoUrl = checkUrl(b.logoUrl);
+  if (b.bannerUrl !== undefined) { const u = checkUrl(b.bannerUrl); patch.bannerUrl = u; patch.imageUrl = u; }
+  if (b.imageUrl !== undefined) patch.imageUrl = checkUrl(b.imageUrl);
+  if (typeof b.isOpen === 'boolean') patch.isOpen = b.isOpen;
+  if (b.defaultPrepMins !== undefined) patch.defaultPrepMins = Math.max(5, Math.min(120, Math.round(Number(b.defaultPrepMins))));
+  if (b.deliveryRadiusKm !== undefined) patch.deliveryRadiusKm = Math.max(1, Math.min(50, Number(b.deliveryRadiusKm)));
+  if (b.minimumOrderPaise !== undefined) patch.minimumOrderPaise = Math.max(0, Math.round(Number(b.minimumOrderPaise)));
+  if (Array.isArray(b.cuisines)) patch.cuisines = b.cuisines.map((x) => String(x).trim()).filter(Boolean).slice(0, 15);
+
+  await fsBatchWrite(env, [
+    makePatchWrite(env, `restaurants/${restaurantId}`, patch),
+    makeAuditWrite(env, { actorUid: uid, actorRole: role, action: 'RESTAURANT_PROFILE_SAVED', targetId: restaurantId, details: 'Owner/Admin profile update' })
+  ]);
+  return json({ ok: true, restaurantId, patch }, 200, request, env);
+}
+
+async function handleRestaurantStaffCreate(request, env) {
+  const { uid: actorUid, role, claims } = await requireAuth(request, env, ['restaurant', 'superadmin']);
+  const b = await readJsonBody(request);
+  const restaurantId = role === 'restaurant' ? claims.restaurantId : String(b.restaurantId || '');
+  assertValidDocId(restaurantId, 'restaurantId');
+  const name = String(b.name || '').trim();
+  const email = String(b.email || '').trim().toLowerCase();
+  const password = String(b.password || '');
+  const staffRole = String(b.staffRole || 'kitchen') === 'restaurant' ? 'restaurant' : 'kitchen';
+  if (!name || !email.includes('@') || password.length < 8) {
+    return json({ error: 'Name, valid email, and 8+ char password are required.' }, 400, request, env);
+  }
+  const emailKey = await sha256Hex(email);
+  if (await fsGet(env, `staff_credentials/${emailKey}`)) {
+    return json({ error: 'Email already registered.' }, 409, request, env);
+  }
+  const staffUid = generateSecureId('rstaff');
+  const passwordHash = await hashPassword(password);
+  const nowIso = new Date().toISOString();
+
+  await fsBatchWrite(env, [
+    makeUpdateWrite(env, `staff_credentials/${emailKey}`, {
+      uid: staffUid, email, role: staffRole, restaurantId, passwordHash, sessionVersion: 1, disabled: false, createdAt: nowIso
+    }, { exists: false }),
+    makeUpdateWrite(env, `staff_sessions/${staffUid}`, { role: staffRole, restaurantId, sessionVersion: 1, disabled: false }),
+    makeUpdateWrite(env, `restaurantStaff/${staffUid}`, {
+      staffUid, restaurantId, name, email, role: staffRole, disabled: false, createdAt: nowIso
+    }),
+    makeAuditWrite(env, { actorUid, actorRole: role, action: 'RESTAURANT_STAFF_CREATED', targetId: staffUid, details: `${restaurantId} (${staffRole})` })
+  ]);
+  return json({ ok: true, staffUid, role: staffRole }, 201, request, env);
+}
+
+async function handleRestaurantStaffToggle(request, env) {
+  const { uid: actorUid, role, claims } = await requireAuth(request, env, ['restaurant', 'superadmin']);
+  const b = await readJsonBody(request);
+  const staffUid = assertValidDocId(b.staffUid, 'staffUid');
+  const staffDoc = await fsGet(env, `restaurantStaff/${staffUid}`);
+  if (!staffDoc) return json({ error: 'Staff member not found.' }, 404, request, env);
+  if (role === 'restaurant' && staffDoc.restaurantId !== claims.restaurantId) {
+    return json({ error: 'Forbidden.' }, 403, request, env);
+  }
+  const disabled = typeof b.disabled === 'boolean' ? b.disabled : !staffDoc.disabled;
+  const emailKey = await sha256Hex(String(staffDoc.email || '').toLowerCase());
+  const cred = await fsGet(env, `staff_credentials/${emailKey}`);
+  const nextVersion = Number(cred?.sessionVersion || 1) + 1;
+  const nowIso = new Date().toISOString();
+  const writes = [
+    makePatchWrite(env, `restaurantStaff/${staffUid}`, { disabled, updatedAt: nowIso }),
+    makeUpdateWrite(env, `staff_sessions/${staffUid}`, {
+      role: staffDoc.role, restaurantId: staffDoc.restaurantId, sessionVersion: nextVersion, disabled
+    }),
+    makeAuditWrite(env, { actorUid, actorRole: role, action: 'RESTAURANT_STAFF_TOGGLED', targetId: staffUid, details: `disabled=${disabled}` })
+  ];
+  if (cred) writes.push(makePatchWrite(env, `staff_credentials/${emailKey}`, { disabled, sessionVersion: nextVersion, updatedAt: nowIso }));
+  await fsBatchWrite(env, writes);
+  return json({ ok: true, staffUid, disabled }, 200, request, env);
 }
 
 async function handleAdminResetStaffPassword(request, env) {
-  await requireAuth(request, env, ['superadmin']);
-  const { email, newPassword, disabled } = await request.json();
+  const { uid: adminUid } = await requireAuth(request, env, ['superadmin']);
+  const { email, newPassword, disabled } = await readJsonBody(request);
   const cleanEmail = String(email || '').trim().toLowerCase();
-  if (!cleanEmail) return json({ error: 'Staff email is required.' }, 400);
+  if (!cleanEmail) return json({ error: 'Staff email is required.' }, 400, request, env);
 
   const emailKey = await sha256Hex(cleanEmail);
   const cred = await fsGet(env, `staff_credentials/${emailKey}`);
-  if (!cred) return json({ error: 'Staff account not found.' }, 404);
+  if (!cred) return json({ error: 'Staff account not found.' }, 404, request, env);
 
   const nextVersion = Number(cred.sessionVersion || 1) + 1;
   const updated = { ...cred, sessionVersion: nextVersion, updatedAt: new Date().toISOString() };
   if (newPassword) {
-    if (String(newPassword).length < 8) return json({ error: 'New password must be at least 8 characters.' }, 400);
+    if (String(newPassword).length < 8) return json({ error: 'New password must be at least 8 characters.' }, 400, request, env);
     updated.passwordHash = await hashPassword(String(newPassword));
   }
   if (typeof disabled === 'boolean') updated.disabled = disabled;
@@ -553,26 +1150,27 @@ async function handleAdminResetStaffPassword(request, env) {
     makeUpdateWrite(env, `staff_sessions/${cred.uid}`, {
       role: cred.role, restaurantId: cred.restaurantId || null, riderId: cred.riderId || null,
       sessionVersion: nextVersion, disabled: Boolean(updated.disabled)
-    })
+    }),
+    makeAuditWrite(env, { actorUid: adminUid, actorRole: 'superadmin', action: 'STAFF_CREDENTIALS_UPDATED', targetId: cred.uid, details: `v${nextVersion} disabled=${Boolean(updated.disabled)}` })
   ]);
-  return json({ ok: true, sessionVersion: nextVersion, disabled: Boolean(updated.disabled) });
+  return json({ ok: true, sessionVersion: nextVersion, disabled: Boolean(updated.disabled) }, 200, request, env);
 }
 
 async function handleAdminCreateRider(request, env) {
-  await requireAuth(request, env, ['superadmin']);
-  const b = await request.json();
+  const { uid: adminUid } = await requireAuth(request, env, ['superadmin']);
+  const b = await readJsonBody(request);
   const name = String(b.name || '').trim();
   const phone = String(b.phone || '').trim();
   const vehicle = String(b.vehicle || '').trim();
   const email = String(b.email || '').trim().toLowerCase();
   const password = String(b.password || '');
   if (!name || !email.includes('@') || password.length < 8) {
-    return json({ error: 'Rider name, valid email and 8+ char password required.' }, 400);
+    return json({ error: 'Rider name, valid email and 8+ char password required.' }, 400, request, env);
   }
   const emailKey = await sha256Hex(email);
-  if (await fsGet(env, `staff_credentials/${emailKey}`)) return json({ error: 'Email already in use.' }, 409);
+  if (await fsGet(env, `staff_credentials/${emailKey}`)) return json({ error: 'Email already in use.' }, 409, request, env);
 
-  const riderId = `rider_${Date.now().toString(36)}`;
+  const riderId = generateSecureId('rider');
   const uid = `staff_${riderId}`;
   const passwordHash = await hashPassword(password);
   const nowIso = new Date().toISOString();
@@ -580,18 +1178,390 @@ async function handleAdminCreateRider(request, env) {
   await fsBatchWrite(env, [
     makeUpdateWrite(env, `staff_credentials/${emailKey}`, {
       uid, email, role: 'rider', riderId, passwordHash, sessionVersion: 1, disabled: false, createdAt: nowIso
-    }),
+    }, { exists: false }),
     makeUpdateWrite(env, `staff_sessions/${uid}`, { role: 'rider', riderId, sessionVersion: 1, disabled: false }),
     makeUpdateWrite(env, `riderProfiles/${uid}`, {
-      riderUid: uid, riderId, name, phone, vehicle, email, approvalStatus: 'approved', availability: true, createdAt: nowIso
-    })
+      riderUid: uid, riderId, name, phone, vehicle, email,
+      city: String(b.city || 'Govindgarh').trim().slice(0, 60),
+      zone: String(b.zone || 'Central Zone').trim().slice(0, 60),
+      approvalStatus: 'approved', suspended: false, availability: true,
+      completedDeliveries: 0, rejectedCount: 0, totalEarningsPaise: 0, incentiveEarnedPaise: 0, codHoldingPaise: 0,
+      createdAt: nowIso, updatedAt: nowIso
+    }),
+    makeAuditWrite(env, { actorUid: adminUid, actorRole: 'superadmin', action: 'RIDER_CREATED', targetId: uid, details: name })
   ]);
-  return json({ ok: true, riderId, uid }, 201);
+  return json({ ok: true, riderId, uid }, 201, request, env);
 }
 
-// Repairs stuck READY_FOR_PICKUP orders (like #ORDMYA13WRI) that are missing from riderJobs
+async function handleAdminUpdateRider(request, env) {
+  const { uid: adminUid } = await requireAuth(request, env, ['superadmin']);
+  const b = await readJsonBody(request);
+  const riderUid = assertValidDocId(b.riderUid, 'riderUid');
+  const existing = await fsGet(env, `riderProfiles/${riderUid}`);
+  if (!existing) return json({ error: 'Rider not found.' }, 404, request, env);
+
+  const patch = { updatedAt: new Date().toISOString() };
+  if (b.approvalStatus && ['approved', 'pending', 'suspended'].includes(String(b.approvalStatus))) {
+    patch.approvalStatus = String(b.approvalStatus);
+    if (patch.approvalStatus === 'suspended') { patch.suspended = true; patch.availability = false; }
+    if (patch.approvalStatus === 'approved' && b.suspended === undefined) patch.suspended = false;
+  }
+  if (typeof b.suspended === 'boolean') {
+    patch.suspended = b.suspended;
+    if (b.suspended) patch.availability = false;
+  }
+  if (typeof b.availability === 'boolean' && !patch.suspended) patch.availability = b.availability;
+
+  const writes = [
+    makePatchWrite(env, `riderProfiles/${riderUid}`, patch),
+    makeAuditWrite(env, { actorUid: adminUid, actorRole: 'superadmin', action: 'RIDER_UPDATED', targetId: riderUid, details: JSON.stringify(patch) })
+  ];
+  if (typeof patch.suspended === 'boolean') {
+    writes.push(makePatchWrite(env, `staff_sessions/${riderUid}`, { disabled: patch.suspended }));
+  }
+  await fsBatchWrite(env, writes);
+  return json({ ok: true, riderUid, patch }, 200, request, env);
+}
+
+async function handleAdminAssignRider(request, env) {
+  const { uid: adminUid } = await requireAuth(request, env, ['superadmin']);
+  const b = await readJsonBody(request);
+  const orderId = assertValidDocId(b.orderId, 'orderId');
+  const riderUid = assertValidDocId(b.riderUid, 'riderUid');
+
+  const [job, rider, cOrd, rOrd, aOrd] = await Promise.all([
+    fsGet(env, `riderJobs/${orderId}`),
+    fsGet(env, `riderProfiles/${riderUid}`),
+    fsGet(env, `customerOrders/${orderId}`),
+    fsGet(env, `restaurantOrders/${orderId}`),
+    fsGet(env, `adminOrders/${orderId}`)
+  ]);
+  if (!rider || rider.approvalStatus !== 'approved' || rider.suspended) {
+    return json({ error: 'Selected rider is not approved or is suspended.' }, 400, request, env);
+  }
+  if (!rOrd && !job) return json({ error: 'Order not found.' }, 404, request, env);
+  const status = job?.orderStatus || rOrd?.orderStatus;
+  if (!['READY_FOR_PICKUP', 'RIDER_ASSIGNED'].includes(status)) {
+    return json({ error: `Cannot assign rider when order is ${status}.` }, 400, request, env);
+  }
+
+  const nowIso = new Date().toISOString();
+  const nextJob = job
+    ? { ...job, assignedRiderUid: riderUid, orderStatus: 'RIDER_ASSIGNED', updatedAt: nowIso }
+    : buildRiderJobDoc(orderId, { rOrd, cOrd, aOrd, nowIso, assignedRiderUid: riderUid });
+
+  const writes = [
+    makeUpdateWrite(env, `riderJobs/${orderId}`, nextJob),
+    ...(cOrd ? [makePatchWrite(env, `customerOrders/${orderId}`, { orderStatus: 'RIDER_ASSIGNED', assignedRiderUid: riderUid, updatedAt: nowIso })] : []),
+    ...(rOrd ? [makePatchWrite(env, `restaurantOrders/${orderId}`, { orderStatus: 'RIDER_ASSIGNED', updatedAt: nowIso })] : []),
+    ...(aOrd ? [makePatchWrite(env, `adminOrders/${orderId}`, { orderStatus: 'RIDER_ASSIGNED', assignedRiderUid: riderUid, updatedAt: nowIso })] : []),
+    makeNotificationWrite(env, { targetUid: riderUid, targetRole: 'rider', title: 'New Delivery Assigned', body: `Admin assigned Order #${orderId} to you.`, orderId, type: 'assignment' }),
+    ...(cOrd?.customerUid ? [makeNotificationWrite(env, { targetUid: cOrd.customerUid, targetRole: 'customer', title: 'Rider Assigned', body: `${rider.name} is on the way to pick up Order #${orderId}.`, orderId, type: 'order' })] : []),
+    makeAuditWrite(env, { actorUid: adminUid, actorRole: 'superadmin', action: 'RIDER_MANUALLY_ASSIGNED', targetId: orderId, details: riderUid })
+  ].filter(Boolean);
+
+  await fsBatchWrite(env, writes);
+  return json({ ok: true, orderId, assignedRiderUid: riderUid }, 200, request, env);
+}
+
+async function handleAdminCodReconcile(request, env) {
+  const { uid: adminUid } = await requireAuth(request, env, ['superadmin']);
+  const b = await readJsonBody(request);
+  const riderUid = assertValidDocId(b.riderUid, 'riderUid');
+  const settledPaise = Math.round(Number(b.amountPaise || 0));
+  if (settledPaise <= 0) return json({ error: 'Settlement amount must be greater than 0.' }, 400, request, env);
+
+  const rider = await fsGet(env, `riderProfiles/${riderUid}`);
+  if (!rider) return json({ error: 'Rider not found.' }, 404, request, env);
+  const currentHolding = Math.max(0, Math.round(Number(rider.codHoldingPaise || 0)));
+  if (settledPaise > currentHolding) {
+    return json({ error: `Cannot settle more than rider COD holding (₹${(currentHolding / 100).toFixed(2)}).` }, 400, request, env);
+  }
+  const nextHolding = currentHolding - settledPaise;
+  const entryId = generateSecureId('cod');
+  const nowIso = new Date().toISOString();
+
+  await fsBatchWrite(env, [
+    makePatchWrite(env, `riderProfiles/${riderUid}`, { codHoldingPaise: nextHolding, updatedAt: nowIso }),
+    makeUpdateWrite(env, `codLedger/${entryId}`, {
+      entryId, riderUid, type: 'SETTLEMENT_DEPOSIT', amountPaise: -settledPaise,
+      balanceAfterPaise: nextHolding, note: String(b.note || 'COD cash deposited to Swadzy').slice(0, 200),
+      recordedBy: adminUid, createdAt: nowIso
+    }),
+    makeAuditWrite(env, { actorUid: adminUid, actorRole: 'superadmin', action: 'COD_RECONCILED', targetId: riderUid, details: `settled=${settledPaise}` })
+  ]);
+  return json({ ok: true, riderUid, codHoldingPaise: nextHolding }, 200, request, env);
+}
+
+async function handleAdminRiderIncentive(request, env) {
+  const { uid: adminUid } = await requireAuth(request, env, ['superadmin']);
+  const b = await readJsonBody(request);
+  const riderUid = assertValidDocId(b.riderUid, 'riderUid');
+  const amountPaise = Math.round(Number(b.amountPaise || 0));
+  if (amountPaise <= 0) return json({ error: 'Incentive amount must be positive.' }, 400, request, env);
+  const rider = await fsGet(env, `riderProfiles/${riderUid}`);
+  if (!rider) return json({ error: 'Rider not found.' }, 404, request, env);
+
+  const nextIncentive = Math.max(0, Math.round(Number(rider.incentiveEarnedPaise || 0))) + amountPaise;
+  const nextTotal = Math.max(0, Math.round(Number(rider.totalEarningsPaise || 0))) + amountPaise;
+  const nowIso = new Date().toISOString();
+  await fsBatchWrite(env, [
+    makePatchWrite(env, `riderProfiles/${riderUid}`, { incentiveEarnedPaise: nextIncentive, totalEarningsPaise: nextTotal, updatedAt: nowIso }),
+    makeNotificationWrite(env, { targetUid: riderUid, targetRole: 'rider', title: 'Incentive Credited!', body: `₹${(amountPaise / 100).toFixed(0)} bonus credited: ${String(b.reason || 'Performance bonus')}`, type: 'incentive' }),
+    makeAuditWrite(env, { actorUid: adminUid, actorRole: 'superadmin', action: 'RIDER_INCENTIVE_CREDITED', targetId: riderUid, details: `${amountPaise} paise` })
+  ].filter(Boolean));
+  return json({ ok: true, riderUid, incentiveEarnedPaise: nextIncentive, totalEarningsPaise: nextTotal }, 200, request, env);
+}
+
+async function handleAdminWalletCredit(request, env) {
+  const { uid: adminUid } = await requireAuth(request, env, ['superadmin']);
+  const b = await readJsonBody(request);
+  const customerUid = assertValidDocId(b.customerUid, 'customerUid');
+  const deltaPaise = Math.round(Number(b.amountPaise || 0));
+  if (deltaPaise === 0) return json({ error: 'Non-zero amountPaise required.' }, 400, request, env);
+
+  const profile = (await fsGet(env, `customerProfiles/${customerUid}`)) || { uid: customerUid, walletBalancePaise: 0, savedAddresses: [], favorites: [] };
+  const currentBal = Math.max(0, Math.round(Number(profile.walletBalancePaise || 0)));
+  const nextBal = currentBal + deltaPaise;
+  if (nextBal < 0) return json({ error: 'Wallet balance cannot go below ₹0.' }, 400, request, env);
+
+  const entryId = generateSecureId('wlt');
+  const nowIso = new Date().toISOString();
+  const reason = String(b.reason || (deltaPaise > 0 ? 'Admin wallet credit' : 'Admin wallet adjustment')).slice(0, 200);
+
+  await fsBatchWrite(env, [
+    makeUpdateWrite(env, `customerProfiles/${customerUid}`, { ...profile, walletBalancePaise: nextBal, updatedAt: nowIso }),
+    makeUpdateWrite(env, `walletLedger/${entryId}`, {
+      entryId, customerUid, type: deltaPaise > 0 ? 'CREDIT' : 'DEBIT',
+      amountPaise: deltaPaise, balanceAfterPaise: nextBal, reason, orderId: b.orderId || null, createdAt: nowIso
+    }),
+    makeNotificationWrite(env, { targetUid: customerUid, targetRole: 'customer', title: 'Swadzy Wallet Updated', body: `${deltaPaise > 0 ? 'Credited' : 'Debited'} ₹${(Math.abs(deltaPaise) / 100).toFixed(2)}: ${reason}`, type: 'wallet' }),
+    makeAuditWrite(env, { actorUid: adminUid, actorRole: 'superadmin', action: 'WALLET_ADJUSTED', targetId: customerUid, details: `${deltaPaise} paise (${reason})` })
+  ].filter(Boolean));
+  return json({ ok: true, customerUid, walletBalancePaise: nextBal }, 200, request, env);
+}
+
+async function handleAdminCreateRefund(request, env) {
+  const { uid: adminUid } = await requireAuth(request, env, ['superadmin']);
+  const b = await readJsonBody(request);
+  const orderId = assertValidDocId(b.orderId, 'orderId');
+  const mode = String(b.mode || 'WALLET').toUpperCase(); // WALLET | RAZORPAY
+  const reason = String(b.reason || 'Order refund').slice(0, 250);
+
+  const [cOrd, aOrd] = await Promise.all([
+    fsGet(env, `customerOrders/${orderId}`),
+    fsGet(env, `adminOrders/${orderId}`)
+  ]);
+  if (!cOrd) return json({ error: 'Order not found.' }, 404, request, env);
+  const maxRefundable = Math.max(0, Math.round(Number(cOrd.grossTotalPaise ?? cOrd.totalPaise ?? 0)));
+  const amountPaise = b.amountPaise ? Math.min(maxRefundable, Math.round(Number(b.amountPaise))) : maxRefundable;
+  if (amountPaise <= 0) return json({ error: 'Valid refund amount required.' }, 400, request, env);
+
+  const nowIso = new Date().toISOString();
+  const refundId = generateSecureId('ref');
+  let gatewayRefundId = null;
+  let refundStatus = 'PROCESSED';
+
+  if (mode === 'RAZORPAY') {
+    if (!cOrd.razorpayPaymentId) return json({ error: 'Order has no Razorpay payment ID. Refund to Customer Wallet instead.' }, 400, request, env);
+    const rzpRef = await createRazorpayRefund(env, { paymentId: cOrd.razorpayPaymentId, amountPaise, notes: { orderId, reason } });
+    gatewayRefundId = rzpRef.id || null;
+  }
+
+  const writes = [
+    makeUpdateWrite(env, `refunds/${refundId}`, {
+      refundId, orderId, customerUid: cOrd.customerUid, mode, amountPaise, reason,
+      gatewayRefundId, status: refundStatus, createdBy: adminUid, createdAt: nowIso
+    }),
+    makePatchWrite(env, `customerOrders/${orderId}`, { paymentStatus: 'REFUNDED', refundId, updatedAt: nowIso }),
+    ...(aOrd ? [makePatchWrite(env, `adminOrders/${orderId}`, { paymentStatus: 'REFUNDED', refundId, updatedAt: nowIso })] : []),
+    makeNotificationWrite(env, { targetUid: cOrd.customerUid, targetRole: 'customer', title: 'Refund Processed', body: `₹${(amountPaise / 100).toFixed(2)} refunded via ${mode} for Order #${orderId}.`, orderId, type: 'refund' }),
+    makeAuditWrite(env, { actorUid: adminUid, actorRole: 'superadmin', action: 'REFUND_CREATED', targetId: orderId, details: `${mode} ${amountPaise} paise` })
+  ].filter(Boolean);
+
+  if (mode === 'WALLET') {
+    const profile = (await fsGet(env, `customerProfiles/${cOrd.customerUid}`)) || { uid: cOrd.customerUid, walletBalancePaise: 0, savedAddresses: [], favorites: [] };
+    const nextBal = Math.max(0, Math.round(Number(profile.walletBalancePaise || 0))) + amountPaise;
+    const wId = generateSecureId('wlt');
+    writes.push(makeUpdateWrite(env, `customerProfiles/${cOrd.customerUid}`, { ...profile, walletBalancePaise: nextBal, updatedAt: nowIso }));
+    writes.push(makeUpdateWrite(env, `walletLedger/${wId}`, {
+      entryId: wId, customerUid: cOrd.customerUid, type: 'REFUND_CREDIT', amountPaise, balanceAfterPaise: nextBal, reason: `Refund #${orderId}: ${reason}`, orderId, createdAt: nowIso
+    }));
+  }
+
+  await fsBatchWrite(env, writes);
+  return json({ ok: true, refundId, orderId, amountPaise, mode, status: refundStatus }, 201, request, env);
+}
+
+async function handleAdminGenerateSettlement(request, env) {
+  const { uid: adminUid } = await requireAuth(request, env, ['superadmin']);
+  const b = await readJsonBody(request);
+  const restaurantId = assertValidDocId(b.restaurantId, 'restaurantId');
+  const [rest, allOrders, existingSettlements] = await Promise.all([
+    fsGet(env, `restaurants/${restaurantId}`),
+    fsList(env, 'adminOrders'),
+    fsList(env, 'settlements')
+  ]);
+  if (!rest) return json({ error: 'Restaurant not found.' }, 404, request, env);
+
+  const alreadySettledOrderIds = new Set(existingSettlements.flatMap((s) => Array.isArray(s.orderIds) ? s.orderIds : []));
+  const eligible = allOrders.filter((o) =>
+    o.restaurantId === restaurantId &&
+    o.orderStatus === 'DELIVERED' &&
+    !alreadySettledOrderIds.has(o.orderId || o._id)
+  );
+  if (!eligible.length) return json({ error: 'No unsettled delivered orders found for this restaurant.' }, 400, request, env);
+
+  let baseTotalPaise = 0, commissionTotalPaise = 0, netPayoutPaise = 0;
+  const orderIds = [];
+  for (const o of eligible) {
+    orderIds.push(o.orderId || o._id);
+    const calc = computeCommissionAndSettlement({
+      baseSubtotalPaise: o.baseSubtotalPaise,
+      sellingSubtotalPaise: o.sellingSubtotalPaise,
+      commissionBps: o.commissionBps ?? rest.commissionBps ?? 1500
+    });
+    baseTotalPaise += Number(o.baseSubtotalPaise || 0);
+    commissionTotalPaise += Number(o.commissionPaise ?? calc.commissionPaise);
+    netPayoutPaise += Number(o.restaurantNetPayoutPaise ?? calc.restaurantNetPayoutPaise);
+  }
+
+  const settlementId = generateSecureId('settle');
+  const nowIso = new Date().toISOString();
+  const doc = {
+    settlementId, restaurantId, restaurantName: rest.name,
+    orderCount: orderIds.length, orderIds,
+    baseTotalPaise, commissionTotalPaise, netPayoutPaise,
+    status: 'PENDING', createdBy: adminUid, createdAt: nowIso, updatedAt: nowIso
+  };
+  await fsBatchWrite(env, [
+    makeUpdateWrite(env, `settlements/${settlementId}`, doc),
+    makeAuditWrite(env, { actorUid: adminUid, actorRole: 'superadmin', action: 'SETTLEMENT_GENERATED', targetId: settlementId, details: `${restaurantId} net=${netPayoutPaise}` })
+  ]);
+  return json({ ok: true, settlement: doc }, 201, request, env);
+}
+
+async function handleAdminMarkSettlementPaid(request, env) {
+  const { uid: adminUid } = await requireAuth(request, env, ['superadmin']);
+  const b = await readJsonBody(request);
+  const settlementId = assertValidDocId(b.settlementId, 'settlementId');
+  const existing = await fsGet(env, `settlements/${settlementId}`);
+  if (!existing) return json({ error: 'Settlement not found.' }, 404, request, env);
+  const nowIso = new Date().toISOString();
+  await fsBatchWrite(env, [
+    makePatchWrite(env, `settlements/${settlementId}`, { status: 'PAID', referenceNo: String(b.referenceNo || '').slice(0, 80), paidAt: nowIso, updatedAt: nowIso }),
+    makeAuditWrite(env, { actorUid: adminUid, actorRole: 'superadmin', action: 'SETTLEMENT_PAID', targetId: settlementId, details: String(b.referenceNo || '') })
+  ]);
+  return json({ ok: true, settlementId, status: 'PAID' }, 200, request, env);
+}
+
+async function handleAdminBannerSave(request, env) {
+  const { uid: adminUid } = await requireAuth(request, env, ['superadmin']);
+  const b = await readJsonBody(request);
+  const bannerId = b.bannerId ? assertValidDocId(b.bannerId, 'bannerId') : generateSecureId('ban');
+  const title = String(b.title || '').trim();
+  if (title.length < 2) return json({ error: 'Banner title required.' }, 400, request, env);
+  const doc = {
+    bannerId, title: title.slice(0, 120),
+    subtitle: String(b.subtitle || '').trim().slice(0, 200),
+    couponCode: String(b.couponCode || '').trim().toUpperCase().slice(0, 40),
+    active: b.active !== false,
+    updatedAt: new Date().toISOString()
+  };
+  await fsBatchWrite(env, [
+    makeUpdateWrite(env, `banners/${bannerId}`, doc),
+    makeAuditWrite(env, { actorUid: adminUid, actorRole: 'superadmin', action: 'BANNER_SAVED', targetId: bannerId, details: title })
+  ]);
+  return json({ ok: true, banner: doc }, 200, request, env);
+}
+
+async function handleAdminBannerDelete(request, env) {
+  const { uid: adminUid } = await requireAuth(request, env, ['superadmin']);
+  const b = await readJsonBody(request);
+  const bannerId = assertValidDocId(b.bannerId, 'bannerId');
+  await fsBatchWrite(env, [
+    makeDeleteWrite(env, `banners/${bannerId}`),
+    makeAuditWrite(env, { actorUid: adminUid, actorRole: 'superadmin', action: 'BANNER_DELETED', targetId: bannerId })
+  ]);
+  return json({ ok: true, bannerId }, 200, request, env);
+}
+
+async function handleAdminCategorySave(request, env) {
+  const { uid: adminUid } = await requireAuth(request, env, ['superadmin']);
+  const b = await readJsonBody(request);
+  const name = String(b.name || '').trim();
+  if (name.length < 2) return json({ error: 'Category name required.' }, 400, request, env);
+  const slug = name.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '').slice(0, 40) || generateSecureId('cat');
+  const categoryId = b.categoryId ? assertValidDocId(b.categoryId, 'categoryId') : `cat_${slug}`;
+  const doc = {
+    categoryId, name: name.slice(0, 60), icon: String(b.icon || '🍽️').slice(0, 8),
+    active: b.active !== false, sortOrder: Math.round(Number(b.sortOrder || 0)), updatedAt: new Date().toISOString()
+  };
+  await fsBatchWrite(env, [
+    makeUpdateWrite(env, `categories/${categoryId}`, doc),
+    makeAuditWrite(env, { actorUid: adminUid, actorRole: 'superadmin', action: 'CATEGORY_SAVED', targetId: categoryId, details: name })
+  ]);
+  return json({ ok: true, category: doc }, 200, request, env);
+}
+
+async function handleAdminCategoryDelete(request, env) {
+  const { uid: adminUid } = await requireAuth(request, env, ['superadmin']);
+  const b = await readJsonBody(request);
+  const categoryId = assertValidDocId(b.categoryId, 'categoryId');
+  await fsBatchWrite(env, [
+    makeDeleteWrite(env, `categories/${categoryId}`),
+    makeAuditWrite(env, { actorUid: adminUid, actorRole: 'superadmin', action: 'CATEGORY_DELETED', targetId: categoryId })
+  ]);
+  return json({ ok: true, categoryId }, 200, request, env);
+}
+
+async function handleAdminZoneSave(request, env) {
+  const { uid: adminUid } = await requireAuth(request, env, ['superadmin']);
+  const b = await readJsonBody(request);
+  const city = String(b.city || '').trim();
+  const zoneName = String(b.zoneName || '').trim();
+  if (city.length < 2 || zoneName.length < 2) return json({ error: 'City and zone name are required.' }, 400, request, env);
+  const zoneId = b.zoneId ? assertValidDocId(b.zoneId, 'zoneId') : generateSecureId('zone');
+  const doc = {
+    zoneId, city: city.slice(0, 60), zoneName: zoneName.slice(0, 80),
+    active: b.active !== false,
+    extraDeliveryFeePaise: Math.max(0, Math.round(Number(b.extraDeliveryFeePaise || 0))),
+    updatedAt: new Date().toISOString()
+  };
+  await fsBatchWrite(env, [
+    makeUpdateWrite(env, `serviceZones/${zoneId}`, doc),
+    makeAuditWrite(env, { actorUid: adminUid, actorRole: 'superadmin', action: 'ZONE_SAVED', targetId: zoneId, details: `${city} - ${zoneName}` })
+  ]);
+  return json({ ok: true, zone: doc }, 200, request, env);
+}
+
+async function handleAdminBroadcastNotification(request, env) {
+  const { uid: adminUid } = await requireAuth(request, env, ['superadmin']);
+  const b = await readJsonBody(request);
+  const title = String(b.title || '').trim();
+  const body = String(b.body || '').trim();
+  const audience = String(b.audience || 'customers'); // customers | riders | all
+  if (title.length < 2 || body.length < 3) return json({ error: 'Title and message are required.' }, 400, request, env);
+
+  const targets = [];
+  if (audience === 'customers' || audience === 'all') {
+    const custs = await fsList(env, 'customerProfiles');
+    custs.forEach((c) => targets.push({ uid: c.uid || c._id, role: 'customer' }));
+  }
+  if (audience === 'riders' || audience === 'all') {
+    const riders = await fsList(env, 'riderProfiles');
+    riders.forEach((r) => targets.push({ uid: r.riderUid || r._id, role: 'rider' }));
+  }
+  const writes = targets.slice(0, 400).map((t) =>
+    makeNotificationWrite(env, { targetUid: t.uid, targetRole: t.role, title, body, type: 'broadcast' })
+  ).filter(Boolean);
+  writes.push(makeAuditWrite(env, { actorUid: adminUid, actorRole: 'superadmin', action: 'NOTIFICATION_BROADCAST', targetId: audience, details: `${title} (${targets.length} recipients)` }));
+  await fsBatchWrite(env, writes);
+  return json({ ok: true, sentCount: targets.length }, 200, request, env);
+}
+
 async function handleAdminSyncRiderJobs(request, env) {
-  await requireAuth(request, env, ['superadmin']);
+  const { uid: adminUid } = await requireAuth(request, env, ['superadmin']);
   const [restOrders, custOrders, admOrders, existingJobs] = await Promise.all([
     fsList(env, 'restaurantOrders'),
     fsList(env, 'customerOrders'),
@@ -615,330 +1585,996 @@ async function handleAdminSyncRiderJobs(request, env) {
       }
     }
   }
-  if (writes.length) await fsBatchWrite(env, writes);
-  return json({ ok: true, syncedCount: writes.length });
+  const syncedCount = writes.length;
+  if (writes.length) {
+    writes.push(makeAuditWrite(env, { actorUid: adminUid, actorRole: 'superadmin', action: 'SYNC_RIDER_JOBS', targetId: 'riderJobs', details: `synced=${syncedCount}` }));
+    await fsBatchWrite(env, writes);
+  }
+  return json({ ok: true, syncedCount }, 200, request, env);
 }
 
-async function handleMenuSave(request, env) {
-  const { role, claims } = await requireAuth(request, env, ['restaurant', 'superadmin']);
-  const b = await request.json();
-  const restaurantId = role === 'restaurant' ? claims.restaurantId : String(b.restaurantId || '');
-  if (!restaurantId) return json({ error: 'restaurantId required.' }, 400);
+async function handleAdminSaveCoupon(request, env) {
+  const { uid: adminUid } = await requireAuth(request, env, ['superadmin']);
+  const b = await readJsonBody(request);
+  const code = String(b.code || '').trim().toUpperCase();
+  assertValidDocId(code, 'coupon code');
+  const discountType = String(b.discountType || b.type || 'FLAT').toUpperCase() === 'PERCENT' ? 'PERCENT' : 'FLAT';
+  const discountValue = Math.round(Number(b.discountValue ?? b.valuePaise ?? 0));
+  if (discountValue <= 0 || (discountType === 'PERCENT' && discountValue > 90)) {
+    return json({ error: discountType === 'PERCENT' ? 'Percent discount must be between 1 and 90.' : 'Flat discount must be greater than 0.' }, 400, request, env);
+  }
+  const minimumOrderPaise = Math.max(0, Math.round(Number(b.minimumOrderPaise ?? b.minOrderPaise ?? 0)));
+  const maxDiscountPaise = b.maxDiscountPaise ? Math.max(0, Math.round(Number(b.maxDiscountPaise))) : null;
+  const budgetPaise = b.budgetPaise ? Math.max(0, Math.round(Number(b.budgetPaise))) : null;
+  const active = b.active !== false;
+  const nowIso = new Date().toISOString();
+  const existing = await fsGet(env, `coupons/${code}`);
 
-  const itemId = b.itemId || `item_${Date.now().toString(36)}`;
-  const [rest, existingPublic] = await Promise.all([
-    fsGet(env, `restaurants/${restaurantId}`),
-    b.itemId ? fsGet(env, `menuItems/${itemId}`) : Promise.resolve(null)
+  const couponDoc = {
+    couponId: code, code, discountType, discountValue, minimumOrderPaise, maxDiscountPaise,
+    budgetPaise, spentPaise: Number(existing?.spentPaise || 0),
+    allowedRestaurantIds: Array.isArray(b.allowedRestaurantIds) ? b.allowedRestaurantIds : (existing?.allowedRestaurantIds || []),
+    firstOrderOnly: Boolean(b.firstOrderOnly),
+    expiresAt: b.expiresAt || null,
+    active,
+    usageLimit: b.usageLimit ? Math.max(1, Math.round(Number(b.usageLimit))) : (existing?.usageLimit ?? null),
+    usedCount: Number(existing?.usedCount || 0),
+    updatedAt: nowIso
+  };
+  await fsBatchWrite(env, [
+    makeUpdateWrite(env, `coupons/${code}`, couponDoc),
+    makeAuditWrite(env, { actorUid: adminUid, actorRole: 'superadmin', action: 'COUPON_SAVED', targetId: code, details: `${discountType} ${discountValue} active=${active}` })
   ]);
-  if (!rest) return json({ error: 'Restaurant not found.' }, 404);
+  return json({ ok: true, coupon: couponDoc }, 200, request, env);
+}
+
+async function handleAdminToggleCoupon(request, env) {
+  const { uid: adminUid } = await requireAuth(request, env, ['superadmin']);
+  const b = await readJsonBody(request);
+  const code = assertValidDocId(String(b.code || '').trim().toUpperCase(), 'coupon code');
+  const existing = await fsGet(env, `coupons/${code}`);
+  if (!existing) return json({ error: 'Coupon not found.' }, 404, request, env);
+  const active = typeof b.active === 'boolean' ? b.active : !existing.active;
+  await fsBatchWrite(env, [
+    makePatchWrite(env, `coupons/${code}`, { active, updatedAt: new Date().toISOString() }),
+    makeAuditWrite(env, { actorUid: adminUid, actorRole: 'superadmin', action: 'COUPON_TOGGLED', targetId: code, details: `active=${active}` })
+  ]);
+  return json({ ok: true, code, active }, 200, request, env);
+}
+
+async function handleAdminUpdateSettings(request, env) {
+  const { uid: adminUid } = await requireAuth(request, env, ['superadmin']);
+  const b = await readJsonBody(request);
+  const existing = (await fsGet(env, 'platformSettings/public')) || {};
+  const taxBps = b.taxBps !== undefined ? Math.max(0, Math.min(5000, Math.round(Number(b.taxBps)))) : Number(existing.taxBps ?? 500);
+  const platformFeePaise = b.platformFeePaise !== undefined ? Math.max(0, Math.round(Number(b.platformFeePaise))) : Number(existing.platformFeePaise ?? 500);
+  const next = {
+    ...existing,
+    brandName: String(b.brandName ?? existing.brandName ?? 'Swadzy – Food Delivery').trim().slice(0, 80),
+    taxBps,
+    platformFeePaise,
+    defaultCommissionBps: b.defaultCommissionBps !== undefined ? Math.max(0, Math.min(5000, Math.round(Number(b.defaultCommissionBps)))) : Number(existing.defaultCommissionBps ?? 1500),
+    baseDeliveryFeePaise: b.baseDeliveryFeePaise !== undefined ? Math.max(0, Math.round(Number(b.baseDeliveryFeePaise))) : Number(existing.baseDeliveryFeePaise ?? 2500),
+    deliveryBaseKm: b.deliveryBaseKm !== undefined ? Math.max(0, Number(b.deliveryBaseKm)) : Number(existing.deliveryBaseKm ?? 3),
+    deliveryPerKmPaise: b.deliveryPerKmPaise !== undefined ? Math.max(0, Math.round(Number(b.deliveryPerKmPaise))) : Number(existing.deliveryPerKmPaise ?? 0),
+    peakHourEnabled: b.peakHourEnabled !== undefined ? Boolean(b.peakHourEnabled) : Boolean(existing.peakHourEnabled),
+    peakHourChargePaise: b.peakHourChargePaise !== undefined ? Math.max(0, Math.round(Number(b.peakHourChargePaise))) : Number(existing.peakHourChargePaise ?? 0),
+    autoAssignRider: b.autoAssignRider !== undefined ? Boolean(b.autoAssignRider) : Boolean(existing.autoAssignRider),
+    riderBasePayPaise: b.riderBasePayPaise !== undefined ? Math.max(0, Math.round(Number(b.riderBasePayPaise))) : Number(existing.riderBasePayPaise ?? 2000),
+    riderPerKmPayPaise: b.riderPerKmPayPaise !== undefined ? Math.max(0, Math.round(Number(b.riderPerKmPayPaise))) : Number(existing.riderPerKmPayPaise ?? 500),
+    supportPhone: String(b.supportPhone ?? existing.supportPhone ?? '').trim().slice(0, 30),
+    supportEmail: String(b.supportEmail ?? existing.supportEmail ?? '').trim().slice(0, 100),
+    updatedAt: new Date().toISOString()
+  };
+  await fsBatchWrite(env, [
+    makeUpdateWrite(env, 'platformSettings/public', next),
+    makeAuditWrite(env, { actorUid: adminUid, actorRole: 'superadmin', action: 'SETTINGS_UPDATED', targetId: 'public', details: `taxBps=${taxBps} fee=${platformFeePaise} peak=${next.peakHourEnabled} autoAssign=${next.autoAssignRider}` })
+  ]);
+  return json({ ok: true, settings: next }, 200, request, env);
+}
+
+async function handleAdminUpdateSupport(request, env) {
+  const { uid: adminUid } = await requireAuth(request, env, ['superadmin']);
+  const b = await readJsonBody(request);
+  const ticketId = assertValidDocId(b.ticketId, 'ticketId');
+  const existing = await fsGet(env, `supportTickets/${ticketId}`);
+  if (!existing) return json({ error: 'Support ticket not found.' }, 404, request, env);
+  const status = ['open', 'in_progress', 'resolved'].includes(String(b.status || '')) ? String(b.status) : 'resolved';
+  const patch = { status, updatedAt: new Date().toISOString() };
+  if (b.resolutionNote !== undefined) patch.resolutionNote = String(b.resolutionNote || '').slice(0, 500);
+  await fsBatchWrite(env, [
+    makePatchWrite(env, `supportTickets/${ticketId}`, patch),
+    ...(existing.userUid ? [makeNotificationWrite(env, { targetUid: existing.userUid, targetRole: 'customer', title: `Support Ticket ${status.toUpperCase()}`, body: `Ticket #${ticketId} (${existing.subject}) updated to ${status}.`, type: 'support' })] : []),
+    makeAuditWrite(env, { actorUid: adminUid, actorRole: 'superadmin', action: 'SUPPORT_TICKET_UPDATED', targetId: ticketId, details: status })
+  ].filter(Boolean));
+  return json({ ok: true, ticketId, status }, 200, request, env);
+}
+
+// ==================== MENU SAVE & DELETE ====================
+async function handleMenuSave(request, env) {
+  const { uid, role, claims } = await requireAuth(request, env, ['restaurant', 'superadmin']);
+  const b = await readJsonBody(request);
+  const restaurantId = role === 'restaurant' ? claims.restaurantId : String(b.restaurantId || '');
+  assertValidDocId(restaurantId, 'restaurantId');
+
+  const isUpdate = Boolean(b.itemId);
+  const itemId = isUpdate ? assertValidDocId(b.itemId, 'itemId') : generateSecureId('item');
+
+  const [rest, existingPublic, existingPrivate] = await Promise.all([
+    fsGet(env, `restaurants/${restaurantId}`),
+    isUpdate ? fsGet(env, `menuItems/${itemId}`) : Promise.resolve(null),
+    isUpdate ? fsGet(env, `restaurantMenuItems/${itemId}`) : Promise.resolve(null)
+  ]);
+  if (!rest) return json({ error: 'Restaurant not found.' }, 404, request, env);
+
+  const ownerRestId = existingPrivate?.restaurantId || existingPublic?.restaurantId || null;
+  if (ownerRestId && ownerRestId !== restaurantId) {
+    return json({ error: 'Forbidden: menu item belongs to another restaurant.' }, 403, request, env);
+  }
 
   const basePricePaise = Math.max(0, Math.round(Number(b.basePricePaise ?? b.pricePaise ?? 0)));
-  if (basePricePaise <= 0) return json({ error: 'Valid base price is required.' }, 400);
+  if (basePricePaise <= 0) return json({ error: 'Valid base price is required.' }, 400, request, env);
 
   const noMarkup = role === 'superadmin' ? Boolean(b.noMarkup) : Boolean(existingPublic?.noMarkup || false);
-  const mrpPaise = role === 'superadmin' ? (b.mrpPaise ? Number(b.mrpPaise) : null) : (existingPublic?.mrpPaise || null);
+  const mrpPaise = role === 'superadmin'
+    ? (b.mrpPaise ? Math.round(Number(b.mrpPaise)) : null)
+    : (existingPublic?.mrpPaise || null);
   const sellingPricePaise = computeSellingPricePaise(basePricePaise, {
     markupEnabled: rest.markupEnabled === true,
+    markupBps: rest.markupBps ?? 1000,
     noMarkup,
     mrpPaise
   });
 
-  const common = {
-    itemId, restaurantId,
-    title: String(b.title || '').trim(),
-    description: String(b.description || '').trim(),
-    category: String(b.category || 'Main Course'),
-    veg: Boolean(b.veg),
-    availability: b.availability !== false,
-    stock: Number(b.stock ?? 50),
-    updatedAt: new Date().toISOString()
-  };
-  if (!common.title) return json({ error: 'Dish title is required.' }, 400);
+  const title = String(b.title || '').trim();
+  if (!title || title.length > 120) return json({ error: 'Dish title is required (max 120 chars).' }, 400, request, env);
 
-  await fsBatchWrite(env, [
-    makeUpdateWrite(env, `restaurantMenuItems/${itemId}`, { ...common, basePricePaise }),
-    makeUpdateWrite(env, `menuItems/${itemId}`, { ...common, pricePaise: sellingPricePaise, noMarkup, mrpPaise })
-  ]);
-  return json({ ok: true, itemId, ...(role === 'superadmin' ? { basePricePaise, sellingPricePaise } : { basePricePaise }) });
-}
-
-async function handleOrderCreate(request, env) {
-  const { uid } = await requireAuth(request, env, ['customer']);
-  const b = await request.json();
-  const restaurantId = String(b.restaurantId || '');
-  const items = Array.isArray(b.items) ? b.items : [];
-  if (!restaurantId || !items.length) return json({ error: 'Restaurant and items are required.' }, 400);
-
-  const [rest, fetchedItems] = await Promise.all([
-    fsGet(env, `restaurants/${restaurantId}`),
-    Promise.all(items.map((line) => Promise.all([
-      fsGet(env, `menuItems/${line.itemId}`),
-      fsGet(env, `restaurantMenuItems/${line.itemId}`)
-    ])))
-  ]);
-  if (!rest || !rest.isOpen || rest.approvalStatus !== 'approved') return json({ error: 'Restaurant is closed or unavailable.' }, 400);
-
-  let custSub = 0, restSub = 0;
-  const custItems = [], restItems = [], adminItems = [];
-
-  for (let i = 0; i < items.length; i++) {
-    const line = items[i];
-    const [pubItem, baseItem] = fetchedItems[i];
-    const qty = Math.max(1, Math.min(50, Math.round(Number(line.quantity || 1))));
-    if (!pubItem || !pubItem.availability || pubItem.restaurantId !== restaurantId) {
-      return json({ error: `Item unavailable: ${line.itemId}` }, 400);
-    }
-    const baseUnit = Number(baseItem?.basePricePaise ?? pubItem.pricePaise);
-    const sellUnit = computeSellingPricePaise(baseUnit, {
-      markupEnabled: rest.markupEnabled === true,
-      noMarkup: Boolean(pubItem.noMarkup),
-      mrpPaise: pubItem.mrpPaise || null
-    });
-    custSub += sellUnit * qty;
-    restSub += baseUnit * qty;
-    custItems.push({ itemId: pubItem.itemId, title: pubItem.title, veg: pubItem.veg, quantity: qty, unitPricePaise: sellUnit, lineTotalPaise: sellUnit * qty });
-    restItems.push({ itemId: pubItem.itemId, title: pubItem.title, veg: pubItem.veg, quantity: qty, basePricePaise: baseUnit, lineTotalPaise: baseUnit * qty });
-    adminItems.push({ itemId: pubItem.itemId, title: pubItem.title, quantity: qty, basePricePaise: baseUnit, sellingPricePaise: sellUnit, marginPaise: (sellUnit - baseUnit) * qty });
+  const imageUrl = String(b.imageUrl ?? existingPublic?.imageUrl ?? '').trim();
+  if (imageUrl && !/^https?:\/\//i.test(imageUrl)) {
+    return json({ error: 'Dish image URL must start with http:// or https://' }, 400, request, env);
   }
 
-  const deliveryFeePaise = Number(rest.deliveryFeePaise || 2500);
-  const platformFeePaise = 500;
-  const taxPaise = Math.round(custSub * 500 / 10000);
-  const customerTotalPaise = custSub + deliveryFeePaise + platformFeePaise + taxPaise;
-  const marginPaise = custSub - restSub;
+  const sanitizeVariants = (arr) => Array.isArray(arr)
+    ? arr.slice(0, 20).map((v) => ({ name: String(v?.name || '').trim().slice(0, 60), priceDeltaPaise: Math.max(0, Math.round(Number(v?.priceDeltaPaise || 0))) })).filter((v) => v.name)
+    : (existingPublic?.variants || []);
+  const sanitizeAddOns = (arr) => Array.isArray(arr)
+    ? arr.slice(0, 20).map((a) => ({ name: String(a?.name || '').trim().slice(0, 60), pricePaise: Math.max(0, Math.round(Number(a?.pricePaise || 0))) })).filter((a) => a.name)
+    : (existingPublic?.addOns || []);
 
-  const orderId = 'ORD' + Date.now().toString(36).toUpperCase();
-  const pickupOtp = String(Math.floor(1000 + Math.random() * 9000));
-  const deliveryOtp = String(Math.floor(1000 + Math.random() * 9000));
-  const nowIso = new Date().toISOString();
+  const variants = b.variants !== undefined ? sanitizeVariants(b.variants) : (existingPublic?.variants || []);
+  const addOns = b.addOns !== undefined ? sanitizeAddOns(b.addOns) : (existingPublic?.addOns || []);
+  const discountPaise = Math.max(0, Math.min(basePricePaise, Math.round(Number(b.discountPaise ?? existingPublic?.discountPaise ?? 0))));
+  const stock = Math.max(0, Math.min(10000, Math.round(Number(b.stock ?? existingPrivate?.stock ?? 50))));
 
-  await fsBatchWrite(env, [
-    makeUpdateWrite(env, `customerOrders/${orderId}`, {
-      orderId, customerUid: uid, restaurantId, restaurantName: rest.name,
-      itemSnapshots: custItems, subtotalPaise: custSub, deliveryFeePaise, platformFeePaise, taxPaise, totalPaise: customerTotalPaise,
-      deliveryAddressSnapshot: b.deliveryAddress || {}, customerInstructions: String(b.customerInstructions || '').slice(0, 300),
-      paymentMethod: 'COD', paymentStatus: 'COD_PENDING', orderStatus: 'PLACED', deliveryOtp, createdAt: nowIso, updatedAt: nowIso
-    }),
-    makeUpdateWrite(env, `restaurantOrders/${orderId}`, {
-      orderId, restaurantId, restaurantName: rest.name,
-      itemSnapshots: restItems, baseSubtotalPaise: restSub,
-      customerInstructions: String(b.customerInstructions || '').slice(0, 300),
-      orderStatus: 'PLACED', pickupOtp, createdAt: nowIso, updatedAt: nowIso
-    }),
-    makeUpdateWrite(env, `adminOrders/${orderId}`, {
-      orderId, customerUid: uid, restaurantId, restaurantName: rest.name,
-      items: adminItems, baseSubtotalPaise: restSub, sellingSubtotalPaise: custSub, marginPaise,
-      totalPaise: customerTotalPaise, orderStatus: 'PLACED', createdAt: nowIso, updatedAt: nowIso
-    })
-  ]);
-  return json({ ok: true, orderId, totalPaise: customerTotalPaise }, 201);
+  const common = {
+    itemId, restaurantId, title,
+    description: String(b.description || '').trim().slice(0, 400),
+    category: String(b.category || 'Main Course').trim().slice(0, 60),
+    imageUrl,
+    veg: Boolean(b.veg),
+    availability: b.availability !== false,
+    stock, variants, addOns, discountPaise,
+    updatedAt: new Date().toISOString()
+  };
+
+  const writes = [
+    makeUpdateWrite(env, `restaurantMenuItems/${itemId}`, { ...common, basePricePaise }),
+    makeUpdateWrite(env, `menuItems/${itemId}`, { ...common, pricePaise: sellingPricePaise, noMarkup, mrpPaise })
+  ];
+  if (role === 'superadmin') {
+    writes.push(makeAuditWrite(env, { actorUid: uid, actorRole: role, action: 'MENU_ITEM_SAVED', targetId: itemId, details: restaurantId }));
+  }
+
+  await fsBatchWrite(env, writes);
+  return json({ ok: true, itemId, ...(role === 'superadmin' ? { basePricePaise, sellingPricePaise } : { basePricePaise }) }, 200, request, env);
 }
 
-const VALID_TRANSITIONS = {
+async function handleMenuDelete(request, env) {
+  const { uid, role, claims } = await requireAuth(request, env, ['restaurant', 'superadmin']);
+  const b = await readJsonBody(request);
+  const itemId = assertValidDocId(b.itemId, 'itemId');
+
+  const [existingPublic, existingPrivate] = await Promise.all([
+    fsGet(env, `menuItems/${itemId}`),
+    fsGet(env, `restaurantMenuItems/${itemId}`)
+  ]);
+  if (!existingPublic && !existingPrivate) return json({ error: 'Menu item not found.' }, 404, request, env);
+  const ownerRestId = existingPrivate?.restaurantId || existingPublic?.restaurantId;
+  if (role === 'restaurant' && ownerRestId !== claims.restaurantId) {
+    return json({ error: 'Forbidden: menu item belongs to another restaurant.' }, 403, request, env);
+  }
+
+  const writes = [
+    makeDeleteWrite(env, `menuItems/${itemId}`),
+    makeDeleteWrite(env, `restaurantMenuItems/${itemId}`)
+  ];
+  if (role === 'superadmin') {
+    writes.push(makeAuditWrite(env, { actorUid: uid, actorRole: role, action: 'MENU_ITEM_DELETED', targetId: itemId, details: ownerRestId || '' }));
+  }
+  await fsBatchWrite(env, writes);
+  return json({ ok: true, itemId, deleted: true }, 200, request, env);
+}
+
+// ==================== ORDER LIFECYCLE, KDS & RIDER WORKFLOWS ====================
+async function handleOrderCreate(request, env) {
+  const { uid, claims } = await requireAuth(request, env, ['customer']);
+  const b = await readJsonBody(request);
+  const restaurantId = assertValidDocId(b.restaurantId, 'restaurantId');
+  const items = Array.isArray(b.items) ? b.items : [];
+  if (!items.length) return json({ error: 'Restaurant and items are required.' }, 400, request, env);
+
+  const paymentMethod = String(b.paymentMethod || 'COD').trim().toUpperCase();
+  if (paymentMethod === 'RAZORPAY') {
+    if (!isRazorpayConfigured(env)) {
+      return json({ error: 'Online payment is currently unavailable. Please select Cash on Delivery (COD).' }, 400, request, env);
+    }
+  } else if (paymentMethod !== 'COD') {
+    return json({ error: 'Unsupported payment method. Please select Cash on Delivery (COD).' }, 400, request, env);
+  }
+
+  const deliveryAddress = b.deliveryAddress && typeof b.deliveryAddress === 'object' ? b.deliveryAddress : {};
+  const addressLine1 = String(deliveryAddress.line1 || '').trim();
+  if (addressLine1.length < 3) return json({ error: 'Valid delivery address is required.' }, 400, request, env);
+  const cleanAddress = {
+    label: String(deliveryAddress.label || 'Home').slice(0, 40),
+    line1: addressLine1.slice(0, 200),
+    landmark: String(deliveryAddress.landmark || '').trim().slice(0, 120),
+    lat: Number.isFinite(Number(deliveryAddress.lat)) ? Number(deliveryAddress.lat) : null,
+    lng: Number.isFinite(Number(deliveryAddress.lng)) ? Number(deliveryAddress.lng) : null,
+    locationConsent: Boolean(deliveryAddress.locationConsent)
+  };
+
+  let idemPath = null;
+  const rawIdemKey = String(b.idempotencyKey || '').trim();
+  if (rawIdemKey) {
+    if (rawIdemKey.length > 128) return json({ error: 'Invalid idempotencyKey.' }, 400, request, env);
+    const idemHash = await sha256Hex(`${uid}:${rawIdemKey}`);
+    idemPath = `order_idempotency/${idemHash}`;
+    const existingIdem = await fsGet(env, idemPath);
+    if (existingIdem && existingIdem.orderId) {
+      return json({ ok: true, orderId: existingIdem.orderId, totalPaise: existingIdem.totalPaise, deduplicated: true }, 200, request, env);
+    }
+  }
+
+  const uniqueItemIds = [...new Set(items.map((line) => assertValidDocId(line?.itemId, 'itemId')))];
+  const cleanCouponCode = b.couponCode ? assertValidDocId(String(b.couponCode).trim().toUpperCase(), 'couponCode') : null;
+
+  const [rest, platformSettings, couponDoc, custProfile, fetchedItems] = await Promise.all([
+    fsGet(env, `restaurants/${restaurantId}`),
+    fsGet(env, 'platformSettings/public'),
+    cleanCouponCode ? fsGet(env, `coupons/${cleanCouponCode}`) : Promise.resolve(null),
+    fsGet(env, `customerProfiles/${uid}`),
+    Promise.all(uniqueItemIds.map(async (itemId) => {
+      const [pubItem, baseItem] = await Promise.all([
+        fsGet(env, `menuItems/${itemId}`),
+        fsGet(env, `restaurantMenuItems/${itemId}`)
+      ]);
+      return [itemId, { pubItem, baseItem }];
+    }))
+  ]);
+
+  if (cleanCouponCode && !couponDoc) return json({ error: 'Coupon not found or inactive.' }, 400, request, env);
+
+  const itemMap = new Map(fetchedItems);
+  const pricing = calculateOrderPricing({
+    rest: rest ? { ...rest, restaurantId } : null,
+    lines: items,
+    itemMap,
+    platformSettings,
+    coupon: couponDoc,
+    customerAddress: cleanAddress,
+    customerOrderCount: Number(custProfile?.orderCount || 0),
+    walletBalancePaise: Number(custProfile?.walletBalancePaise || 0),
+    useWallet: Boolean(b.useWallet)
+  });
+
+  const orderId = generateSecureId('ORD').toUpperCase();
+  const pickupOtp = generateSecureOtp(4);
+  const deliveryOtp = generateSecureOtp(4);
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  const otpExpiresAtMs = nowMs + OTP_TTL_MS;
+  const instructions = String(b.customerInstructions || '').trim().slice(0, 300);
+
+  const initialPayStatus = pricing.totalPaise === 0
+    ? 'PAID'
+    : (paymentMethod === 'RAZORPAY' ? 'PENDING_PAYMENT' : 'COD_PENDING');
+  const initialOrderStatus = (paymentMethod === 'RAZORPAY' && pricing.totalPaise > 0) ? 'PAYMENT_PENDING' : 'PLACED';
+
+  const writes = [
+    makeUpdateWrite(env, `customerOrders/${orderId}`, {
+      orderId, customerUid: uid, restaurantId, restaurantName: rest.name,
+      itemSnapshots: pricing.custItems,
+      subtotalPaise: pricing.subtotalPaise, discountPaise: pricing.discountPaise, couponCode: pricing.appliedCoupon,
+      distanceKm: pricing.distanceKm, deliveryFeePaise: pricing.deliveryFeePaise,
+      peakHourChargePaise: pricing.peakHourChargePaise, platformFeePaise: pricing.platformFeePaise,
+      taxPaise: pricing.taxPaise, grossTotalPaise: pricing.grossTotalPaise,
+      walletUsedPaise: pricing.walletUsedPaise, totalPaise: pricing.totalPaise,
+      deliveryAddressSnapshot: cleanAddress, customerInstructions: instructions,
+      paymentMethod: pricing.totalPaise === 0 ? 'WALLET' : paymentMethod,
+      paymentStatus: initialPayStatus, orderStatus: initialOrderStatus,
+      deliveryOtp, deliveryOtpExpiresAtMs: otpExpiresAtMs, deliveryOtpAttempts: 0, deliveryOtpUsed: false,
+      preparationEstimateMins: Number(rest.defaultPrepMins || 20),
+      createdAt: nowIso, updatedAt: nowIso
+    }, { exists: false }),
+    makeUpdateWrite(env, `restaurantOrders/${orderId}`, {
+      orderId, restaurantId, restaurantName: rest.name,
+      itemSnapshots: pricing.restItems, baseSubtotalPaise: pricing.baseSubtotalPaise,
+      commissionPaise: pricing.commissionPaise, restaurantNetPayoutPaise: pricing.restaurantNetPayoutPaise,
+      customerInstructions: instructions, orderStatus: initialOrderStatus, priority: 'NORMAL',
+      preparationEstimateMins: Number(rest.defaultPrepMins || 20),
+      pickupOtp, pickupOtpExpiresAtMs: otpExpiresAtMs, pickupOtpAttempts: 0, pickupOtpUsed: false,
+      createdAt: nowIso, updatedAt: nowIso
+    }, { exists: false }),
+    makeUpdateWrite(env, `adminOrders/${orderId}`, {
+      orderId, customerUid: uid, restaurantId, restaurantName: rest.name,
+      items: pricing.adminItems, baseSubtotalPaise: pricing.baseSubtotalPaise,
+      sellingSubtotalPaise: pricing.subtotalPaise, discountPaise: pricing.discountPaise,
+      couponCode: pricing.appliedCoupon, distanceKm: pricing.distanceKm,
+      deliveryFeePaise: pricing.deliveryFeePaise, peakHourChargePaise: pricing.peakHourChargePaise,
+      platformFeePaise: pricing.platformFeePaise, taxPaise: pricing.taxPaise,
+      grossTotalPaise: pricing.grossTotalPaise, walletUsedPaise: pricing.walletUsedPaise,
+      totalPaise: pricing.totalPaise, marginPaise: pricing.marginPaise,
+      commissionBps: pricing.commissionBps, commissionPaise: pricing.commissionPaise,
+      restaurantNetPayoutPaise: pricing.restaurantNetPayoutPaise,
+      platformRevenuePaise: pricing.platformRevenuePaise,
+      estimatedRiderPayPaise: pricing.estimatedRiderPayPaise,
+      paymentMethod: pricing.totalPaise === 0 ? 'WALLET' : paymentMethod,
+      paymentStatus: initialPayStatus, orderStatus: initialOrderStatus,
+      createdAt: nowIso, updatedAt: nowIso
+    }, { exists: false }),
+    makeNotificationWrite(env, { targetUid: uid, targetRole: 'customer', title: 'Order Placed!', body: `Order #${orderId} placed at ${rest.name}.`, orderId, type: 'order' }),
+    ...(rest.ownerUid ? [makeNotificationWrite(env, { targetUid: rest.ownerUid, targetRole: 'restaurant', title: 'New Incoming Order!', body: `Order #${orderId} (${pricing.custItems.length} item(s)) awaiting acceptance.`, orderId, type: 'order' })] : [])
+  ].filter(Boolean);
+
+  // Update coupon usage & spent budget
+  if (pricing.appliedCoupon && couponDoc) {
+    writes.push(makePatchWrite(env, `coupons/${pricing.appliedCoupon}`, {
+      usedCount: Number(couponDoc.usedCount || 0) + 1,
+      spentPaise: Number(couponDoc.spentPaise || 0) + pricing.discountPaise,
+      updatedAt: nowIso
+    }));
+  }
+
+  // Update customer profile orderCount & deduct wallet if used
+  const nextProfile = {
+    ...(custProfile || { uid, email: claims.email || '', displayName: claims.name || '', savedAddresses: [], favorites: [] }),
+    uid,
+    orderCount: Number(custProfile?.orderCount || 0) + 1,
+    walletBalancePaise: Math.max(0, Number(custProfile?.walletBalancePaise || 0) - pricing.walletUsedPaise),
+    updatedAt: nowIso
+  };
+  writes.push(makeUpdateWrite(env, `customerProfiles/${uid}`, nextProfile));
+
+  if (pricing.walletUsedPaise > 0) {
+    const wId = generateSecureId('wlt');
+    writes.push(makeUpdateWrite(env, `walletLedger/${wId}`, {
+      entryId: wId, customerUid: uid, type: 'ORDER_DEBIT',
+      amountPaise: -pricing.walletUsedPaise, balanceAfterPaise: nextProfile.walletBalancePaise,
+      reason: `Applied to Order #${orderId}`, orderId, createdAt: nowIso
+    }));
+  }
+
+  if (idemPath) {
+    writes.push(makeUpdateWrite(env, idemPath, { customerUid: uid, orderId, totalPaise: pricing.totalPaise, createdAt: nowIso }, { exists: false }));
+  }
+
+  try {
+    await fsBatchWrite(env, writes);
+  } catch (err) {
+    if (err.status === 409 && idemPath) {
+      const winner = await fsGet(env, idemPath);
+      if (winner && winner.orderId) {
+        return json({ ok: true, orderId: winner.orderId, totalPaise: winner.totalPaise, deduplicated: true }, 200, request, env);
+      }
+    }
+    throw err;
+  }
+
+  return json({
+    ok: true, orderId,
+    subtotalPaise: pricing.subtotalPaise, discountPaise: pricing.discountPaise,
+    deliveryFeePaise: pricing.deliveryFeePaise, peakHourChargePaise: pricing.peakHourChargePaise,
+    platformFeePaise: pricing.platformFeePaise, taxPaise: pricing.taxPaise,
+    walletUsedPaise: pricing.walletUsedPaise, totalPaise: pricing.totalPaise,
+    paymentMethod: pricing.totalPaise === 0 ? 'WALLET' : paymentMethod,
+    paymentStatus: initialPayStatus
+  }, 201, request, env);
+}
+
+export const VALID_TRANSITIONS = {
   PLACED: ['ACCEPTED', 'REJECTED'],
   ACCEPTED: ['PREPARING'],
   PREPARING: ['READY_FOR_PICKUP']
 };
 
+export function isValidRestaurantTransition(currentStatus, nextStatus) {
+  return Boolean(VALID_TRANSITIONS[currentStatus]?.includes(nextStatus));
+}
+
 async function handleOrderStatus(request, env) {
-  const { role, claims } = await requireAuth(request, env, ['restaurant', 'superadmin']);
-  const { orderId, nextStatus } = await request.json();
-  const [rOrd, cOrd, aOrd] = await Promise.all([
-    fsGet(env, `restaurantOrders/${orderId}`),
-    fsGet(env, `customerOrders/${orderId}`),
-    fsGet(env, `adminOrders/${orderId}`)
-  ]);
-  if (!rOrd) return json({ error: 'Order not found.' }, 404);
-  if (role === 'restaurant' && rOrd.restaurantId !== claims.restaurantId) {
-    return json({ error: 'Forbidden: order belongs to another restaurant.' }, 403);
-  }
-  if (!VALID_TRANSITIONS[rOrd.orderStatus]?.includes(nextStatus)) {
-    return json({ error: `Invalid transition ${rOrd.orderStatus} -> ${nextStatus}` }, 400);
-  }
+  const { role, claims } = await requireAuth(request, env, ['restaurant', 'kitchen', 'superadmin']);
+  const body = await readJsonBody(request);
+  const orderId = assertValidDocId(body.orderId, 'orderId');
+  const nextStatus = String(body.nextStatus || '').trim();
+  const prepMins = body.prepMins !== undefined ? Math.max(5, Math.min(120, Math.round(Number(body.prepMins)))) : null;
 
-  const nowIso = new Date().toISOString();
-  const writes = [makePatchWrite(env, `restaurantOrders/${orderId}`, { orderStatus: nextStatus, updatedAt: nowIso })];
-  if (cOrd) writes.push(makePatchWrite(env, `customerOrders/${orderId}`, { orderStatus: nextStatus, updatedAt: nowIso }));
-  if (aOrd) writes.push(makePatchWrite(env, `adminOrders/${orderId}`, { orderStatus: nextStatus, updatedAt: nowIso }));
+  // Check auto-assignment candidate before transaction when moving to READY_FOR_PICKUP
+  let autoRider = null;
+  let platformSettings = null;
   if (nextStatus === 'READY_FOR_PICKUP') {
-    writes.push(makeUpdateWrite(env, `riderJobs/${orderId}`, buildRiderJobDoc(orderId, { rOrd, cOrd, aOrd, nowIso })));
+    platformSettings = await fsGet(env, 'platformSettings/public');
+    if (platformSettings?.autoAssignRider === true) {
+      const preROrd = await fsGet(env, `restaurantOrders/${orderId}`);
+      const rest = preROrd?.restaurantId ? await fsGet(env, `restaurants/${preROrd.restaurantId}`) : null;
+      autoRider = await findAutoAssignRider(env, rest);
+    }
   }
 
+  const transaction = await fsBeginTransaction(env);
+  try {
+    const [rDoc, cOrd, aOrd] = await Promise.all([
+      fsGetRaw(env, `restaurantOrders/${orderId}`, transaction),
+      fsGet(env, `customerOrders/${orderId}`, transaction),
+      fsGet(env, `adminOrders/${orderId}`, transaction)
+    ]);
+    if (!rDoc) {
+      await fsRollback(env, transaction);
+      return json({ error: 'Order not found.' }, 404, request, env);
+    }
+    const rOrd = docToObj(rDoc);
+    if ((role === 'restaurant' || role === 'kitchen') && rOrd.restaurantId !== claims.restaurantId) {
+      await fsRollback(env, transaction);
+      return json({ error: 'Forbidden: order belongs to another restaurant.' }, 403, request, env);
+    }
+    if (!isValidRestaurantTransition(rOrd.orderStatus, nextStatus)) {
+      await fsRollback(env, transaction);
+      return json({ error: `Invalid transition ${rOrd.orderStatus} -> ${nextStatus}` }, 400, request, env);
+    }
+
+    const nowIso = new Date().toISOString();
+    const effectiveStatus = (nextStatus === 'READY_FOR_PICKUP' && autoRider) ? 'RIDER_ASSIGNED' : nextStatus;
+    const assignedRiderUid = (nextStatus === 'READY_FOR_PICKUP' && autoRider) ? (autoRider.riderUid || autoRider._id) : null;
+
+    const rPatch = { orderStatus: effectiveStatus, updatedAt: nowIso };
+    if (prepMins !== null) rPatch.preparationEstimateMins = prepMins;
+    if (nextStatus === 'PREPARING') rPatch.prepStartedAt = nowIso;
+    if (nextStatus === 'READY_FOR_PICKUP') rPatch.readyAt = nowIso;
+
+    const writes = [makePatchWrite(env, `restaurantOrders/${orderId}`, rPatch, { updateTime: rDoc.updateTime })];
+    if (cOrd) {
+      const cPatch = { orderStatus: effectiveStatus, updatedAt: nowIso };
+      if (prepMins !== null) cPatch.preparationEstimateMins = prepMins;
+      if (assignedRiderUid) cPatch.assignedRiderUid = assignedRiderUid;
+      writes.push(makePatchWrite(env, `customerOrders/${orderId}`, cPatch));
+    }
+    if (aOrd) {
+      const aPatch = { orderStatus: effectiveStatus, updatedAt: nowIso };
+      if (assignedRiderUid) aPatch.assignedRiderUid = assignedRiderUid;
+      writes.push(makePatchWrite(env, `adminOrders/${orderId}`, aPatch));
+    }
+    if (nextStatus === 'READY_FOR_PICKUP') {
+      writes.push(makeUpdateWrite(env, `riderJobs/${orderId}`, buildRiderJobDoc(orderId, { rOrd, cOrd, aOrd, nowIso, assignedRiderUid })));
+    }
+    if (cOrd?.customerUid) {
+      writes.push(makeNotificationWrite(env, {
+        targetUid: cOrd.customerUid, targetRole: 'customer',
+        title: `Order #${orderId} ${effectiveStatus.replace(/_/g, ' ')}`,
+        body: autoRider ? `Your food is ready and ${autoRider.name} has been assigned!` : `Status updated to ${effectiveStatus.replace(/_/g, ' ')}.`,
+        orderId, type: 'order'
+      }));
+    }
+    if (assignedRiderUid) {
+      writes.push(makeNotificationWrite(env, {
+        targetUid: assignedRiderUid, targetRole: 'rider',
+        title: 'Auto-Assigned Pickup Job', body: `Pick up Order #${orderId} from ${rOrd.restaurantName}.`, orderId, type: 'assignment'
+      }));
+    }
+
+    await fsBatchWrite(env, writes.filter(Boolean), transaction);
+    return json({ ok: true, orderId, orderStatus: effectiveStatus, autoAssignedRiderUid: assignedRiderUid }, 200, request, env);
+  } catch (err) {
+    await fsRollback(env, transaction);
+    if (err.status === 409) return json({ error: 'Order status was updated concurrently. Please refresh.' }, 409, request, env);
+    throw err;
+  }
+}
+
+async function handleKitchenPriority(request, env) {
+  const { role, claims } = await requireAuth(request, env, ['restaurant', 'kitchen', 'superadmin']);
+  const b = await readJsonBody(request);
+  const orderId = assertValidDocId(b.orderId, 'orderId');
+  const priority = String(b.priority || 'HIGH').toUpperCase() === 'HIGH' ? 'HIGH' : 'NORMAL';
+  const rOrd = await fsGet(env, `restaurantOrders/${orderId}`);
+  if (!rOrd) return json({ error: 'Order not found.' }, 404, request, env);
+  if ((role === 'restaurant' || role === 'kitchen') && rOrd.restaurantId !== claims.restaurantId) {
+    return json({ error: 'Forbidden.' }, 403, request, env);
+  }
+  await fsBatchWrite(env, [makePatchWrite(env, `restaurantOrders/${orderId}`, { priority, updatedAt: new Date().toISOString() })]);
+  return json({ ok: true, orderId, priority }, 200, request, env);
+}
+
+async function handleKitchenDelay(request, env) {
+  const { role, claims } = await requireAuth(request, env, ['restaurant', 'kitchen', 'superadmin']);
+  const b = await readJsonBody(request);
+  const orderId = assertValidDocId(b.orderId, 'orderId');
+  const extraMins = Math.max(5, Math.min(60, Math.round(Number(b.extraMins || 10))));
+  const note = String(b.note || `Kitchen running ~${extraMins} mins behind`).slice(0, 200);
+  const [rOrd, cOrd] = await Promise.all([
+    fsGet(env, `restaurantOrders/${orderId}`),
+    fsGet(env, `customerOrders/${orderId}`)
+  ]);
+  if (!rOrd) return json({ error: 'Order not found.' }, 404, request, env);
+  if ((role === 'restaurant' || role === 'kitchen') && rOrd.restaurantId !== claims.restaurantId) {
+    return json({ error: 'Forbidden.' }, 403, request, env);
+  }
+  const nowIso = new Date().toISOString();
+  const nextPrep = Number(rOrd.preparationEstimateMins || 20) + extraMins;
+  const writes = [
+    makePatchWrite(env, `restaurantOrders/${orderId}`, { delayNotified: true, delayNote: note, preparationEstimateMins: nextPrep, updatedAt: nowIso }),
+    ...(cOrd ? [makePatchWrite(env, `customerOrders/${orderId}`, { delayNote: note, preparationEstimateMins: nextPrep, updatedAt: nowIso })] : []),
+    ...(cOrd?.customerUid ? [makeNotificationWrite(env, { targetUid: cOrd.customerUid, targetRole: 'customer', title: `Order #${orderId} Delay Update`, body: note, orderId, type: 'delay' })] : []),
+    makeNotificationWrite(env, { targetUid: 'superadmin_primary', targetRole: 'superadmin', title: `Kitchen Delay #${orderId}`, body: `${rOrd.restaurantName}: ${note}`, orderId, type: 'delay' })
+  ].filter(Boolean);
   await fsBatchWrite(env, writes);
-  return json({ ok: true, orderId, orderStatus: nextStatus });
+  return json({ ok: true, orderId, preparationEstimateMins: nextPrep }, 200, request, env);
 }
 
 async function handleOrderCancel(request, env) {
   const { uid, role } = await requireAuth(request, env, ['customer', 'superadmin']);
-  const { orderId, reason } = await request.json();
-  const [cOrd, rOrd, aOrd] = await Promise.all([
-    fsGet(env, `customerOrders/${orderId}`),
-    fsGet(env, `restaurantOrders/${orderId}`),
-    fsGet(env, `adminOrders/${orderId}`)
-  ]);
-  if (!cOrd && !aOrd) return json({ error: 'Order not found.' }, 404);
-  if (role === 'customer') {
-    if (!cOrd || cOrd.customerUid !== uid) return json({ error: 'Forbidden.' }, 403);
-    if (!['PLACED', 'ACCEPTED'].includes(cOrd.orderStatus)) {
-      return json({ error: 'Order can no longer be cancelled after preparation starts.' }, 400);
+  const body = await readJsonBody(request);
+  const orderId = assertValidDocId(body.orderId, 'orderId');
+  const reason = String(body.reason || 'Cancelled').trim().slice(0, 200);
+
+  const transaction = await fsBeginTransaction(env);
+  try {
+    const [cOrd, rOrd, aOrd] = await Promise.all([
+      fsGet(env, `customerOrders/${orderId}`, transaction),
+      fsGet(env, `restaurantOrders/${orderId}`, transaction),
+      fsGet(env, `adminOrders/${orderId}`, transaction)
+    ]);
+    if (!cOrd && !aOrd && !rOrd) {
+      await fsRollback(env, transaction);
+      return json({ error: 'Order not found.' }, 404, request, env);
     }
+
+    const currentStatus = cOrd?.orderStatus || aOrd?.orderStatus || rOrd?.orderStatus;
+    if (TERMINAL_ORDER_STATES.includes(currentStatus)) {
+      await fsRollback(env, transaction);
+      return json({ error: `Order cannot be cancelled once ${currentStatus}.` }, 409, request, env);
+    }
+
+    if (role === 'customer') {
+      if (!cOrd || cOrd.customerUid !== uid) {
+        await fsRollback(env, transaction);
+        return json({ error: 'Forbidden.' }, 403, request, env);
+      }
+      if (!['PLACED', 'ACCEPTED', 'PAYMENT_PENDING'].includes(cOrd.orderStatus)) {
+        await fsRollback(env, transaction);
+        return json({ error: 'Order can no longer be cancelled after preparation starts.' }, 400, request, env);
+      }
+    }
+
+    const nowIso = new Date().toISOString();
+    const patch = { orderStatus: 'CANCELLED', cancellationReason: reason, cancelledByRole: role, updatedAt: nowIso };
+    const writes = [];
+    if (cOrd) writes.push(makePatchWrite(env, `customerOrders/${orderId}`, patch));
+    if (rOrd) writes.push(makePatchWrite(env, `restaurantOrders/${orderId}`, patch));
+    if (aOrd) writes.push(makePatchWrite(env, `adminOrders/${orderId}`, patch));
+    writes.push(makeDeleteWrite(env, `riderJobs/${orderId}`));
+    writes.push(makeDeleteWrite(env, `riderLocations/${orderId}`));
+    if (cOrd?.customerUid) {
+      writes.push(makeNotificationWrite(env, { targetUid: cOrd.customerUid, targetRole: 'customer', title: `Order #${orderId} Cancelled`, body: reason, orderId, type: 'cancel' }));
+    }
+    if (role === 'superadmin') {
+      writes.push(makeAuditWrite(env, { actorUid: uid, actorRole: role, action: 'ORDER_CANCELLED', targetId: orderId, details: reason }));
+    }
+
+    await fsBatchWrite(env, writes.filter(Boolean), transaction);
+    return json({ ok: true, orderId, orderStatus: 'CANCELLED' }, 200, request, env);
+  } catch (err) {
+    await fsRollback(env, transaction);
+    if (err.status === 409) return json({ error: 'Order was modified concurrently. Please refresh.' }, 409, request, env);
+    throw err;
   }
-  const nowIso = new Date().toISOString();
-  const patch = { orderStatus: 'CANCELLED', cancellationReason: String(reason || 'Cancelled').slice(0, 200), updatedAt: nowIso };
-  const writes = [];
-  if (cOrd) writes.push(makePatchWrite(env, `customerOrders/${orderId}`, patch));
-  if (rOrd) writes.push(makePatchWrite(env, `restaurantOrders/${orderId}`, patch));
-  if (aOrd) writes.push(makePatchWrite(env, `adminOrders/${orderId}`, patch));
-  writes.push(makeDeleteWrite(env, `riderJobs/${orderId}`));
-  await fsBatchWrite(env, writes);
-  return json({ ok: true, orderId, orderStatus: 'CANCELLED' });
+}
+
+async function handleRiderAvailability(request, env) {
+  const { uid } = await requireAuth(request, env, ['rider']);
+  const b = await readJsonBody(request);
+  const existing = await fsGet(env, `riderProfiles/${uid}`);
+  if (!existing) return json({ error: 'Rider profile not found.' }, 404, request, env);
+  if (existing.suspended === true || existing.approvalStatus !== 'approved') {
+    return json({ error: 'Account is suspended or pending approval.' }, 403, request, env);
+  }
+  const availability = typeof b.availability === 'boolean' ? b.availability : !existing.availability;
+  const patch = { availability, updatedAt: new Date().toISOString() };
+  if (Number.isFinite(Number(b.lat)) && Number.isFinite(Number(b.lng))) {
+    patch.lastLat = Number(b.lat);
+    patch.lastLng = Number(b.lng);
+  }
+  await fsBatchWrite(env, [makePatchWrite(env, `riderProfiles/${uid}`, patch)]);
+  return json({ ok: true, availability }, 200, request, env);
 }
 
 async function handleRiderClaim(request, env) {
   const { uid } = await requireAuth(request, env, ['rider']);
-  const { orderId } = await request.json();
-  const token = await getGoogleAccessToken(env);
-  const base = fsBaseUrl(env);
-
-  const beginRes = await fetch(`${base}:beginTransaction`, {
-    method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ options: { readWrite: {} } })
-  });
-  if (!beginRes.ok) throw new Error('Could not start transaction.');
-  const { transaction } = await beginRes.json();
+  const body = await readJsonBody(request);
+  const orderId = assertValidDocId(body.orderId, 'orderId');
+  const transaction = await fsBeginTransaction(env);
 
   try {
-    const docRes = await fetch(`${base}/riderJobs/${orderId}?transaction=${encodeURIComponent(transaction)}`, {
-      headers: { Authorization: `Bearer ${token}` }
-    });
-    if (!docRes.ok) {
+    const [jobDoc, cOrd, rOrd, aOrd] = await Promise.all([
+      fsGetRaw(env, `riderJobs/${orderId}`, transaction),
+      fsGet(env, `customerOrders/${orderId}`, transaction),
+      fsGet(env, `restaurantOrders/${orderId}`, transaction),
+      fsGet(env, `adminOrders/${orderId}`, transaction)
+    ]);
+
+    if (!jobDoc) {
       await fsRollback(env, transaction);
-      return json({ error: 'Job not found.' }, 404);
+      return json({ error: 'Job not found.' }, 404, request, env);
     }
-    const jobDoc = await docRes.json();
     const job = docToObj(jobDoc);
 
     if (job.assignedRiderUid || job.orderStatus !== 'READY_FOR_PICKUP') {
       await fsRollback(env, transaction);
-      return json({ error: 'Job already claimed by another rider.' }, 409);
+      return json({ error: 'Job already claimed by another rider.' }, 409, request, env);
     }
 
     const nowIso = new Date().toISOString();
     const updatedJob = { ...job, assignedRiderUid: uid, orderStatus: 'RIDER_ASSIGNED', updatedAt: nowIso };
-    await fsBatchWrite(env, [{
+    const writes = [{
       update: { name: jobDoc.name, fields: toFsFields(updatedJob) },
       currentDocument: { updateTime: jobDoc.updateTime }
-    }], transaction);
+    }];
+    if (cOrd) writes.push(makePatchWrite(env, `customerOrders/${orderId}`, { orderStatus: 'RIDER_ASSIGNED', assignedRiderUid: uid, updatedAt: nowIso }));
+    if (rOrd) writes.push(makePatchWrite(env, `restaurantOrders/${orderId}`, { orderStatus: 'RIDER_ASSIGNED', updatedAt: nowIso }));
+    if (aOrd) writes.push(makePatchWrite(env, `adminOrders/${orderId}`, { orderStatus: 'RIDER_ASSIGNED', assignedRiderUid: uid, updatedAt: nowIso }));
+    if (cOrd?.customerUid) {
+      writes.push(makeNotificationWrite(env, { targetUid: cOrd.customerUid, targetRole: 'customer', title: 'Rider Assigned!', body: `A rider has accepted Order #${orderId} and is heading to the restaurant.`, orderId, type: 'order' }));
+    }
 
-    // Sync all 3 order views in 1 single batchWrite
-    await fsBatchWrite(env, [
-      makePatchWrite(env, `customerOrders/${orderId}`, { orderStatus: 'RIDER_ASSIGNED', assignedRiderUid: uid, updatedAt: nowIso }),
-      makePatchWrite(env, `restaurantOrders/${orderId}`, { orderStatus: 'RIDER_ASSIGNED', updatedAt: nowIso }),
-      makePatchWrite(env, `adminOrders/${orderId}`, { orderStatus: 'RIDER_ASSIGNED', assignedRiderUid: uid, updatedAt: nowIso })
-    ]).catch(() => {});
-
-    return json({ ok: true, orderId, assignedRiderUid: uid });
+    await fsBatchWrite(env, writes.filter(Boolean), transaction);
+    return json({ ok: true, orderId, assignedRiderUid: uid }, 200, request, env);
   } catch (err) {
     await fsRollback(env, transaction);
-    if (err.status === 409) return json({ error: 'Another rider claimed this job first.' }, 409);
+    if (err.status === 409) return json({ error: 'Another rider claimed this job first.' }, 409, request, env);
     throw err;
   }
 }
 
 async function handleRiderReject(request, env) {
   const { uid } = await requireAuth(request, env, ['rider']);
-  const { orderId } = await request.json();
-  const job = await fsGet(env, `riderJobs/${orderId}`);
-  if (!job) return json({ error: 'Job not found.' }, 404);
-  if (job.assignedRiderUid && job.assignedRiderUid !== uid) {
-    return json({ error: 'Job already assigned to another rider.' }, 409);
-  }
-  const rejected = Array.isArray(job.rejectedByUids) ? [...new Set([...job.rejectedByUids, uid])] : [uid];
-  const nowIso = new Date().toISOString();
-  const patch = job.assignedRiderUid === uid
-    ? { assignedRiderUid: null, orderStatus: 'READY_FOR_PICKUP', rejectedByUids: rejected, updatedAt: nowIso }
-    : { rejectedByUids: rejected, updatedAt: nowIso };
+  const body = await readJsonBody(request);
+  const orderId = assertValidDocId(body.orderId, 'orderId');
+  const transaction = await fsBeginTransaction(env);
 
-  const writes = [makePatchWrite(env, `riderJobs/${orderId}`, patch)];
-  if (job.assignedRiderUid === uid) {
-    writes.push(makePatchWrite(env, `customerOrders/${orderId}`, { orderStatus: 'READY_FOR_PICKUP', assignedRiderUid: null, updatedAt: nowIso }));
-    writes.push(makePatchWrite(env, `restaurantOrders/${orderId}`, { orderStatus: 'READY_FOR_PICKUP', updatedAt: nowIso }));
-    writes.push(makePatchWrite(env, `adminOrders/${orderId}`, { orderStatus: 'READY_FOR_PICKUP', assignedRiderUid: null, updatedAt: nowIso }));
+  try {
+    const [jobDoc, cOrd, rOrd, aOrd, riderProf] = await Promise.all([
+      fsGetRaw(env, `riderJobs/${orderId}`, transaction),
+      fsGet(env, `customerOrders/${orderId}`, transaction),
+      fsGet(env, `restaurantOrders/${orderId}`, transaction),
+      fsGet(env, `adminOrders/${orderId}`, transaction),
+      fsGet(env, `riderProfiles/${uid}`, transaction)
+    ]);
+
+    if (!jobDoc) {
+      await fsRollback(env, transaction);
+      return json({ error: 'Job not found.' }, 404, request, env);
+    }
+    const job = docToObj(jobDoc);
+
+    if (job.assignedRiderUid && job.assignedRiderUid !== uid) {
+      await fsRollback(env, transaction);
+      return json({ error: 'Job already assigned to another rider.' }, 409, request, env);
+    }
+    if (!['READY_FOR_PICKUP', 'RIDER_ASSIGNED'].includes(job.orderStatus)) {
+      await fsRollback(env, transaction);
+      return json({ error: `Cannot reject or release job once ${job.orderStatus}.` }, 400, request, env);
+    }
+
+    const rejected = Array.isArray(job.rejectedByUids) ? [...new Set([...job.rejectedByUids, uid])] : [uid];
+    const nowIso = new Date().toISOString();
+    const isReleasing = job.assignedRiderUid === uid && job.orderStatus === 'RIDER_ASSIGNED';
+    const patch = isReleasing
+      ? { assignedRiderUid: null, orderStatus: 'READY_FOR_PICKUP', rejectedByUids: rejected, updatedAt: nowIso }
+      : { rejectedByUids: rejected, updatedAt: nowIso };
+
+    const writes = [makePatchWrite(env, `riderJobs/${orderId}`, patch, { updateTime: jobDoc.updateTime })];
+    if (isReleasing) {
+      if (cOrd) writes.push(makePatchWrite(env, `customerOrders/${orderId}`, { orderStatus: 'READY_FOR_PICKUP', assignedRiderUid: null, updatedAt: nowIso }));
+      if (rOrd) writes.push(makePatchWrite(env, `restaurantOrders/${orderId}`, { orderStatus: 'READY_FOR_PICKUP', updatedAt: nowIso }));
+      if (aOrd) writes.push(makePatchWrite(env, `adminOrders/${orderId}`, { orderStatus: 'READY_FOR_PICKUP', assignedRiderUid: null, updatedAt: nowIso }));
+    }
+    if (riderProf) {
+      writes.push(makePatchWrite(env, `riderProfiles/${uid}`, { rejectedCount: Number(riderProf.rejectedCount || 0) + 1, updatedAt: nowIso }));
+    }
+
+    await fsBatchWrite(env, writes, transaction);
+    return json({ ok: true, orderId, rejected: true }, 200, request, env);
+  } catch (err) {
+    await fsRollback(env, transaction);
+    if (err.status === 409) return json({ error: 'Job state changed concurrently. Please refresh.' }, 409, request, env);
+    throw err;
   }
-  await fsBatchWrite(env, writes);
-  return json({ ok: true, orderId, rejected: true });
 }
 
 async function handleRiderPickup(request, env) {
   const { uid } = await requireAuth(request, env, ['rider']);
-  const { orderId, pickupOtp } = await request.json();
-  const [job, rOrd] = await Promise.all([
+  const body = await readJsonBody(request);
+  const orderId = assertValidDocId(body.orderId, 'orderId');
+  const providedOtp = String(body.pickupOtp || '').trim();
+  if (!providedOtp) return json({ error: 'Pickup OTP is required.' }, 400, request, env);
+
+  const [job, rOrd, cOrd, aOrd] = await Promise.all([
     fsGet(env, `riderJobs/${orderId}`),
-    fsGet(env, `restaurantOrders/${orderId}`)
+    fsGet(env, `restaurantOrders/${orderId}`),
+    fsGet(env, `customerOrders/${orderId}`),
+    fsGet(env, `adminOrders/${orderId}`)
   ]);
-  if (!job || job.assignedRiderUid !== uid) return json({ error: 'Job not assigned to you.' }, 403);
-  if (job.orderStatus !== 'RIDER_ASSIGNED') return json({ error: 'Order is not ready for pickup confirmation.' }, 400);
-  if (rOrd?.pickupOtp && String(pickupOtp || '').trim() !== String(rOrd.pickupOtp)) {
-    return json({ error: 'Invalid Pickup OTP. Check OTP on Restaurant Panel.' }, 400);
+  if (!job || job.assignedRiderUid !== uid) return json({ error: 'Job not assigned to you.' }, 403, request, env);
+  if (job.orderStatus !== 'RIDER_ASSIGNED') return json({ error: 'Order is not ready for pickup confirmation.' }, 400, request, env);
+
+  if (!rOrd || !rOrd.pickupOtp) return json({ error: 'Pickup OTP missing on order record. Contact support.' }, 409, request, env);
+  if (rOrd.pickupOtpUsed === true) return json({ error: 'Pickup OTP has already been used.' }, 409, request, env);
+  if (rOrd.pickupOtpExpiresAtMs && Date.now() > Number(rOrd.pickupOtpExpiresAtMs)) {
+    return json({ error: 'Pickup OTP has expired. Contact Super Admin.' }, 400, request, env);
   }
+  const attempts = Number(rOrd.pickupOtpAttempts || 0);
+  if (attempts >= MAX_OTP_ATTEMPTS) return json({ error: 'Too many invalid Pickup OTP attempts. Contact Super Admin.' }, 429, request, env);
+
+  if (!timingSafeEqualStr(providedOtp, String(rOrd.pickupOtp))) {
+    const nextAttempts = attempts + 1;
+    await fsBatchWrite(env, [
+      makePatchWrite(env, `restaurantOrders/${orderId}`, { pickupOtpAttempts: nextAttempts, updatedAt: new Date().toISOString() })
+    ]);
+    const left = Math.max(0, MAX_OTP_ATTEMPTS - nextAttempts);
+    return json({ error: left > 0 ? `Invalid Pickup OTP (${left} attempt(s) left).` : 'Too many invalid Pickup OTP attempts. Contact Super Admin.' }, left > 0 ? 400 : 429, request, env);
+  }
+
   const nowIso = new Date().toISOString();
-  await fsBatchWrite(env, [
-    makePatchWrite(env, `riderJobs/${orderId}`, { orderStatus: 'OUT_FOR_DELIVERY', updatedAt: nowIso }),
-    makePatchWrite(env, `customerOrders/${orderId}`, { orderStatus: 'OUT_FOR_DELIVERY', updatedAt: nowIso }),
-    makePatchWrite(env, `restaurantOrders/${orderId}`, { orderStatus: 'OUT_FOR_DELIVERY', updatedAt: nowIso }),
-    makePatchWrite(env, `adminOrders/${orderId}`, { orderStatus: 'OUT_FOR_DELIVERY', updatedAt: nowIso })
-  ]);
-  return json({ ok: true, orderId, orderStatus: 'OUT_FOR_DELIVERY' });
+  const writes = [
+    makePatchWrite(env, `riderJobs/${orderId}`, { orderStatus: 'OUT_FOR_DELIVERY', pickedUpAt: nowIso, updatedAt: nowIso }),
+    makePatchWrite(env, `restaurantOrders/${orderId}`, { orderStatus: 'OUT_FOR_DELIVERY', pickupOtpUsed: true, updatedAt: nowIso })
+  ];
+  if (cOrd) writes.push(makePatchWrite(env, `customerOrders/${orderId}`, { orderStatus: 'OUT_FOR_DELIVERY', updatedAt: nowIso }));
+  if (aOrd) writes.push(makePatchWrite(env, `adminOrders/${orderId}`, { orderStatus: 'OUT_FOR_DELIVERY', updatedAt: nowIso }));
+  if (cOrd?.customerUid) {
+    writes.push(makeNotificationWrite(env, { targetUid: cOrd.customerUid, targetRole: 'customer', title: 'Out for Delivery!', body: `Order #${orderId} has been picked up and is on its way.`, orderId, type: 'order' }));
+  }
+
+  await fsBatchWrite(env, writes.filter(Boolean));
+  return json({ ok: true, orderId, orderStatus: 'OUT_FOR_DELIVERY' }, 200, request, env);
 }
 
 async function handleRiderDeliver(request, env) {
   const { uid } = await requireAuth(request, env, ['rider']);
-  const { orderId, deliveryOtp, codCollected } = await request.json();
+  const body = await readJsonBody(request);
+  const orderId = assertValidDocId(body.orderId, 'orderId');
+  const providedOtp = String(body.deliveryOtp || '').trim();
+  const codCollected = Boolean(body.codCollected);
+  if (!providedOtp) return json({ error: 'Customer Delivery OTP is required.' }, 400, request, env);
+
+  const [job, cOrd, rOrd, aOrd, riderProf] = await Promise.all([
+    fsGet(env, `riderJobs/${orderId}`),
+    fsGet(env, `customerOrders/${orderId}`),
+    fsGet(env, `restaurantOrders/${orderId}`),
+    fsGet(env, `adminOrders/${orderId}`),
+    fsGet(env, `riderProfiles/${uid}`)
+  ]);
+  if (!job || job.assignedRiderUid !== uid) return json({ error: 'Job not assigned to you.' }, 403, request, env);
+  if (job.orderStatus !== 'OUT_FOR_DELIVERY') return json({ error: 'Confirm pickup before marking delivered.' }, 400, request, env);
+
+  if (!cOrd || !cOrd.deliveryOtp) return json({ error: 'Customer Delivery OTP missing on order record. Contact support.' }, 409, request, env);
+  if (cOrd.deliveryOtpUsed === true) return json({ error: 'Delivery OTP has already been used.' }, 409, request, env);
+  if (cOrd.deliveryOtpExpiresAtMs && Date.now() > Number(cOrd.deliveryOtpExpiresAtMs)) {
+    return json({ error: 'Delivery OTP has expired. Contact Super Admin.' }, 400, request, env);
+  }
+  const attempts = Number(cOrd.deliveryOtpAttempts || 0);
+  if (attempts >= MAX_OTP_ATTEMPTS) return json({ error: 'Too many invalid Delivery OTP attempts. Contact Super Admin.' }, 429, request, env);
+
+  if (!timingSafeEqualStr(providedOtp, String(cOrd.deliveryOtp))) {
+    const nextAttempts = attempts + 1;
+    await fsBatchWrite(env, [
+      makePatchWrite(env, `customerOrders/${orderId}`, { deliveryOtpAttempts: nextAttempts, updatedAt: new Date().toISOString() })
+    ]);
+    const left = Math.max(0, MAX_OTP_ATTEMPTS - nextAttempts);
+    return json({ error: left > 0 ? `Invalid Customer Delivery OTP (${left} attempt(s) left).` : 'Too many invalid Delivery OTP attempts. Contact Super Admin.' }, left > 0 ? 400 : 429, request, env);
+  }
+
+  if (job.amountToCollectPaise > 0 && !codCollected) {
+    return json({ error: 'Please confirm COD cash collected before completing delivery.' }, 400, request, env);
+  }
+
+  const nowIso = new Date().toISOString();
+  const payStatus = job.amountToCollectPaise > 0 ? 'COD_COLLECTED' : (cOrd.paymentStatus || 'PAID');
+  const riderPayPaise = Math.max(0, Math.round(Number(job.riderPayPaise ?? aOrd?.estimatedRiderPayPaise ?? 2500)));
+
+  const writes = [
+    makePatchWrite(env, `riderJobs/${orderId}`, { orderStatus: 'DELIVERED', codCollected, riderPayPaise, deliveredAt: nowIso, updatedAt: nowIso }),
+    makePatchWrite(env, `customerOrders/${orderId}`, {
+      orderStatus: 'DELIVERED', paymentStatus: payStatus, deliveryOtpUsed: true,
+      deliveryProofStatus: 'OTP_VERIFIED', deliveredAt: nowIso, updatedAt: nowIso
+    }),
+    makeDeleteWrite(env, `riderLocations/${orderId}`)
+  ];
+  if (rOrd) writes.push(makePatchWrite(env, `restaurantOrders/${orderId}`, { orderStatus: 'DELIVERED', updatedAt: nowIso }));
+  if (aOrd) writes.push(makePatchWrite(env, `adminOrders/${orderId}`, { orderStatus: 'DELIVERED', paymentStatus: payStatus, riderPayPaise, updatedAt: nowIso }));
+  if (riderProf) {
+    const nextHolding = Math.max(0, Math.round(Number(riderProf.codHoldingPaise || 0))) + (job.amountToCollectPaise > 0 ? job.amountToCollectPaise : 0);
+    writes.push(makePatchWrite(env, `riderProfiles/${uid}`, {
+      completedDeliveries: Number(riderProf.completedDeliveries || 0) + 1,
+      totalEarningsPaise: Math.max(0, Math.round(Number(riderProf.totalEarningsPaise || 0))) + riderPayPaise,
+      codHoldingPaise: nextHolding,
+      updatedAt: nowIso
+    }));
+    if (job.amountToCollectPaise > 0) {
+      const codId = generateSecureId('cod');
+      writes.push(makeUpdateWrite(env, `codLedger/${codId}`, {
+        entryId: codId, riderUid: uid, orderId, type: 'COD_COLLECTED',
+        amountPaise: job.amountToCollectPaise, balanceAfterPaise: nextHolding,
+        note: `Collected for Order #${orderId}`, createdAt: nowIso
+      }));
+    }
+  }
+  if (cOrd.customerUid) {
+    writes.push(makeNotificationWrite(env, { targetUid: cOrd.customerUid, targetRole: 'customer', title: 'Order Delivered!', body: `Enjoy your meal from ${cOrd.restaurantName}! Rate your order anytime.`, orderId, type: 'order' }));
+  }
+
+  await fsBatchWrite(env, writes.filter(Boolean));
+  return json({ ok: true, orderId, orderStatus: 'DELIVERED', paymentStatus: payStatus, riderPayPaise }, 200, request, env);
+}
+
+async function handleRiderLocation(request, env) {
+  const { uid } = await requireAuth(request, env, ['rider']);
+  const b = await readJsonBody(request);
+  const orderId = assertValidDocId(b.orderId, 'orderId');
+  const lat = Number(b.lat);
+  const lng = Number(b.lng);
+  if (!Number.isFinite(lat) || !Number.isFinite(lng) || lat < -90 || lat > 90 || lng < -180 || lng > 180) {
+    return json({ error: 'Valid GPS coordinates are required.' }, 400, request, env);
+  }
+
   const [job, cOrd] = await Promise.all([
     fsGet(env, `riderJobs/${orderId}`),
     fsGet(env, `customerOrders/${orderId}`)
   ]);
-  if (!job || job.assignedRiderUid !== uid) return json({ error: 'Job not assigned to you.' }, 403);
-  if (job.orderStatus !== 'OUT_FOR_DELIVERY') return json({ error: 'Confirm pickup before marking delivered.' }, 400);
-  if (cOrd?.deliveryOtp && String(deliveryOtp || '').trim() !== String(cOrd.deliveryOtp)) {
-    return json({ error: 'Invalid Customer Delivery OTP.' }, 400);
+  if (!job || job.assignedRiderUid !== uid) return json({ error: 'Job not assigned to you.' }, 403, request, env);
+  if (!['RIDER_ASSIGNED', 'OUT_FOR_DELIVERY'].includes(job.orderStatus)) {
+    return json({ error: 'Location sharing is only active during assigned delivery.' }, 400, request, env);
   }
-  if (job.amountToCollectPaise > 0 && !codCollected) {
-    return json({ error: 'Please confirm COD cash collected before completing delivery.' }, 400);
-  }
-  const nowIso = new Date().toISOString();
-  const payStatus = job.amountToCollectPaise > 0 ? 'COD_COLLECTED' : (cOrd?.paymentStatus || 'PAID');
+
+  const doc = {
+    orderId, riderUid: uid, customerUid: cOrd?.customerUid || '',
+    lat, lng, accuracyMeters: Math.max(0, Math.round(Number(b.accuracyMeters || 15))),
+    active: b.active !== false, timestampMs: Date.now()
+  };
   await fsBatchWrite(env, [
-    makePatchWrite(env, `riderJobs/${orderId}`, { orderStatus: 'DELIVERED', codCollected: Boolean(codCollected), updatedAt: nowIso }),
-    makePatchWrite(env, `customerOrders/${orderId}`, { orderStatus: 'DELIVERED', paymentStatus: payStatus, updatedAt: nowIso }),
-    makePatchWrite(env, `restaurantOrders/${orderId}`, { orderStatus: 'DELIVERED', updatedAt: nowIso }),
-    makePatchWrite(env, `adminOrders/${orderId}`, { orderStatus: 'DELIVERED', paymentStatus: payStatus, updatedAt: nowIso })
+    makeUpdateWrite(env, `riderLocations/${orderId}`, doc),
+    makePatchWrite(env, `riderProfiles/${uid}`, { lastLat: lat, lastLng: lng, updatedAt: new Date().toISOString() })
   ]);
-  return json({ ok: true, orderId, orderStatus: 'DELIVERED' });
+  return json({ ok: true, location: doc }, 200, request, env);
+}
+
+async function handleCreateReview(request, env) {
+  const { uid, claims } = await requireAuth(request, env, ['customer']);
+  const b = await readJsonBody(request);
+  const orderId = assertValidDocId(b.orderId, 'orderId');
+  const rating = Math.round(Number(b.rating));
+  if (!Number.isInteger(rating) || rating < 1 || rating > 5) {
+    return json({ error: 'Rating must be an integer between 1 and 5.' }, 400, request, env);
+  }
+  const comment = String(b.comment || '').trim().slice(0, 500);
+
+  const [cOrd, existingRev] = await Promise.all([
+    fsGet(env, `customerOrders/${orderId}`),
+    fsGet(env, `reviews/rev_${orderId}`)
+  ]);
+  if (!cOrd) return json({ error: 'Order not found.' }, 404, request, env);
+  if (cOrd.customerUid !== uid) return json({ error: 'Forbidden.' }, 403, request, env);
+  if (cOrd.orderStatus !== 'DELIVERED') {
+    return json({ error: 'You can rate an order only after delivery is completed.' }, 400, request, env);
+  }
+  if (existingRev) return json({ error: 'You have already rated this order.' }, 409, request, env);
+
+  const rest = await fsGet(env, `restaurants/${cOrd.restaurantId}`);
+  const reviewId = `rev_${orderId}`;
+  const customerName = String(b.customerName || claims.name || (claims.email ? claims.email.split('@')[0] : 'Customer')).trim().slice(0, 60);
+  const revDoc = {
+    reviewId, orderId, customerUid: uid, customerName,
+    restaurantId: cOrd.restaurantId, rating, comment, createdAt: new Date().toISOString()
+  };
+
+  const writes = [makeUpdateWrite(env, `reviews/${reviewId}`, revDoc, { exists: false })];
+  if (rest) {
+    const prevCount = Math.max(0, Number(rest.ratingCount || 0));
+    const prevAvg = Number(rest.ratingAvg || 4.5);
+    const nextCount = prevCount + 1;
+    const nextAvg = Number((((prevAvg * prevCount) + rating) / nextCount).toFixed(2));
+    writes.push(makePatchWrite(env, `restaurants/${cOrd.restaurantId}`, { ratingAvg: nextAvg, ratingCount: nextCount, updatedAt: new Date().toISOString() }));
+  }
+
+  await fsBatchWrite(env, writes);
+  return json({ ok: true, reviewId }, 201, request, env);
 }
 
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
     if (url.pathname.startsWith('/api/')) {
+      if (request.method === 'OPTIONS') {
+        return new Response(null, { status: 204, headers: getCorsHeaders(request, env) });
+      }
       try {
+        if (request.method === 'GET' && url.pathname === '/api/health') {
+          return json({ ok: true, version: '4.0.0', razorpayEnabled: isRazorpayConfigured(env) }, 200, request, env);
+        }
+        if (request.method === 'GET' && url.pathname === '/api/payments/config') return await handlePaymentConfig(request, env);
         if (request.method === 'POST' && url.pathname === '/api/login') return await handleLogin(request, env);
-        if (request.method === 'POST' && url.pathname === '/api/admin/restaurants') return await handleAdminCreateRestaurant(request, env);
-        if (request.method === 'POST' && url.pathname === '/api/admin/restaurant/toggle') return await handleAdminToggleRestaurant(request, env);
-        if (request.method === 'POST' && url.pathname === '/api/admin/staff/reset') return await handleAdminResetStaffPassword(request, env);
-        if (request.method === 'POST' && url.pathname === '/api/admin/riders') return await handleAdminCreateRider(request, env);
-        if (request.method === 'POST' && url.pathname === '/api/admin/sync-rider-jobs') return await handleAdminSyncRiderJobs(request, env);
-        if (request.method === 'POST' && url.pathname === '/api/menu/save') return await handleMenuSave(request, env);
+
+        // Customer endpoints
+        if (request.method === 'POST' && url.pathname === '/api/customer/profile') return await handleCustomerProfileSave(request, env);
+        if (request.method === 'POST' && url.pathname === '/api/notifications/read') return await handleNotificationsRead(request, env);
         if (request.method === 'POST' && url.pathname === '/api/orders/create') return await handleOrderCreate(request, env);
-        if (request.method === 'POST' && url.pathname === '/api/orders/status') return await handleOrderStatus(request, env);
         if (request.method === 'POST' && url.pathname === '/api/orders/cancel') return await handleOrderCancel(request, env);
+        if (request.method === 'POST' && url.pathname === '/api/reviews/create') return await handleCreateReview(request, env);
+
+        // Payment gateway endpoints
+        if (request.method === 'POST' && url.pathname === '/api/payments/razorpay/create-order') return await handleRazorpayCreateOrder(request, env);
+        if (request.method === 'POST' && url.pathname === '/api/payments/razorpay/verify') return await handleRazorpayVerify(request, env);
+        if (request.method === 'POST' && url.pathname === '/api/payments/razorpay/webhook') return await handleRazorpayWebhook(request, env);
+
+        // Restaurant & Kitchen KDS endpoints
+        if (request.method === 'POST' && url.pathname === '/api/restaurant/profile') return await handleRestaurantProfileUpdate(request, env);
+        if (request.method === 'POST' && url.pathname === '/api/restaurant/staff/create') return await handleRestaurantStaffCreate(request, env);
+        if (request.method === 'POST' && url.pathname === '/api/restaurant/staff/toggle') return await handleRestaurantStaffToggle(request, env);
+        if (request.method === 'POST' && url.pathname === '/api/menu/save') return await handleMenuSave(request, env);
+        if (request.method === 'POST' && url.pathname === '/api/menu/delete') return await handleMenuDelete(request, env);
+        if (request.method === 'POST' && url.pathname === '/api/orders/status') return await handleOrderStatus(request, env);
+        if (request.method === 'POST' && url.pathname === '/api/kitchen/priority') return await handleKitchenPriority(request, env);
+        if (request.method === 'POST' && url.pathname === '/api/kitchen/delay') return await handleKitchenDelay(request, env);
+
+        // Rider endpoints
+        if (request.method === 'POST' && url.pathname === '/api/rider/availability') return await handleRiderAvailability(request, env);
         if (request.method === 'POST' && url.pathname === '/api/rider/claim') return await handleRiderClaim(request, env);
         if (request.method === 'POST' && url.pathname === '/api/rider/reject') return await handleRiderReject(request, env);
         if (request.method === 'POST' && url.pathname === '/api/rider/pickup') return await handleRiderPickup(request, env);
         if (request.method === 'POST' && url.pathname === '/api/rider/deliver') return await handleRiderDeliver(request, env);
-        return json({ error: 'Not found' }, 404);
+        if (request.method === 'POST' && url.pathname === '/api/rider/location') return await handleRiderLocation(request, env);
+
+        // Super Admin endpoints
+        if (request.method === 'POST' && url.pathname === '/api/admin/restaurants') return await handleAdminCreateRestaurant(request, env);
+        if (request.method === 'POST' && url.pathname === '/api/admin/restaurant/toggle') return await handleAdminToggleRestaurant(request, env);
+        if (request.method === 'POST' && url.pathname === '/api/admin/restaurant/update') return await handleAdminToggleRestaurant(request, env);
+        if (request.method === 'POST' && url.pathname === '/api/admin/staff/reset') return await handleAdminResetStaffPassword(request, env);
+        if (request.method === 'POST' && url.pathname === '/api/admin/riders') return await handleAdminCreateRider(request, env);
+        if (request.method === 'POST' && url.pathname === '/api/admin/rider/update') return await handleAdminUpdateRider(request, env);
+        if (request.method === 'POST' && url.pathname === '/api/admin/rider/assign') return await handleAdminAssignRider(request, env);
+        if (request.method === 'POST' && url.pathname === '/api/admin/rider/cod-reconcile') return await handleAdminCodReconcile(request, env);
+        if (request.method === 'POST' && url.pathname === '/api/admin/rider/incentive') return await handleAdminRiderIncentive(request, env);
+        if (request.method === 'POST' && url.pathname === '/api/admin/sync-rider-jobs') return await handleAdminSyncRiderJobs(request, env);
+        if (request.method === 'POST' && url.pathname === '/api/admin/menu/delete') return await handleMenuDelete(request, env);
+        if (request.method === 'POST' && url.pathname === '/api/admin/coupons/save') return await handleAdminSaveCoupon(request, env);
+        if (request.method === 'POST' && url.pathname === '/api/admin/coupons/toggle') return await handleAdminToggleCoupon(request, env);
+        if (request.method === 'POST' && url.pathname === '/api/admin/settings') return await handleAdminUpdateSettings(request, env);
+        if (request.method === 'POST' && url.pathname === '/api/admin/support/update') return await handleAdminUpdateSupport(request, env);
+        if (request.method === 'POST' && url.pathname === '/api/admin/customer/wallet-credit') return await handleAdminWalletCredit(request, env);
+        if (request.method === 'POST' && url.pathname === '/api/admin/refunds/create') return await handleAdminCreateRefund(request, env);
+        if (request.method === 'POST' && url.pathname === '/api/admin/settlements/generate') return await handleAdminGenerateSettlement(request, env);
+        if (request.method === 'POST' && url.pathname === '/api/admin/settlements/mark-paid') return await handleAdminMarkSettlementPaid(request, env);
+        if (request.method === 'POST' && url.pathname === '/api/admin/banners/save') return await handleAdminBannerSave(request, env);
+        if (request.method === 'POST' && url.pathname === '/api/admin/banners/delete') return await handleAdminBannerDelete(request, env);
+        if (request.method === 'POST' && url.pathname === '/api/admin/categories/save') return await handleAdminCategorySave(request, env);
+        if (request.method === 'POST' && url.pathname === '/api/admin/categories/delete') return await handleAdminCategoryDelete(request, env);
+        if (request.method === 'POST' && url.pathname === '/api/admin/zones/save') return await handleAdminZoneSave(request, env);
+        if (request.method === 'POST' && url.pathname === '/api/admin/notifications/broadcast') return await handleAdminBroadcastNotification(request, env);
+
+        return json({ error: 'Not found' }, 404, request, env);
       } catch (err) {
-        return json({ error: err.message || 'Server error' }, err.status || 500);
+        const status = err.status || 500;
+        const message = status >= 500 ? 'Internal server error.' : (err.message || 'Request error');
+        return json({ error: message }, status, request, env);
       }
     }
     return env.ASSETS.fetch(request);
