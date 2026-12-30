@@ -1,0 +1,42 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="theme-color" content="#F25222" />
+  <title>Swadzy – Super Admin Console</title>
+  <link rel="icon" type="image/png" href="/assets/logo/favicon.png" />
+  <link rel="manifest" href="/manifest.webmanifest" />
+  <link rel="stylesheet" href="/css/tokens.css" />
+  <link rel="stylesheet" href="/css/base.css" />
+  <link rel="stylesheet" href="/css/portals.css" />
+</head>
+<body class="">
+  <header class="top-header">
+    <div class="top-header-inner">
+      <a class="brand-link" href="/index.html">
+        <img class="brand-logo-sm" src="/assets/logo/swadzy-logo.png" alt="Swadzy Food Delivery" />
+        <div>
+          <div class="brand-title">Swadzy</div>
+          <div class="brand-sub">Food Delivery</div>
+        </div>
+      </a>
+      <div id="header-actions" style="display:flex;align-items:center;gap:8px"></div>
+    </div>
+  </header>
+
+  <div class="dash-shell">
+    <aside class="dash-sidebar">
+      <button class="dash-nav-btn active" data-atab="overview">Live Overview</button>
+      <button class="dash-nav-btn" data-atab="restaurants">Restaurants</button>
+      <button class="dash-nav-btn" data-atab="riders">Riders</button>
+      <button class="dash-nav-btn" data-atab="orders">All Orders</button>
+      <button class="dash-nav-btn" data-atab="coupons">Coupons</button>
+      <button class="dash-nav-btn" data-atab="settings">Global Settings</button>
+      <button class="dash-nav-btn" data-atab="audit">Audit Logs &amp; Support</button>
+    </aside>
+    <main class="dash-main" id="admin-root"></main>
+  </div>
+  <script type="module" src="/js/app-admin.js"></script>
+</body>
+</html>

@@ -1,0 +1,39 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="theme-color" content="#F25222" />
+  <title>Swadzy – Restaurant Partner</title>
+  <link rel="icon" type="image/png" href="/assets/logo/favicon.png" />
+  <link rel="manifest" href="/manifest.webmanifest" />
+  <link rel="stylesheet" href="/css/tokens.css" />
+  <link rel="stylesheet" href="/css/base.css" />
+  <link rel="stylesheet" href="/css/portals.css" />
+</head>
+<body>
+  <header class="top-header">
+    <div class="top-header-inner">
+      <div class="brand-link">
+        <img class="brand-logo-sm" src="/assets/logo/swadzy-logo.png" alt="Swadzy" />
+        <div>
+          <div class="brand-title">Swadzy</div>
+          <div class="brand-sub">Restaurant Partner</div>
+        </div>
+      </div>
+      <div id="header-actions" style="display:flex;align-items:center;gap:8px"></div>
+    </div>
+  </header>
+
+  <div class="dash-shell" id="rest-shell">
+    <aside class="dash-sidebar" id="rest-sidebar" style="display:none">
+      <button class="dash-nav-btn active" data-rtab="orders">Live Orders</button>
+      <button class="dash-nav-btn" data-rtab="menu">Menu &amp; Stock</button>
+      <button class="dash-nav-btn" data-rtab="profile">Restaurant Profile</button>
+      <button class="dash-nav-btn" data-rtab="kds">Kitchen KDS</button>
+    </aside>
+    <main class="dash-main" id="restaurant-root"></main>
+  </div>
+  <script type="module" src="/js/app-restaurant.js"></script>
+</body>
+</html>

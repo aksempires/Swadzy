@@ -1,0 +1,45 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="theme-color" content="#F25222" />
+  <title>Swadzy – Food Delivery</title>
+  <link rel="icon" type="image/png" href="/assets/logo/favicon.png" />
+  <link rel="manifest" href="/manifest.webmanifest" />
+  <link rel="stylesheet" href="/css/tokens.css" />
+  <link rel="stylesheet" href="/css/base.css" />
+  <link rel="stylesheet" href="/css/portals.css" />
+</head>
+<body class="has-bottom-nav customer-page">
+  <div id="splash-screen" class="splash-overlay">
+    <div class="splash-logo-wrap"><img src="/assets/logo/swadzy-logo.png" alt="Swadzy Logo" /></div>
+    <div style="font-size:1.25rem;font-weight:800">Swadzy – Food Delivery</div>
+    <div class="splash-tagline">Fresh local flavors, delivered fast &amp; safely</div>
+    <button id="splash-skip-btn" class="splash-skip">Skip &rarr;</button>
+  </div>
+
+  <header class="top-header">
+    <div class="top-header-inner">
+      <a class="brand-link" href="/index.html">
+        <img class="brand-logo-sm" src="/assets/logo/swadzy-logo.png" alt="Swadzy Food Delivery" />
+        <div>
+          <div class="brand-title">Swadzy</div>
+          <div class="brand-sub">Food Delivery</div>
+        </div>
+      </a>
+      <div id="header-actions" style="display:flex;align-items:center;gap:8px"></div>
+    </div>
+  </header>
+
+  <main class="container" id="customer-root" style="padding-top:10px;padding-bottom:40px"></main>
+  <div id="sticky-cart-slot"></div>
+  <nav class="mobile-bottom-nav" aria-label="Customer Navigation">
+    <button data-tab="home" class="active"><span>&#127968;</span>Home</button>
+    <button data-tab="cart"><span>&#128722;</span>Cart</button>
+    <button data-tab="orders"><span>&#128230;</span>Orders</button>
+    <button data-tab="profile"><span>&#128100;</span>Profile</button>
+  </nav>
+  <script type="module" src="/js/app-customer.js"></script>
+</body>
+</html>
