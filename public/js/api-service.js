@@ -81,12 +81,10 @@ export const SwadzyAPI = {
 
         // Check if current user is Super Admin (platform_admins doc OR verified super admin email)
         let isAdmin = false;
-        if (!isAdmin) {
-          try {
-            const admSnap = await fsMod.getDoc(fsMod.doc(db, 'platform_admins', user.uid));
-            isAdmin = admSnap.exists() && admSnap.data().active === true;
-          } catch (_) {}
-        }
+        try {
+          const tk = await user.getIdTokenResult(false);
+          isAdmin = tk.claims?.role === 'superadmin';
+        } catch (_) {}
 
         if (isAdmin) {
           dataUnsubs.push(fsMod.onSnapshot(fsMod.collection(db, 'customerOrders'), (snap) => {
@@ -236,7 +234,7 @@ export const SwadzyAPI = {
       saveDemoState(st); return { ok: true };
     }
     const fb = await getFb(); requireSignedInUser(fb);
-    await fb.fsMod.updateDoc(fb.fsMod.doc(fb.db, 'orders', orderId), { orderStatus: 'ACCEPTED', preparationEstimateMins: Number(prepMins) || 20, updatedAt: new Date().toISOString() });
+    await fb.fsMod.updateDoc(fb.fsMod.doc(fb.db, 'customerOrders', orderId), { orderStatus: 'ACCEPTED', preparationEstimateMins: Number(prepMins) || 20, updatedAt: new Date().toISOString() });
     return { ok: true };
   },
 
@@ -247,7 +245,7 @@ export const SwadzyAPI = {
       saveDemoState(st); return { ok: true };
     }
     const fb = await getFb(); requireSignedInUser(fb);
-    await fb.fsMod.updateDoc(fb.fsMod.doc(fb.db, 'orders', orderId), { orderStatus: 'REJECTED', cancellationReason: reason, updatedAt: new Date().toISOString() });
+    await fb.fsMod.updateDoc(fb.fsMod.doc(fb.db, 'customerOrders', orderId), { orderStatus: 'REJECTED', cancellationReason: reason, updatedAt: new Date().toISOString() });
     return { ok: true };
   },
 
@@ -258,7 +256,7 @@ export const SwadzyAPI = {
       saveDemoState(st); return { ok: true };
     }
     const fb = await getFb(); requireSignedInUser(fb);
-    await fb.fsMod.updateDoc(fb.fsMod.doc(fb.db, 'orders', orderId), { orderStatus: nextStatus, updatedAt: new Date().toISOString() });
+    await fb.fsMod.updateDoc(fb.fsMod.doc(fb.db, 'customerOrders', orderId), { orderStatus: nextStatus, updatedAt: new Date().toISOString() });
     return { ok: true };
   },
 
@@ -273,7 +271,7 @@ export const SwadzyAPI = {
     // ATOMIC FIRESTORE TRANSACTION (works on 100% Free Spark Plan!)
     const fb = await getFb();
     const user = requireSignedInUser(fb);
-    const ref = fb.fsMod.doc(fb.db, 'orders', orderId);
+    const ref = fb.fsMod.doc(fb.db, 'customerOrders', orderId);
     await fb.fsMod.runTransaction(fb.db, async (tx) => {
       const snap = await tx.get(ref);
       if (!snap.exists()) throw new Error('Order not found.');
@@ -292,7 +290,7 @@ export const SwadzyAPI = {
       o.orderStatus = 'OUT_FOR_DELIVERY'; saveDemoState(st); return { ok: true };
     }
     const fb = await getFb(); requireSignedInUser(fb);
-    const ref = fb.fsMod.doc(fb.db, 'orders', orderId);
+    const ref = fb.fsMod.doc(fb.db, 'customerOrders', orderId);
     const snap = await fb.fsMod.getDoc(ref);
     if (!snap.exists() || String(pickupOtp).trim() !== String(snap.data().pickupOtp)) throw new Error('Invalid Pickup OTP.');
     await fb.fsMod.updateDoc(ref, { orderStatus: 'OUT_FOR_DELIVERY', updatedAt: new Date().toISOString() });
@@ -306,7 +304,7 @@ export const SwadzyAPI = {
       saveDemoState(st); return;
     }
     const fb = await getFb(); const user = requireSignedInUser(fb);
-    const oSnap = await fb.fsMod.getDoc(fb.fsMod.doc(fb.db, 'orders', orderId));
+    const oSnap = await fb.fsMod.getDoc(fb.fsMod.doc(fb.db, 'customerOrders', orderId));
     if (!oSnap.exists()) return;
     await fb.fsMod.setDoc(fb.fsMod.doc(fb.db, 'riderLocations', orderId), {
       orderId, riderUid: user.uid, customerUid: oSnap.data().customerUid,
@@ -324,7 +322,7 @@ export const SwadzyAPI = {
       saveDemoState(st); return { ok: true };
     }
     const fb = await getFb(); requireSignedInUser(fb);
-    const ref = fb.fsMod.doc(fb.db, 'orders', orderId);
+    const ref = fb.fsMod.doc(fb.db, 'customerOrders', orderId);
     const snap = await fb.fsMod.getDoc(ref);
     if (!snap.exists() || String(deliveryOtp).trim() !== String(snap.data().deliveryOtp)) throw new Error('Invalid Delivery OTP.');
     await fb.fsMod.updateDoc(ref, { orderStatus: 'DELIVERED', paymentStatus: 'COD_COLLECTED', deliveryProofStatus: 'OTP_VERIFIED', updatedAt: new Date().toISOString() });
@@ -338,7 +336,7 @@ export const SwadzyAPI = {
       o.orderStatus = 'CANCELLED'; o.cancellationReason = reason; saveDemoState(st); return { ok: true };
     }
     const fb = await getFb(); requireSignedInUser(fb);
-    await fb.fsMod.updateDoc(fb.fsMod.doc(fb.db, 'orders', orderId), { orderStatus: 'CANCELLED', cancellationReason: reason, updatedAt: new Date().toISOString() });
+    await fb.fsMod.updateDoc(fb.fsMod.doc(fb.db, 'customerOrders', orderId), { orderStatus: 'CANCELLED', cancellationReason: reason, updatedAt: new Date().toISOString() });
     return { ok: true };
   },
 
@@ -348,7 +346,7 @@ export const SwadzyAPI = {
       o.orderStatus = 'CANCELLED'; o.cancellationReason = reason; saveDemoState(st); return { ok: true };
     }
     const fb = await getFb(); requireSignedInUser(fb);
-    await fb.fsMod.updateDoc(fb.fsMod.doc(fb.db, 'orders', orderId), { orderStatus: 'CANCELLED', cancellationReason: reason, updatedAt: new Date().toISOString() });
+    await fb.fsMod.updateDoc(fb.fsMod.doc(fb.db, 'customerOrders', orderId), { orderStatus: 'CANCELLED', cancellationReason: reason, updatedAt: new Date().toISOString() });
     return { ok: true };
   },
 
@@ -359,7 +357,7 @@ export const SwadzyAPI = {
       saveDemoState(st); return { ok: true };
     }
     const fb = await getFb(); const user = requireSignedInUser(fb);
-    const oSnap = await fb.fsMod.getDoc(fb.fsMod.doc(fb.db, 'orders', orderId));
+    const oSnap = await fb.fsMod.getDoc(fb.fsMod.doc(fb.db, 'customerOrders', orderId));
     await fb.fsMod.setDoc(fb.fsMod.doc(fb.db, 'reviews', 'rev_' + orderId), {
       reviewId: 'rev_' + orderId, orderId, customerUid: user.uid, customerName: user.email,
       restaurantId: oSnap.data().restaurantId, rating: Number(rating), comment, createdAt: new Date().toISOString()

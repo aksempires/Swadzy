@@ -15,7 +15,7 @@
   <header class="top-header">
     <div class="top-header-inner">
       <a class="brand-link" href="/index.html">
-        <img class="brand-logo-sm" src="/assets/logo/swadzy-logo.png" alt="Swadzy Food Delivery" />
+        <img class="brand-logo-sm" src="/assets/logo/icon-192.png" alt="Swadzy Food Delivery" />
         <div>
           <div class="brand-title">Swadzy</div>
           <div class="brand-sub">Food Delivery</div>
@@ -26,7 +26,7 @@
   </header>
 
   <div class="dash-shell">
-    <aside class="dash-sidebar">
+    <aside class="dash-sidebar" style="display:none">
       <button class="dash-nav-btn active" data-atab="overview">Live Overview</button>
       <button class="dash-nav-btn" data-atab="restaurants">Restaurants</button>
       <button class="dash-nav-btn" data-atab="riders">Riders</button>
@@ -35,7 +35,7 @@
       <button class="dash-nav-btn" data-atab="settings">Global Settings</button>
       <button class="dash-nav-btn" data-atab="audit">Audit Logs &amp; Support</button>
     </aside>
-    <main class="dash-main" id="admin-root"></main>
+    <main class="dash-main" id="admin-root"><div class="empty-state">Loading Super Admin...</div></main>
   </div>
   <script type="module" src="/js/app-admin.js"></script>
 </body>

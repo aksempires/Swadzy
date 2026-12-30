@@ -6,24 +6,44 @@ registerServiceWorker();
 
 let session = null;
 let orders = [];
+let unsub = null;
+let listenError = '';
 
-function render() {
+function render(mismatchInfo = null) {
   const root = document.getElementById('kitchen-root');
   const hdr = document.getElementById('header-actions');
   if (!session) {
     if (hdr) hdr.innerHTML = '';
-    renderStaffLoginCard(root, 'Kitchen KDS — Restaurant Login Required', 'Sign in with your restaurant account to view kitchen orders.', () => location.reload());
+    renderStaffLoginCard(
+      root,
+      'Kitchen KDS — Restaurant Login Required',
+      'Sign in with your restaurant account to view kitchen orders.',
+      (newSess) => {
+        if (newSess.role !== 'restaurant') {
+          showToast(`This account is "${newSess.role}". Use a Restaurant account here.`, 'error');
+          render({ mismatchRole: newSess.role, mismatchEmail: newSess.email });
+          return;
+        }
+        startSession(newSess);
+      },
+      mismatchInfo
+    );
     return;
   }
   if (hdr) {
+    // High-contrast buttons visible on light cream .top-header
     hdr.innerHTML = `
-      <a class="btn btn-sm btn-outline" href="/restaurant.html" style="color:#FFF;border-color:rgba(255,255,255,0.3)">&larr; Panel</a>
-      <button class="btn btn-sm btn-outline" id="btn-kds-logout" style="color:#FFF;border-color:rgba(255,255,255,0.3)">Logout</button>`;
-    hdr.querySelector('#btn-kds-logout').addEventListener('click', staffLogout);
+      <a class="btn btn-sm btn-secondary" href="/restaurant.html">&larr; Panel</a>
+      <button class="btn btn-sm btn-outline" id="btn-kds-logout">Logout</button>`;
+    hdr.querySelector('#btn-kds-logout').addEventListener('click', () => {
+      if (unsub) { unsub(); unsub = null; }
+      staffLogout(() => { session = null; orders = []; render(); });
+    });
   }
 
   const active = orders.filter((o) => ['ACCEPTED', 'PREPARING', 'READY_FOR_PICKUP'].includes(o.orderStatus));
   root.innerHTML = `
+    ${listenError ? `<div class="card" style="background:var(--danger-bg);color:var(--danger);margin-bottom:14px">${escapeHtml(listenError)}</div>` : ''}
     <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:18px;flex-wrap:wrap;gap:10px">
       <h2 style="margin:0;color:#FFF">Kitchen Display System — Active Queue (${active.length})</h2>
       <span class="badge badge-warning">Live Synced</span>
@@ -47,24 +67,36 @@ function render() {
   `;
 
   root.querySelectorAll('[data-kds]').forEach((b) => b.addEventListener('click', async () => {
+    const orig = b.textContent;
+    b.disabled = true; b.textContent = 'Updating...';
     try {
       await workerApi('/api/orders/status', { orderId: b.dataset.kds, nextStatus: b.dataset.next });
       showToast(`Ticket updated to ${b.dataset.next}`, 'success');
-    } catch (err) { showToast(err.message, 'error'); }
+    } catch (err) { showToast(err.message, 'error'); b.disabled = false; b.textContent = orig; }
   }));
 }
 
-(async function boot() {
-  session = await getVerifiedStaffSession('restaurant');
+async function startSession(sess) {
+  session = sess;
+  listenError = '';
+  if (unsub) { unsub(); unsub = null; }
   render();
-  if (!session) return;
-  const restId = session.claims.restaurantId;
+  const restId = session.claims?.restaurantId;
+  if (!restId) { listenError = 'Missing restaurantId claim.'; render(); return; }
   const fb = await getFirebaseServices();
-  fb.fsMod.onSnapshot(
+  unsub = fb.fsMod.onSnapshot(
     fb.fsMod.query(fb.fsMod.collection(fb.db, 'restaurantOrders'), fb.fsMod.where('restaurantId', '==', restId)),
     (snap) => {
-      orders = snap.docs.map((d) => ({ orderId: d.id, ...d.data() }));
+      orders = snap.docs.map((d) => ({ orderId: d.id, ...d.data() }))
+        .sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
       render();
-    }
+    },
+    (err) => { listenError = err.message || err.code; render(); }
   );
+}
+
+(async function boot() {
+  const { session: s, mismatchRole, mismatchEmail } = await getVerifiedStaffSession('restaurant');
+  if (s) await startSession(s);
+  else render(mismatchRole ? { mismatchRole, mismatchEmail } : null);
 })();

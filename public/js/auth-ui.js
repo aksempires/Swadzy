@@ -27,10 +27,7 @@ export async function subscribeAuthState(onChange) {
           const tk = await user.getIdTokenResult();
           if (tk.claims && tk.claims.role) role = tk.claims.role;
         } catch (_) {}
-        try {
-          const admSnap = await fb.fsMod.getDoc(fb.fsMod.doc(fb.db, 'platform_admins', user.uid));
-          if (admSnap.exists() && admSnap.data().active === true) role = 'superadmin';
-        } catch (_) {}
+
         onChange({
           uid: user.uid,
           displayName: user.displayName || (user.email ? user.email.split('@')[0] : 'Account'),

@@ -1,22 +1,28 @@
 /**
- * SWADZY V3.5 — PRODUCTION CLOUDFLARE WORKER BACKEND
- * Enforces:
- * - PBKDF2-SHA256 (100,000 iterations) staff authentication + rate limiting (5 fails = 15m lock)
- * - Firebase Custom Token minting (RS256) with { role, restaurantId / riderId, sessionVersion }
- * - Server-side ID token verification + sessionVersion revocation check
- * - Hidden 10% markup calculated strictly from basePrice on server (with MRP cap & noMarkup flag)
- * - Separate role-scoped records: customerOrders, restaurantOrders, riderJobs, adminOrders
- * - Atomic Firestore transaction for rider job claim
+ * SWADZY V3.5.2 — PRODUCTION CLOUDFLARE WORKER BACKEND
+ * Upgrades over V3.5.1:
+ * - Module-level caching of Service Account JSON, RS256 Private Key & JWK Public Keys (fast warm requests)
+ * - Parallel Firestore reads (Promise.all) + atomic batch commits (:commit) instead of 6 sequential calls
+ * - Conditional writes on login (skip resetting rate limits / rewriting identical staff_sessions)
+ * - Safe Firestore transaction rollback on 404/409 in /api/rider/claim
+ * - Unconditional riderJobs creation on READY_FOR_PICKUP (fallback if customerOrders missing)
+ * - Complete Rider lifecycle: /api/rider/claim, /api/rider/reject, /api/rider/pickup (OTP), /api/rider/deliver (OTP + COD)
+ * - Customer/Admin cancel: /api/orders/cancel
+ * - Super Admin tools: /api/admin/sync-rider-jobs, /api/admin/restaurant/toggle, /api/admin/menu/delete
  */
 
 const ITERATIONS = 100000;
 const MAX_LOGIN_FAILURES = 5;
 const LOCK_DURATION_MS = 15 * 60 * 1000;
 
+let cachedSaRaw = null;
+let cachedSa = null;
+let cachedPrivKey = null;
 let cachedAccessToken = null;
 let cachedAccessTokenExp = 0;
 let cachedCerts = null;
 let cachedCertsExp = 0;
+const cachedPubKeys = new Map();
 
 function json(data, status = 200) {
   return new Response(JSON.stringify(data), {
@@ -92,25 +98,36 @@ export function computeSellingPricePaise(basePricePaise, { markupEnabled = true,
   return selling;
 }
 
-// ==================== FIREBASE SERVICE ACCOUNT & JWT ====================
+// ==================== FIREBASE SERVICE ACCOUNT & CACHED JWT KEYS ====================
 function getServiceAccount(env) {
   if (!env.FIREBASE_SERVICE_ACCOUNT_JSON) {
     throw new Error('Worker secret FIREBASE_SERVICE_ACCOUNT_JSON is not configured.');
   }
-  return JSON.parse(env.FIREBASE_SERVICE_ACCOUNT_JSON);
+  if (cachedSa && cachedSaRaw === env.FIREBASE_SERVICE_ACCOUNT_JSON) return cachedSa;
+  cachedSaRaw = env.FIREBASE_SERVICE_ACCOUNT_JSON;
+  cachedSa = JSON.parse(cachedSaRaw);
+  cachedPrivKey = null;
+  return cachedSa;
 }
 
-async function signRs256Jwt(payload, privateKeyPem) {
-  const header = { alg: 'RS256', typ: 'JWT' };
-  const enc = new TextEncoder();
-  const data = `${b64urlEncode(enc.encode(JSON.stringify(header)))}.${b64urlEncode(enc.encode(JSON.stringify(payload)))}`;
-  const key = await crypto.subtle.importKey(
+async function getPrivateKey(env) {
+  const sa = getServiceAccount(env);
+  if (cachedPrivKey) return cachedPrivKey;
+  cachedPrivKey = await crypto.subtle.importKey(
     'pkcs8',
-    pemToArrayBuffer(privateKeyPem),
+    pemToArrayBuffer(sa.private_key),
     { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' },
     false,
     ['sign']
   );
+  return cachedPrivKey;
+}
+
+async function signRs256Jwt(payload, env) {
+  const header = { alg: 'RS256', typ: 'JWT' };
+  const enc = new TextEncoder();
+  const data = `${b64urlEncode(enc.encode(JSON.stringify(header)))}.${b64urlEncode(enc.encode(JSON.stringify(payload)))}`;
+  const key = await getPrivateKey(env);
   const sig = await crypto.subtle.sign('RSASSA-PKCS1-v1_5', key, enc.encode(data));
   return `${data}.${b64urlEncode(new Uint8Array(sig))}`;
 }
@@ -118,7 +135,7 @@ async function signRs256Jwt(payload, privateKeyPem) {
 async function createFirebaseCustomToken(env, uid, claims) {
   const sa = getServiceAccount(env);
   const now = Math.floor(Date.now() / 1000);
-  const payload = {
+  return signRs256Jwt({
     iss: sa.client_email,
     sub: sa.client_email,
     aud: 'https://identitytoolkit.googleapis.com/google.identity.identitytoolkit.v1.IdentityToolkit',
@@ -126,8 +143,7 @@ async function createFirebaseCustomToken(env, uid, claims) {
     exp: now + 3600,
     uid,
     claims
-  };
-  return signRs256Jwt(payload, sa.private_key);
+  }, env);
 }
 
 async function getGoogleAccessToken(env) {
@@ -140,7 +156,7 @@ async function getGoogleAccessToken(env) {
     aud: 'https://oauth2.googleapis.com/token',
     iat: now,
     exp: now + 3600
-  }, sa.private_key);
+  }, env);
 
   const res = await fetch('https://oauth2.googleapis.com/token', {
     method: 'POST',
@@ -171,6 +187,14 @@ function toFsValue(v) {
   return { stringValue: String(v) };
 }
 
+function toFsFields(obj) {
+  const fields = {};
+  for (const [k, v] of Object.entries(obj || {})) {
+    if (v !== undefined) fields[k] = toFsValue(v);
+  }
+  return fields;
+}
+
 function fromFsValue(v) {
   if (!v || 'nullValue' in v) return null;
   if ('booleanValue' in v) return v.booleanValue;
@@ -198,6 +222,11 @@ function fsBaseUrl(env) {
   return `https://firestore.googleapis.com/v1/projects/${sa.project_id}/databases/(default)/documents`;
 }
 
+function fsDocName(env, path) {
+  const sa = getServiceAccount(env);
+  return `projects/${sa.project_id}/databases/(default)/documents/${path}`;
+}
+
 async function fsGet(env, path) {
   const token = await getGoogleAccessToken(env);
   const res = await fetch(`${fsBaseUrl(env)}/${path}`, { headers: { Authorization: `Bearer ${token}` } });
@@ -206,55 +235,114 @@ async function fsGet(env, path) {
   return docToObj(await res.json());
 }
 
+async function fsList(env, collection, pageSize = 200) {
+  const token = await getGoogleAccessToken(env);
+  const res = await fetch(`${fsBaseUrl(env)}/${collection}?pageSize=${pageSize}`, {
+    headers: { Authorization: `Bearer ${token}` }
+  });
+  if (res.status === 404) return [];
+  if (!res.ok) throw new Error(`Firestore LIST ${collection} failed: ${res.status}`);
+  const data = await res.json();
+  return (data.documents || []).map((d) => ({
+    _id: d.name.split('/').pop(),
+    ...docToObj(d)
+  }));
+}
+
 async function fsSet(env, path, obj) {
   const token = await getGoogleAccessToken(env);
-  const fields = {};
-  for (const [k, v] of Object.entries(obj)) if (v !== undefined) fields[k] = toFsValue(v);
   const res = await fetch(`${fsBaseUrl(env)}/${path}`, {
     method: 'PATCH',
     headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ fields })
+    body: JSON.stringify({ fields: toFsFields(obj) })
   });
   if (!res.ok) throw new Error(`Firestore SET ${path} failed: ${await res.text()}`);
   return true;
 }
 
-async function fsDelete(env, path) {
+async function fsBatchWrite(env, writes, transaction = undefined) {
+  if (!writes.length) return true;
   const token = await getGoogleAccessToken(env);
-  await fetch(`${fsBaseUrl(env)}/${path}`, { method: 'DELETE', headers: { Authorization: `Bearer ${token}` } });
+  const body = { writes };
+  if (transaction) body.transaction = transaction;
+  const res = await fetch(`${fsBaseUrl(env)}:commit`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify(body)
+  });
+  if (!res.ok) {
+    const txt = await res.text();
+    const err = new Error(`Firestore batch commit failed: ${res.status} ${txt}`);
+    err.status = res.status === 409 || /FAILED_PRECONDITION|ABORTED/.test(txt) ? 409 : 500;
+    throw err;
+  }
+  return true;
+}
+
+function makeUpdateWrite(env, path, obj) {
+  return { update: { name: fsDocName(env, path), fields: toFsFields(obj) } };
+}
+
+function makePatchWrite(env, path, partialObj) {
+  const fieldPaths = Object.keys(partialObj).filter((k) => partialObj[k] !== undefined);
+  return {
+    update: { name: fsDocName(env, path), fields: toFsFields(partialObj) },
+    updateMask: { fieldPaths }
+  };
+}
+
+function makeDeleteWrite(env, path) {
+  return { delete: fsDocName(env, path) };
+}
+
+async function fsRollback(env, transaction) {
+  if (!transaction) return;
+  try {
+    const token = await getGoogleAccessToken(env);
+    await fetch(`${fsBaseUrl(env)}:rollback`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ transaction })
+    });
+  } catch (_) {}
 }
 
 // ==================== FIREBASE ID TOKEN VERIFICATION ====================
 async function verifyFirebaseIdToken(env, idToken) {
-  if (!idToken) throw new Error('Missing Authorization Bearer token.');
+  if (!idToken) throw Object.assign(new Error('Missing Authorization Bearer token.'), { status: 401 });
   const parts = idToken.split('.');
-  if (parts.length !== 3) throw new Error('Malformed token.');
+  if (parts.length !== 3) throw Object.assign(new Error('Malformed token.'), { status: 401 });
   const header = JSON.parse(new TextDecoder().decode(b64urlDecode(parts[0])));
   const payload = JSON.parse(new TextDecoder().decode(b64urlDecode(parts[1])));
   const sa = getServiceAccount(env);
   const now = Math.floor(Date.now() / 1000);
 
-  if (payload.aud !== sa.project_id) throw new Error('Invalid token audience.');
-  if (payload.iss !== `https://securetoken.google.com/${sa.project_id}`) throw new Error('Invalid token issuer.');
-  if (!payload.exp || payload.exp < now) throw new Error('Token expired.');
+  if (payload.aud !== sa.project_id) throw Object.assign(new Error('Invalid token audience.'), { status: 401 });
+  if (payload.iss !== `https://securetoken.google.com/${sa.project_id}`) throw Object.assign(new Error('Invalid token issuer.'), { status: 401 });
+  if (!payload.exp || payload.exp < now) throw Object.assign(new Error('Token expired. Please sign in again.'), { status: 401 });
 
-  if (!cachedCerts || now > cachedCertsExp) {
-    const r = await fetch('https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com');
-    const jwks = await r.json();
-    cachedCerts = jwks.keys || [];
-    cachedCertsExp = now + 3600;
+  let pubKey = cachedPubKeys.get(header.kid);
+  if (!pubKey || !cachedCerts || now > cachedCertsExp) {
+    if (!cachedCerts || now > cachedCertsExp) {
+      const r = await fetch('https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com');
+      const jwks = await r.json();
+      cachedCerts = jwks.keys || [];
+      cachedCertsExp = now + 3600;
+      cachedPubKeys.clear();
+    }
+    const jwk = cachedCerts.find((k) => k.kid === header.kid);
+    if (!jwk) throw Object.assign(new Error('Unknown signing key.'), { status: 401 });
+    pubKey = await crypto.subtle.importKey('jwk', jwk, { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' }, false, ['verify']);
+    cachedPubKeys.set(header.kid, pubKey);
   }
-  const jwk = cachedCerts.find((k) => k.kid === header.kid);
-  if (!jwk) throw new Error('Unknown signing key.');
 
-  const pubKey = await crypto.subtle.importKey('jwk', jwk, { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' }, false, ['verify']);
   const valid = await crypto.subtle.verify(
     'RSASSA-PKCS1-v1_5',
     pubKey,
     b64urlDecode(parts[2]),
     new TextEncoder().encode(`${parts[0]}.${parts[1]}`)
   );
-  if (!valid) throw new Error('Invalid token signature.');
+  if (!valid) throw Object.assign(new Error('Invalid token signature.'), { status: 401 });
   return payload;
 }
 
@@ -266,10 +354,9 @@ async function requireAuth(request, env, allowedRoles = []) {
   const role = claims.role || 'customer';
 
   if (allowedRoles.length && !allowedRoles.includes(role)) {
-    throw Object.assign(new Error('Forbidden: insufficient role.'), { status: 403 });
+    throw Object.assign(new Error(`Forbidden: requires ${allowedRoles.join(' or ')} role (current: ${role}).`), { status: 403 });
   }
 
-  // Enforce sessionVersion check for all staff roles
   if (['superadmin', 'restaurant', 'rider'].includes(role)) {
     const sess = await fsGet(env, `staff_sessions/${uid}`);
     if (!sess || sess.disabled === true || Number(sess.sessionVersion) !== Number(claims.sessionVersion)) {
@@ -277,6 +364,27 @@ async function requireAuth(request, env, allowedRoles = []) {
     }
   }
   return { uid, role, claims };
+}
+
+function buildRiderJobDoc(orderId, { rOrd, cOrd, aOrd, nowIso }) {
+  const src = cOrd || rOrd || aOrd || {};
+  const paymentMethod = cOrd?.paymentMethod || 'COD';
+  const totalPaise = Number(cOrd?.totalPaise ?? aOrd?.totalPaise ?? rOrd?.baseSubtotalPaise ?? 0);
+  return {
+    orderId,
+    restaurantId: rOrd?.restaurantId || cOrd?.restaurantId || aOrd?.restaurantId || '',
+    restaurantName: rOrd?.restaurantName || cOrd?.restaurantName || aOrd?.restaurantName || 'Restaurant',
+    deliveryAddressSnapshot: cOrd?.deliveryAddressSnapshot || { line1: 'Customer address pending' },
+    customerInstructions: cOrd?.customerInstructions || rOrd?.customerInstructions || '',
+    amountToCollectPaise: paymentMethod === 'COD' ? totalPaise : 0,
+    paymentMethod,
+    itemCount: (rOrd?.itemSnapshots || cOrd?.itemSnapshots || []).reduce((s, i) => s + Number(i.quantity || 1), 0),
+    orderStatus: 'READY_FOR_PICKUP',
+    assignedRiderUid: null,
+    rejectedByUids: [],
+    createdAt: src.createdAt || nowIso,
+    updatedAt: nowIso
+  };
 }
 
 // ==================== API ROUTE HANDLERS ====================
@@ -288,53 +396,80 @@ async function handleLogin(request, env) {
 
   const emailKey = await sha256Hex(email);
   const rlPath = `login_rate_limits/${emailKey}`;
-  const rl = (await fsGet(env, rlPath)) || { failures: 0, lockedUntilMs: 0 };
+  const saEmail = String(env.SUPERADMIN_EMAIL || '').trim().toLowerCase();
+  const saHash = String(env.SUPERADMIN_PASSWORD_HASH || '').trim();
+  const isSuperAttempt = Boolean(saEmail && email === saEmail);
+
+  // Parallel read cuts login latency roughly in half
+  const [rlDoc, secondDoc] = await Promise.all([
+    fsGet(env, rlPath),
+    isSuperAttempt ? fsGet(env, 'staff_sessions/superadmin_primary') : fsGet(env, `staff_credentials/${emailKey}`)
+  ]);
+  const rl = rlDoc || { failures: 0, lockedUntilMs: 0 };
   if (rl.lockedUntilMs && Date.now() < rl.lockedUntilMs) {
     const minsLeft = Math.ceil((rl.lockedUntilMs - Date.now()) / 60000);
     return json({ error: `Too many failed attempts. Try again in ${minsLeft} min(s).` }, 429);
   }
 
-  // 1. Check Superadmin from Worker Secrets
-  const saEmail = String(env.SUPERADMIN_EMAIL || '').trim().toLowerCase();
-  const saHash = String(env.SUPERADMIN_PASSWORD_HASH || '').trim();
-  if (saEmail && email === saEmail) {
-    const ok = await verifyPassword(password, saHash);
-    if (!ok) {
-      const failures = Number(rl.failures || 0) + 1;
-      await fsSet(env, rlPath, { failures, lockedUntilMs: failures >= MAX_LOGIN_FAILURES ? Date.now() + LOCK_DURATION_MS : 0 });
-      return json({ error: 'Invalid credentials.' }, 401);
-    }
-    await fsSet(env, rlPath, { failures: 0, lockedUntilMs: 0 });
-    const uid = 'superadmin_primary';
-    const sess = (await fsGet(env, `staff_sessions/${uid}`)) || { sessionVersion: 1, disabled: false, role: 'superadmin' };
-    await fsSet(env, `staff_sessions/${uid}`, { sessionVersion: sess.sessionVersion, disabled: false, role: 'superadmin' });
-    const customToken = await createFirebaseCustomToken(env, uid, { role: 'superadmin', sessionVersion: sess.sessionVersion });
-    return json({ customToken, role: 'superadmin', uid });
-  }
-
-  // 2. Check Restaurant / Rider in staff_credentials (server-only collection)
-  const cred = await fsGet(env, `staff_credentials/${emailKey}`);
-  if (!cred || cred.disabled === true || !(await verifyPassword(password, cred.passwordHash))) {
+  const recordFailure = async (msg) => {
     const failures = Number(rl.failures || 0) + 1;
     await fsSet(env, rlPath, { failures, lockedUntilMs: failures >= MAX_LOGIN_FAILURES ? Date.now() + LOCK_DURATION_MS : 0 });
-    return json({ error: 'Invalid email or password.' }, 401);
+    return json({ error: msg }, 401);
+  };
+
+  if (isSuperAttempt) {
+    if (!saHash) return json({ error: 'Worker secret SUPERADMIN_PASSWORD_HASH is not configured.' }, 500);
+    const ok = await verifyPassword(password, saHash);
+    if (!ok) return recordFailure('Invalid credentials.');
+
+    const uid = 'superadmin_primary';
+    const existingSess = secondDoc;
+    const sessionVersion = Number(existingSess?.sessionVersion || 1);
+    const writes = [];
+    if (rl.failures > 0 || rl.lockedUntilMs > 0) writes.push(makeUpdateWrite(env, rlPath, { failures: 0, lockedUntilMs: 0 }));
+    if (!existingSess || existingSess.disabled === true || existingSess.role !== 'superadmin' || Number(existingSess.sessionVersion) !== sessionVersion) {
+      writes.push(makeUpdateWrite(env, `staff_sessions/${uid}`, { sessionVersion, disabled: false, role: 'superadmin' }));
+    }
+    const [customToken] = await Promise.all([
+      createFirebaseCustomToken(env, uid, { role: 'superadmin', sessionVersion }),
+      writes.length ? fsBatchWrite(env, writes) : Promise.resolve()
+    ]);
+    return json({ customToken, role: 'superadmin', uid, email });
   }
 
-  await fsSet(env, rlPath, { failures: 0, lockedUntilMs: 0 });
-  const claims = { role: cred.role, sessionVersion: Number(cred.sessionVersion || 1) };
+  const cred = secondDoc;
+  if (!cred || cred.disabled === true || !(await verifyPassword(password, cred.passwordHash))) {
+    return recordFailure('Invalid email or password.');
+  }
+
+  const sessionVersion = Number(cred.sessionVersion || 1);
+  const claims = { role: cred.role, sessionVersion };
   if (cred.restaurantId) claims.restaurantId = cred.restaurantId;
   if (cred.riderId) claims.riderId = cred.riderId;
 
-  await fsSet(env, `staff_sessions/${cred.uid}`, {
-    role: cred.role,
-    restaurantId: cred.restaurantId || null,
-    riderId: cred.riderId || null,
-    sessionVersion: claims.sessionVersion,
-    disabled: false
-  });
+  const writes = [
+    makeUpdateWrite(env, `staff_sessions/${cred.uid}`, {
+      role: cred.role,
+      restaurantId: cred.restaurantId || null,
+      riderId: cred.riderId || null,
+      sessionVersion,
+      disabled: false
+    })
+  ];
+  if (rl.failures > 0 || rl.lockedUntilMs > 0) writes.push(makeUpdateWrite(env, rlPath, { failures: 0, lockedUntilMs: 0 }));
 
-  const customToken = await createFirebaseCustomToken(env, cred.uid, claims);
-  return json({ customToken, role: cred.role, uid: cred.uid, restaurantId: cred.restaurantId || null, riderId: cred.riderId || null });
+  const [customToken] = await Promise.all([
+    createFirebaseCustomToken(env, cred.uid, claims),
+    fsBatchWrite(env, writes)
+  ]);
+  return json({
+    customToken,
+    role: cred.role,
+    uid: cred.uid,
+    email: cred.email || email,
+    restaurantId: cred.restaurantId || null,
+    riderId: cred.riderId || null
+  });
 }
 
 async function handleAdminCreateRestaurant(request, env) {
@@ -358,25 +493,41 @@ async function handleAdminCreateRestaurant(request, env) {
   const restaurantId = `rest_${slug}_${Date.now().toString(36)}`;
   const uid = `staff_${restaurantId}`;
   const passwordHash = await hashPassword(password);
-
-  await fsSet(env, `staff_credentials/${emailKey}`, {
-    uid, email, role: 'restaurant', restaurantId, passwordHash, sessionVersion: 1, disabled: false, createdAt: new Date().toISOString()
-  });
-  await fsSet(env, `staff_sessions/${uid}`, { role: 'restaurant', restaurantId, sessionVersion: 1, disabled: false });
+  const nowIso = new Date().toISOString();
 
   const restDoc = {
     restaurantId, ownerUid: uid, name, phone: String(b.phone || '').trim(), imageUrl: String(b.imageUrl || '').trim(),
-    description: String(b.description || '').trim(), address,
+    description: String(b.description || '').trim(), address, loginEmail: email,
     lat: Number(b.lat ?? 24.5385), lng: Number(b.lng ?? 81.3070),
     cuisines, openingHours: String(b.openingHours || '10:00 AM - 11:00 PM'),
     isOpen: true, approvalStatus: 'approved', markupEnabled: true,
     deliveryFeePaise: Math.max(0, Math.round(Number(b.deliveryFeeInr ?? 25) * 100)),
     minimumOrderPaise: Math.max(0, Math.round(Number(b.minimumOrderInr ?? 99) * 100)),
     defaultPrepMins: Math.max(5, Math.round(Number(b.defaultPrepMins ?? 20))),
-    ratingAvg: 4.5, ratingCount: 0, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString()
+    ratingAvg: 4.5, ratingCount: 0, createdAt: nowIso, updatedAt: nowIso
   };
-  await fsSet(env, `restaurants/${restaurantId}`, restDoc);
+
+  await fsBatchWrite(env, [
+    makeUpdateWrite(env, `staff_credentials/${emailKey}`, {
+      uid, email, role: 'restaurant', restaurantId, passwordHash, sessionVersion: 1, disabled: false, createdAt: nowIso
+    }),
+    makeUpdateWrite(env, `staff_sessions/${uid}`, { role: 'restaurant', restaurantId, sessionVersion: 1, disabled: false }),
+    makeUpdateWrite(env, `restaurants/${restaurantId}`, restDoc)
+  ]);
   return json({ ok: true, restaurantId, restaurant: restDoc }, 201);
+}
+
+async function handleAdminToggleRestaurant(request, env) {
+  await requireAuth(request, env, ['superadmin']);
+  const b = await request.json();
+  const restaurantId = String(b.restaurantId || '');
+  if (!restaurantId) return json({ error: 'restaurantId required.' }, 400);
+  const patch = { updatedAt: new Date().toISOString() };
+  if (typeof b.isOpen === 'boolean') patch.isOpen = b.isOpen;
+  if (typeof b.markupEnabled === 'boolean') patch.markupEnabled = b.markupEnabled;
+  if (b.approvalStatus) patch.approvalStatus = String(b.approvalStatus);
+  await fsBatchWrite(env, [makePatchWrite(env, `restaurants/${restaurantId}`, patch)]);
+  return json({ ok: true, restaurantId, patch });
 }
 
 async function handleAdminResetStaffPassword(request, env) {
@@ -397,11 +548,13 @@ async function handleAdminResetStaffPassword(request, env) {
   }
   if (typeof disabled === 'boolean') updated.disabled = disabled;
 
-  await fsSet(env, `staff_credentials/${emailKey}`, updated);
-  await fsSet(env, `staff_sessions/${cred.uid}`, {
-    role: cred.role, restaurantId: cred.restaurantId || null, riderId: cred.riderId || null,
-    sessionVersion: nextVersion, disabled: Boolean(updated.disabled)
-  });
+  await fsBatchWrite(env, [
+    makeUpdateWrite(env, `staff_credentials/${emailKey}`, updated),
+    makeUpdateWrite(env, `staff_sessions/${cred.uid}`, {
+      role: cred.role, restaurantId: cred.restaurantId || null, riderId: cred.riderId || null,
+      sessionVersion: nextVersion, disabled: Boolean(updated.disabled)
+    })
+  ]);
   return json({ ok: true, sessionVersion: nextVersion, disabled: Boolean(updated.disabled) });
 }
 
@@ -422,15 +575,48 @@ async function handleAdminCreateRider(request, env) {
   const riderId = `rider_${Date.now().toString(36)}`;
   const uid = `staff_${riderId}`;
   const passwordHash = await hashPassword(password);
+  const nowIso = new Date().toISOString();
 
-  await fsSet(env, `staff_credentials/${emailKey}`, {
-    uid, email, role: 'rider', riderId, passwordHash, sessionVersion: 1, disabled: false, createdAt: new Date().toISOString()
-  });
-  await fsSet(env, `staff_sessions/${uid}`, { role: 'rider', riderId, sessionVersion: 1, disabled: false });
-  await fsSet(env, `riderProfiles/${uid}`, {
-    riderUid: uid, riderId, name, phone, vehicle, email, approvalStatus: 'approved', availability: true, createdAt: new Date().toISOString()
-  });
+  await fsBatchWrite(env, [
+    makeUpdateWrite(env, `staff_credentials/${emailKey}`, {
+      uid, email, role: 'rider', riderId, passwordHash, sessionVersion: 1, disabled: false, createdAt: nowIso
+    }),
+    makeUpdateWrite(env, `staff_sessions/${uid}`, { role: 'rider', riderId, sessionVersion: 1, disabled: false }),
+    makeUpdateWrite(env, `riderProfiles/${uid}`, {
+      riderUid: uid, riderId, name, phone, vehicle, email, approvalStatus: 'approved', availability: true, createdAt: nowIso
+    })
+  ]);
   return json({ ok: true, riderId, uid }, 201);
+}
+
+// Repairs stuck READY_FOR_PICKUP orders (like #ORDMYA13WRI) that are missing from riderJobs
+async function handleAdminSyncRiderJobs(request, env) {
+  await requireAuth(request, env, ['superadmin']);
+  const [restOrders, custOrders, admOrders, existingJobs] = await Promise.all([
+    fsList(env, 'restaurantOrders'),
+    fsList(env, 'customerOrders'),
+    fsList(env, 'adminOrders'),
+    fsList(env, 'riderJobs')
+  ]);
+  const cMap = new Map(custOrders.map((o) => [o.orderId || o._id, o]));
+  const aMap = new Map(admOrders.map((o) => [o.orderId || o._id, o]));
+  const jMap = new Map(existingJobs.map((j) => [j.orderId || j._id, j]));
+  const nowIso = new Date().toISOString();
+  const writes = [];
+
+  for (const rOrd of restOrders) {
+    const id = rOrd.orderId || rOrd._id;
+    if (rOrd.orderStatus === 'READY_FOR_PICKUP') {
+      const existing = jMap.get(id);
+      if (!existing) {
+        writes.push(makeUpdateWrite(env, `riderJobs/${id}`, buildRiderJobDoc(id, { rOrd, cOrd: cMap.get(id), aOrd: aMap.get(id), nowIso })));
+      } else if (existing.assignedRiderUid === undefined) {
+        writes.push(makePatchWrite(env, `riderJobs/${id}`, { assignedRiderUid: null, updatedAt: nowIso }));
+      }
+    }
+  }
+  if (writes.length) await fsBatchWrite(env, writes);
+  return json({ ok: true, syncedCount: writes.length });
 }
 
 async function handleMenuSave(request, env) {
@@ -439,13 +625,16 @@ async function handleMenuSave(request, env) {
   const restaurantId = role === 'restaurant' ? claims.restaurantId : String(b.restaurantId || '');
   if (!restaurantId) return json({ error: 'restaurantId required.' }, 400);
 
-  const rest = await fsGet(env, `restaurants/${restaurantId}`);
+  const itemId = b.itemId || `item_${Date.now().toString(36)}`;
+  const [rest, existingPublic] = await Promise.all([
+    fsGet(env, `restaurants/${restaurantId}`),
+    b.itemId ? fsGet(env, `menuItems/${itemId}`) : Promise.resolve(null)
+  ]);
   if (!rest) return json({ error: 'Restaurant not found.' }, 404);
 
-  const itemId = b.itemId || `item_${Date.now().toString(36)}`;
   const basePricePaise = Math.max(0, Math.round(Number(b.basePricePaise ?? b.pricePaise ?? 0)));
-  // Only superadmin can set noMarkup or mrpPaise
-  const existingPublic = b.itemId ? await fsGet(env, `menuItems/${itemId}`) : null;
+  if (basePricePaise <= 0) return json({ error: 'Valid base price is required.' }, 400);
+
   const noMarkup = role === 'superadmin' ? Boolean(b.noMarkup) : Boolean(existingPublic?.noMarkup || false);
   const mrpPaise = role === 'superadmin' ? (b.mrpPaise ? Number(b.mrpPaise) : null) : (existingPublic?.mrpPaise || null);
   const sellingPricePaise = computeSellingPricePaise(basePricePaise, {
@@ -464,32 +653,38 @@ async function handleMenuSave(request, env) {
     stock: Number(b.stock ?? 50),
     updatedAt: new Date().toISOString()
   };
+  if (!common.title) return json({ error: 'Dish title is required.' }, 400);
 
-  // Restaurant-only record: ONLY basePricePaise (NO sellingPrice, NO markup, NO margin)
-  await fsSet(env, `restaurantMenuItems/${itemId}`, { ...common, basePricePaise });
-  // Customer-public record: ONLY sellingPricePaise (NO markup label)
-  await fsSet(env, `menuItems/${itemId}`, { ...common, pricePaise: sellingPricePaise, noMarkup, mrpPaise });
-
+  await fsBatchWrite(env, [
+    makeUpdateWrite(env, `restaurantMenuItems/${itemId}`, { ...common, basePricePaise }),
+    makeUpdateWrite(env, `menuItems/${itemId}`, { ...common, pricePaise: sellingPricePaise, noMarkup, mrpPaise })
+  ]);
   return json({ ok: true, itemId, ...(role === 'superadmin' ? { basePricePaise, sellingPricePaise } : { basePricePaise }) });
 }
 
 async function handleOrderCreate(request, env) {
-  const { uid, claims } = await requireAuth(request, env, ['customer']);
+  const { uid } = await requireAuth(request, env, ['customer']);
   const b = await request.json();
   const restaurantId = String(b.restaurantId || '');
   const items = Array.isArray(b.items) ? b.items : [];
   if (!restaurantId || !items.length) return json({ error: 'Restaurant and items are required.' }, 400);
 
-  const rest = await fsGet(env, `restaurants/${restaurantId}`);
+  const [rest, fetchedItems] = await Promise.all([
+    fsGet(env, `restaurants/${restaurantId}`),
+    Promise.all(items.map((line) => Promise.all([
+      fsGet(env, `menuItems/${line.itemId}`),
+      fsGet(env, `restaurantMenuItems/${line.itemId}`)
+    ])))
+  ]);
   if (!rest || !rest.isOpen || rest.approvalStatus !== 'approved') return json({ error: 'Restaurant is closed or unavailable.' }, 400);
 
   let custSub = 0, restSub = 0;
   const custItems = [], restItems = [], adminItems = [];
 
-  for (const line of items) {
+  for (let i = 0; i < items.length; i++) {
+    const line = items[i];
+    const [pubItem, baseItem] = fetchedItems[i];
     const qty = Math.max(1, Math.min(50, Math.round(Number(line.quantity || 1))));
-    const pubItem = await fsGet(env, `menuItems/${line.itemId}`);
-    const baseItem = await fsGet(env, `restaurantMenuItems/${line.itemId}`);
     if (!pubItem || !pubItem.availability || pubItem.restaurantId !== restaurantId) {
       return json({ error: `Item unavailable: ${line.itemId}` }, 400);
     }
@@ -517,27 +712,25 @@ async function handleOrderCreate(request, env) {
   const deliveryOtp = String(Math.floor(1000 + Math.random() * 9000));
   const nowIso = new Date().toISOString();
 
-  // Separate role-scoped records
-  await fsSet(env, `customerOrders/${orderId}`, {
-    orderId, customerUid: uid, restaurantId, restaurantName: rest.name,
-    itemSnapshots: custItems, subtotalPaise: custSub, deliveryFeePaise, platformFeePaise, taxPaise, totalPaise: customerTotalPaise,
-    deliveryAddressSnapshot: b.deliveryAddress || {}, customerInstructions: String(b.customerInstructions || '').slice(0, 300),
-    paymentMethod: 'COD', paymentStatus: 'COD_PENDING', orderStatus: 'PLACED', deliveryOtp, createdAt: nowIso, updatedAt: nowIso
-  });
-
-  await fsSet(env, `restaurantOrders/${orderId}`, {
-    orderId, restaurantId, restaurantName: rest.name,
-    itemSnapshots: restItems, baseSubtotalPaise: restSub,
-    customerInstructions: String(b.customerInstructions || '').slice(0, 300),
-    orderStatus: 'PLACED', pickupOtp, createdAt: nowIso, updatedAt: nowIso
-  });
-
-  await fsSet(env, `adminOrders/${orderId}`, {
-    orderId, customerUid: uid, restaurantId, restaurantName: rest.name,
-    items: adminItems, baseSubtotalPaise: restSub, sellingSubtotalPaise: custSub, marginPaise,
-    totalPaise: customerTotalPaise, orderStatus: 'PLACED', createdAt: nowIso, updatedAt: nowIso
-  });
-
+  await fsBatchWrite(env, [
+    makeUpdateWrite(env, `customerOrders/${orderId}`, {
+      orderId, customerUid: uid, restaurantId, restaurantName: rest.name,
+      itemSnapshots: custItems, subtotalPaise: custSub, deliveryFeePaise, platformFeePaise, taxPaise, totalPaise: customerTotalPaise,
+      deliveryAddressSnapshot: b.deliveryAddress || {}, customerInstructions: String(b.customerInstructions || '').slice(0, 300),
+      paymentMethod: 'COD', paymentStatus: 'COD_PENDING', orderStatus: 'PLACED', deliveryOtp, createdAt: nowIso, updatedAt: nowIso
+    }),
+    makeUpdateWrite(env, `restaurantOrders/${orderId}`, {
+      orderId, restaurantId, restaurantName: rest.name,
+      itemSnapshots: restItems, baseSubtotalPaise: restSub,
+      customerInstructions: String(b.customerInstructions || '').slice(0, 300),
+      orderStatus: 'PLACED', pickupOtp, createdAt: nowIso, updatedAt: nowIso
+    }),
+    makeUpdateWrite(env, `adminOrders/${orderId}`, {
+      orderId, customerUid: uid, restaurantId, restaurantName: rest.name,
+      items: adminItems, baseSubtotalPaise: restSub, sellingSubtotalPaise: custSub, marginPaise,
+      totalPaise: customerTotalPaise, orderStatus: 'PLACED', createdAt: nowIso, updatedAt: nowIso
+    })
+  ]);
   return json({ ok: true, orderId, totalPaise: customerTotalPaise }, 201);
 }
 
@@ -550,7 +743,11 @@ const VALID_TRANSITIONS = {
 async function handleOrderStatus(request, env) {
   const { role, claims } = await requireAuth(request, env, ['restaurant', 'superadmin']);
   const { orderId, nextStatus } = await request.json();
-  const rOrd = await fsGet(env, `restaurantOrders/${orderId}`);
+  const [rOrd, cOrd, aOrd] = await Promise.all([
+    fsGet(env, `restaurantOrders/${orderId}`),
+    fsGet(env, `customerOrders/${orderId}`),
+    fsGet(env, `adminOrders/${orderId}`)
+  ]);
   if (!rOrd) return json({ error: 'Order not found.' }, 404);
   if (role === 'restaurant' && rOrd.restaurantId !== claims.restaurantId) {
     return json({ error: 'Forbidden: order belongs to another restaurant.' }, 403);
@@ -560,72 +757,164 @@ async function handleOrderStatus(request, env) {
   }
 
   const nowIso = new Date().toISOString();
-  await fsSet(env, `restaurantOrders/${orderId}`, { ...rOrd, orderStatus: nextStatus, updatedAt: nowIso });
-  const cOrd = await fsGet(env, `customerOrders/${orderId}`);
-  if (cOrd) await fsSet(env, `customerOrders/${orderId}`, { ...cOrd, orderStatus: nextStatus, updatedAt: nowIso });
-  const aOrd = await fsGet(env, `adminOrders/${orderId}`);
-  if (aOrd) await fsSet(env, `adminOrders/${orderId}`, { ...aOrd, orderStatus: nextStatus, updatedAt: nowIso });
-
-  if (nextStatus === 'READY_FOR_PICKUP' && cOrd) {
-    await fsSet(env, `riderJobs/${orderId}`, {
-      orderId, restaurantId: rOrd.restaurantId, restaurantName: rOrd.restaurantName,
-      deliveryAddressSnapshot: cOrd.deliveryAddressSnapshot,
-      amountToCollectPaise: cOrd.paymentMethod === 'COD' ? cOrd.totalPaise : 0,
-      paymentMethod: cOrd.paymentMethod, orderStatus: 'READY_FOR_PICKUP',
-      assignedRiderUid: null, createdAt: nowIso, updatedAt: nowIso
-    });
+  const writes = [makePatchWrite(env, `restaurantOrders/${orderId}`, { orderStatus: nextStatus, updatedAt: nowIso })];
+  if (cOrd) writes.push(makePatchWrite(env, `customerOrders/${orderId}`, { orderStatus: nextStatus, updatedAt: nowIso }));
+  if (aOrd) writes.push(makePatchWrite(env, `adminOrders/${orderId}`, { orderStatus: nextStatus, updatedAt: nowIso }));
+  if (nextStatus === 'READY_FOR_PICKUP') {
+    writes.push(makeUpdateWrite(env, `riderJobs/${orderId}`, buildRiderJobDoc(orderId, { rOrd, cOrd, aOrd, nowIso })));
   }
+
+  await fsBatchWrite(env, writes);
   return json({ ok: true, orderId, orderStatus: nextStatus });
+}
+
+async function handleOrderCancel(request, env) {
+  const { uid, role } = await requireAuth(request, env, ['customer', 'superadmin']);
+  const { orderId, reason } = await request.json();
+  const [cOrd, rOrd, aOrd] = await Promise.all([
+    fsGet(env, `customerOrders/${orderId}`),
+    fsGet(env, `restaurantOrders/${orderId}`),
+    fsGet(env, `adminOrders/${orderId}`)
+  ]);
+  if (!cOrd && !aOrd) return json({ error: 'Order not found.' }, 404);
+  if (role === 'customer') {
+    if (!cOrd || cOrd.customerUid !== uid) return json({ error: 'Forbidden.' }, 403);
+    if (!['PLACED', 'ACCEPTED'].includes(cOrd.orderStatus)) {
+      return json({ error: 'Order can no longer be cancelled after preparation starts.' }, 400);
+    }
+  }
+  const nowIso = new Date().toISOString();
+  const patch = { orderStatus: 'CANCELLED', cancellationReason: String(reason || 'Cancelled').slice(0, 200), updatedAt: nowIso };
+  const writes = [];
+  if (cOrd) writes.push(makePatchWrite(env, `customerOrders/${orderId}`, patch));
+  if (rOrd) writes.push(makePatchWrite(env, `restaurantOrders/${orderId}`, patch));
+  if (aOrd) writes.push(makePatchWrite(env, `adminOrders/${orderId}`, patch));
+  writes.push(makeDeleteWrite(env, `riderJobs/${orderId}`));
+  await fsBatchWrite(env, writes);
+  return json({ ok: true, orderId, orderStatus: 'CANCELLED' });
 }
 
 async function handleRiderClaim(request, env) {
   const { uid } = await requireAuth(request, env, ['rider']);
   const { orderId } = await request.json();
   const token = await getGoogleAccessToken(env);
-  const sa = getServiceAccount(env);
-  const base = `https://firestore.googleapis.com/v1/projects/${sa.project_id}/databases/(default)/documents`;
+  const base = fsBaseUrl(env);
 
-  // Atomic Firestore REST Transaction
   const beginRes = await fetch(`${base}:beginTransaction`, {
     method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
     body: JSON.stringify({ options: { readWrite: {} } })
   });
+  if (!beginRes.ok) throw new Error('Could not start transaction.');
   const { transaction } = await beginRes.json();
 
-  const docRes = await fetch(`${base}/riderJobs/${orderId}?transaction=${encodeURIComponent(transaction)}`, {
-    headers: { Authorization: `Bearer ${token}` }
-  });
-  if (!docRes.ok) return json({ error: 'Job not found.' }, 404);
-  const jobDoc = await docRes.json();
-  const job = docToObj(jobDoc);
+  try {
+    const docRes = await fetch(`${base}/riderJobs/${orderId}?transaction=${encodeURIComponent(transaction)}`, {
+      headers: { Authorization: `Bearer ${token}` }
+    });
+    if (!docRes.ok) {
+      await fsRollback(env, transaction);
+      return json({ error: 'Job not found.' }, 404);
+    }
+    const jobDoc = await docRes.json();
+    const job = docToObj(jobDoc);
 
-  if (job.assignedRiderUid || job.orderStatus !== 'READY_FOR_PICKUP') {
-    return json({ error: 'Job already claimed by another rider.' }, 409);
+    if (job.assignedRiderUid || job.orderStatus !== 'READY_FOR_PICKUP') {
+      await fsRollback(env, transaction);
+      return json({ error: 'Job already claimed by another rider.' }, 409);
+    }
+
+    const nowIso = new Date().toISOString();
+    const updatedJob = { ...job, assignedRiderUid: uid, orderStatus: 'RIDER_ASSIGNED', updatedAt: nowIso };
+    await fsBatchWrite(env, [{
+      update: { name: jobDoc.name, fields: toFsFields(updatedJob) },
+      currentDocument: { updateTime: jobDoc.updateTime }
+    }], transaction);
+
+    // Sync all 3 order views in 1 single batchWrite
+    await fsBatchWrite(env, [
+      makePatchWrite(env, `customerOrders/${orderId}`, { orderStatus: 'RIDER_ASSIGNED', assignedRiderUid: uid, updatedAt: nowIso }),
+      makePatchWrite(env, `restaurantOrders/${orderId}`, { orderStatus: 'RIDER_ASSIGNED', updatedAt: nowIso }),
+      makePatchWrite(env, `adminOrders/${orderId}`, { orderStatus: 'RIDER_ASSIGNED', assignedRiderUid: uid, updatedAt: nowIso })
+    ]).catch(() => {});
+
+    return json({ ok: true, orderId, assignedRiderUid: uid });
+  } catch (err) {
+    await fsRollback(env, transaction);
+    if (err.status === 409) return json({ error: 'Another rider claimed this job first.' }, 409);
+    throw err;
   }
+}
 
+async function handleRiderReject(request, env) {
+  const { uid } = await requireAuth(request, env, ['rider']);
+  const { orderId } = await request.json();
+  const job = await fsGet(env, `riderJobs/${orderId}`);
+  if (!job) return json({ error: 'Job not found.' }, 404);
+  if (job.assignedRiderUid && job.assignedRiderUid !== uid) {
+    return json({ error: 'Job already assigned to another rider.' }, 409);
+  }
+  const rejected = Array.isArray(job.rejectedByUids) ? [...new Set([...job.rejectedByUids, uid])] : [uid];
   const nowIso = new Date().toISOString();
-  const updatedJob = { ...job, assignedRiderUid: uid, orderStatus: 'RIDER_ASSIGNED', updatedAt: nowIso };
-  const fields = {};
-  for (const [k, v] of Object.entries(updatedJob)) fields[k] = toFsValue(v);
+  const patch = job.assignedRiderUid === uid
+    ? { assignedRiderUid: null, orderStatus: 'READY_FOR_PICKUP', rejectedByUids: rejected, updatedAt: nowIso }
+    : { rejectedByUids: rejected, updatedAt: nowIso };
 
-  const commitRes = await fetch(`${base}:commit`, {
-    method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      transaction,
-      writes: [{
-        update: { name: jobDoc.name, fields },
-        currentDocument: { updateTime: jobDoc.updateTime }
-      }]
-    })
-  });
-  if (!commitRes.ok) return json({ error: 'Atomic lock conflict: another rider claimed this job.' }, 409);
-
-  // Sync status to customer/restaurant/admin orders
-  for (const col of ['customerOrders', 'restaurantOrders', 'adminOrders']) {
-    const o = await fsGet(env, `${col}/${orderId}`);
-    if (o) await fsSet(env, `${col}/${orderId}`, { ...o, orderStatus: 'RIDER_ASSIGNED', updatedAt: nowIso });
+  const writes = [makePatchWrite(env, `riderJobs/${orderId}`, patch)];
+  if (job.assignedRiderUid === uid) {
+    writes.push(makePatchWrite(env, `customerOrders/${orderId}`, { orderStatus: 'READY_FOR_PICKUP', assignedRiderUid: null, updatedAt: nowIso }));
+    writes.push(makePatchWrite(env, `restaurantOrders/${orderId}`, { orderStatus: 'READY_FOR_PICKUP', updatedAt: nowIso }));
+    writes.push(makePatchWrite(env, `adminOrders/${orderId}`, { orderStatus: 'READY_FOR_PICKUP', assignedRiderUid: null, updatedAt: nowIso }));
   }
-  return json({ ok: true, orderId, assignedRiderUid: uid });
+  await fsBatchWrite(env, writes);
+  return json({ ok: true, orderId, rejected: true });
+}
+
+async function handleRiderPickup(request, env) {
+  const { uid } = await requireAuth(request, env, ['rider']);
+  const { orderId, pickupOtp } = await request.json();
+  const [job, rOrd] = await Promise.all([
+    fsGet(env, `riderJobs/${orderId}`),
+    fsGet(env, `restaurantOrders/${orderId}`)
+  ]);
+  if (!job || job.assignedRiderUid !== uid) return json({ error: 'Job not assigned to you.' }, 403);
+  if (job.orderStatus !== 'RIDER_ASSIGNED') return json({ error: 'Order is not ready for pickup confirmation.' }, 400);
+  if (rOrd?.pickupOtp && String(pickupOtp || '').trim() !== String(rOrd.pickupOtp)) {
+    return json({ error: 'Invalid Pickup OTP. Check OTP on Restaurant Panel.' }, 400);
+  }
+  const nowIso = new Date().toISOString();
+  await fsBatchWrite(env, [
+    makePatchWrite(env, `riderJobs/${orderId}`, { orderStatus: 'OUT_FOR_DELIVERY', updatedAt: nowIso }),
+    makePatchWrite(env, `customerOrders/${orderId}`, { orderStatus: 'OUT_FOR_DELIVERY', updatedAt: nowIso }),
+    makePatchWrite(env, `restaurantOrders/${orderId}`, { orderStatus: 'OUT_FOR_DELIVERY', updatedAt: nowIso }),
+    makePatchWrite(env, `adminOrders/${orderId}`, { orderStatus: 'OUT_FOR_DELIVERY', updatedAt: nowIso })
+  ]);
+  return json({ ok: true, orderId, orderStatus: 'OUT_FOR_DELIVERY' });
+}
+
+async function handleRiderDeliver(request, env) {
+  const { uid } = await requireAuth(request, env, ['rider']);
+  const { orderId, deliveryOtp, codCollected } = await request.json();
+  const [job, cOrd] = await Promise.all([
+    fsGet(env, `riderJobs/${orderId}`),
+    fsGet(env, `customerOrders/${orderId}`)
+  ]);
+  if (!job || job.assignedRiderUid !== uid) return json({ error: 'Job not assigned to you.' }, 403);
+  if (job.orderStatus !== 'OUT_FOR_DELIVERY') return json({ error: 'Confirm pickup before marking delivered.' }, 400);
+  if (cOrd?.deliveryOtp && String(deliveryOtp || '').trim() !== String(cOrd.deliveryOtp)) {
+    return json({ error: 'Invalid Customer Delivery OTP.' }, 400);
+  }
+  if (job.amountToCollectPaise > 0 && !codCollected) {
+    return json({ error: 'Please confirm COD cash collected before completing delivery.' }, 400);
+  }
+  const nowIso = new Date().toISOString();
+  const payStatus = job.amountToCollectPaise > 0 ? 'COD_COLLECTED' : (cOrd?.paymentStatus || 'PAID');
+  await fsBatchWrite(env, [
+    makePatchWrite(env, `riderJobs/${orderId}`, { orderStatus: 'DELIVERED', codCollected: Boolean(codCollected), updatedAt: nowIso }),
+    makePatchWrite(env, `customerOrders/${orderId}`, { orderStatus: 'DELIVERED', paymentStatus: payStatus, updatedAt: nowIso }),
+    makePatchWrite(env, `restaurantOrders/${orderId}`, { orderStatus: 'DELIVERED', updatedAt: nowIso }),
+    makePatchWrite(env, `adminOrders/${orderId}`, { orderStatus: 'DELIVERED', paymentStatus: payStatus, updatedAt: nowIso })
+  ]);
+  return json({ ok: true, orderId, orderStatus: 'DELIVERED' });
 }
 
 export default {
@@ -635,18 +924,23 @@ export default {
       try {
         if (request.method === 'POST' && url.pathname === '/api/login') return await handleLogin(request, env);
         if (request.method === 'POST' && url.pathname === '/api/admin/restaurants') return await handleAdminCreateRestaurant(request, env);
+        if (request.method === 'POST' && url.pathname === '/api/admin/restaurant/toggle') return await handleAdminToggleRestaurant(request, env);
         if (request.method === 'POST' && url.pathname === '/api/admin/staff/reset') return await handleAdminResetStaffPassword(request, env);
         if (request.method === 'POST' && url.pathname === '/api/admin/riders') return await handleAdminCreateRider(request, env);
+        if (request.method === 'POST' && url.pathname === '/api/admin/sync-rider-jobs') return await handleAdminSyncRiderJobs(request, env);
         if (request.method === 'POST' && url.pathname === '/api/menu/save') return await handleMenuSave(request, env);
         if (request.method === 'POST' && url.pathname === '/api/orders/create') return await handleOrderCreate(request, env);
         if (request.method === 'POST' && url.pathname === '/api/orders/status') return await handleOrderStatus(request, env);
+        if (request.method === 'POST' && url.pathname === '/api/orders/cancel') return await handleOrderCancel(request, env);
         if (request.method === 'POST' && url.pathname === '/api/rider/claim') return await handleRiderClaim(request, env);
+        if (request.method === 'POST' && url.pathname === '/api/rider/reject') return await handleRiderReject(request, env);
+        if (request.method === 'POST' && url.pathname === '/api/rider/pickup') return await handleRiderPickup(request, env);
+        if (request.method === 'POST' && url.pathname === '/api/rider/deliver') return await handleRiderDeliver(request, env);
         return json({ error: 'Not found' }, 404);
       } catch (err) {
         return json({ error: err.message || 'Server error' }, err.status || 500);
       }
     }
-    // Serve static frontend assets
     return env.ASSETS.fetch(request);
   }
 };

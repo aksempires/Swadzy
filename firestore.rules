@@ -19,53 +19,84 @@ service cloud.firestore {
     }
 
     function isRestaurantOwner(restId) {
-      return validStaffSession('restaurant') && request.auth.token.restaurantId == restId;
+      return validStaffSession('restaurant')
+        && request.auth.token.restaurantId == restId;
     }
 
     function isRider() {
       return validStaffSession('rider');
     }
 
-    // Server-only collections: ZERO client access
-    match /staff_credentials/{docId} { allow read, write: if false; }
-    match /login_rate_limits/{docId} { allow read, write: if false; }
+    match /staff_credentials/{docId} {
+      allow read, write: if false;
+    }
+
+    match /login_rate_limits/{docId} {
+      allow read, write: if false;
+    }
+
     match /staff_sessions/{uid} {
       allow read: if isSignedIn() && request.auth.uid == uid;
       allow write: if false;
     }
 
-    // Public catalog (read-only for customers; writes via Worker / SuperAdmin)
-    match /platformSettings/{docId} { allow read: if true; allow write: if isSuperAdmin(); }
-    match /banners/{docId} { allow read: if true; allow write: if isSuperAdmin(); }
-    match /coupons/{docId} { allow read: if true; allow write: if isSuperAdmin(); }
-    match /restaurants/{restId} {
+    match /platformSettings/{docId} {
       allow read: if true;
-      allow write: if false; // Managed via Worker API
-    }
-    // Customer-facing menu (sellingPricePaise only)
-    match /menuItems/{itemId} {
-      allow read: if true;
-      allow write: if false; // Server-only so 10% markup cannot be bypassed
-    }
-    // Restaurant-private menu (basePricePaise only — no sellingPrice/margin)
-    match /restaurantMenuItems/{itemId} {
-      allow read: if isSuperAdmin() || isRestaurantOwner(resource.data.restaurantId);
-      allow write: if false; // Writes go through Worker /api/menu/save
+      allow write: if isSuperAdmin();
     }
 
-    // Role-scoped Order Collections
+    match /banners/{docId} {
+      allow read: if true;
+      allow write: if isSuperAdmin();
+    }
+
+    match /coupons/{docId} {
+      allow read: if true;
+      allow write: if isSuperAdmin();
+    }
+
+    match /reviews/{docId} {
+      allow read: if true;
+      allow create: if isSignedIn() && request.resource.data.customerUid == request.auth.uid;
+      allow update, delete: if isSuperAdmin();
+    }
+
+    match /supportTickets/{docId} {
+      allow read: if isSuperAdmin() || (isSignedIn() && resource.data.userUid == request.auth.uid);
+      allow create: if isSignedIn() && request.resource.data.userUid == request.auth.uid;
+      allow update, delete: if isSuperAdmin();
+    }
+
+    match /restaurants/{restId} {
+      allow read: if true;
+      allow write: if false;
+    }
+
+    match /menuItems/{itemId} {
+      allow read: if true;
+      allow write: if false;
+    }
+
+    match /restaurantMenuItems/{itemId} {
+      allow read: if isSuperAdmin() || isRestaurantOwner(resource.data.restaurantId);
+      allow write: if false;
+    }
+
     match /customerOrders/{orderId} {
       allow read: if isSignedIn() && (resource.data.customerUid == request.auth.uid || isSuperAdmin());
-      allow write: if false; // Created & updated via Worker API
+      allow write: if false;
     }
+
     match /restaurantOrders/{orderId} {
       allow read: if isSuperAdmin() || isRestaurantOwner(resource.data.restaurantId);
-      allow write: if false; // Updated via Worker /api/orders/status
+      allow write: if false;
     }
+
     match /riderJobs/{orderId} {
       allow read: if isSuperAdmin() || (isRider() && (resource.data.assignedRiderUid == null || resource.data.assignedRiderUid == request.auth.uid));
-      allow write: if false; // Atomic claim & updates via Worker API
+      allow write: if false;
     }
+
     match /adminOrders/{orderId} {
       allow read: if isSuperAdmin();
       allow write: if false;
@@ -76,7 +107,6 @@ service cloud.firestore {
       allow write: if false;
     }
 
-    // Default deny everything else
     match /{document=**} {
       allow read, write: if false;
     }

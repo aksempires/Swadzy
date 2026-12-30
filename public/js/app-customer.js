@@ -32,7 +32,7 @@ const splash = document.getElementById('splash-screen');
 if (splash) {
   const hideSplash = () => splash.classList.add('fade-out');
   document.getElementById('splash-skip-btn')?.addEventListener('click', hideSplash);
-  setTimeout(hideSplash, 1100);
+  if (sessionStorage.getItem('sw_splashed')) hideSplash(); else { sessionStorage.setItem('sw_splashed', '1'); setTimeout(hideSplash, 450); }
 }
 
 function renderHeaderActions() {
@@ -423,7 +423,7 @@ async function renderOrders(root) {
   root.innerHTML = `<h2 style="margin-top:0">Your Orders &amp; Live Tracking</h2>${cards.join('')}`;
   root.querySelectorAll('[data-cancel]').forEach((b) => b.addEventListener('click', async () => {
     if (!(await confirmDialog('Cancel Order?', 'Are you sure you want to cancel this order?', 'Cancel Order'))) return;
-    try { await SwadzyAPI.customerCancelOrder(b.dataset.cancel, 'Customer requested cancellation'); showToast('Order cancelled', 'info'); }
+    try { await workerApi('/api/orders/cancel', { orderId: b.dataset.cancel, reason: 'Customer requested cancellation' }); showToast('Order cancelled', 'info'); }
     catch (err) { showToast(err.message, 'error'); }
   }));
   root.querySelectorAll('[data-review]').forEach((b) => b.addEventListener('click', async () => {
@@ -500,4 +500,4 @@ subscribeAuthState((u) => {
   renderHeaderActions();
   render();
 });
-SwadzyAPI.subscribeAll((st) => { appState = st; render(); });
+let _custRQ = false; SwadzyAPI.subscribeAll((st) => { appState = st; if (!_custRQ) { _custRQ = true; requestAnimationFrame(() => { _custRQ = false; render(); }); } });
