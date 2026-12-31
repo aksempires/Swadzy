@@ -245,10 +245,10 @@ await test('Unit 3: calculateOrderPricing integer paise math with variants, add-
       pubItem: {
         itemId: 'item_1', restaurantId: 'rest_1', title: 'Paneer Tikka', veg: true, availability: true, stock: 10,
         pricePaise: 22000, discountPaise: 1000,
-        variants: [{ name: 'Full', priceDeltaPaise: 5000 }],
+        variants: [{ name: 'Full', basePricePaise: 25000, pricePaise: 28000, priceMode: 'ABSOLUTE' }],
         addOns: [{ name: 'Naan', pricePaise: 4000 }]
       },
-      baseItem: { itemId: 'item_1', restaurantId: 'rest_1', basePricePaise: 20000 }
+      baseItem: { itemId: 'item_1', restaurantId: 'rest_1', basePricePaise: 20000, variants: [{ name: 'Full', basePricePaise: 25000, priceMode: 'ABSOLUTE' }] }
     }]
   ]);
   const res = calculateOrderPricing({
@@ -258,15 +258,16 @@ await test('Unit 3: calculateOrderPricing integer paise math with variants, add-
     platformSettings: { platformFeePaise: 700, taxBps: 500 },
     coupon: { code: 'SAVE20', discountType: 'PERCENT', discountValue: 20, minimumOrderPaise: 20000, maxDiscountPaise: 10000, active: true }
   });
-  // baseUnit = 20000 - 1000 + 5000 + 4000 = 28000; sellBase = 22000 -> sellUnit = 22000 - 1000 + 5000 + 4000 = 30000
-  // subtotal = 60000, restSub = 56000, margin = 4000, discount = min(12000, 10000) = 10000
-  // taxable = 50000, tax (5%) = 2500, total = 50000 + 2500 (del) + 700 (plat) + 2500 (tax) = 55700
-  assert.equal(res.subtotalPaise, 60000);
+  // Full variant base = 25000 -> 10% target 27500 -> nearest ₹10 half-up = 28000
+  // baseUnit = 25000 - 1000 + 4000 = 28000; sellUnit = 28000 - 1000 + 4000 = 31000; qty = 2
+  // subtotal = 62000, restSub = 56000, margin = 6000, discount = min(12400, 10000) = 10000
+  // taxable = 52000, tax (5%) = 2600, total = 52000 + 2500 + 700 + 2600 = 57800
+  assert.equal(res.subtotalPaise, 62000);
   assert.equal(res.baseSubtotalPaise, 56000);
-  assert.equal(res.marginPaise, 4000);
+  assert.equal(res.marginPaise, 6000);
   assert.equal(res.discountPaise, 10000);
-  assert.equal(res.taxPaise, 2500);
-  assert.equal(res.totalPaise, 55700);
+  assert.equal(res.taxPaise, 2600);
+  assert.equal(res.totalPaise, 57800);
 });
 
 await test('Unit 4: assertValidDocId blocks Firestore REST path traversal', () => {

@@ -1,9 +1,24 @@
 /**
- * SWADZY V4.0 — SERVER-SIDE INTEGER PAISE FINANCIAL ENGINE
+ * SWADZY V4.0.3 — SERVER-SIDE INTEGER PAISE FINANCIAL ENGINE
  * Pure, deterministic, zero-floating-point-drift monetary calculations.
+ *
+ * Includes:
+ * - Task 2: Absolute/final Half & Full variant unit pricing (never added onto base dish price)
+ * - Task 3: 10% markup with nearest-price-point rounding + required reference mapping:
+ *     Base ₹1 -> ₹10 final (₹9 markup)
+ *     Base ₹2 -> ₹20 final (₹19 markup)
+ *     Base ₹3 -> ₹30 final (₹29 markup)
+ *     Base ₹4 -> ₹40 final (₹39 markup)
+ *     Base ₹5 -> ₹50 final (₹49 markup)
+ *   Deterministic tie-break rule: when a 10%-marked-up target is equidistant between two
+ *   adjacent price points (e.g. ₹15 between ₹10 and ₹20), round UP to the higher price point.
+ *   Selling price is never rounded below the original base price (unless capped by MRP).
  */
 
 const DOC_ID_RE = /^[A-Za-z0-9_-]{2,96}$/;
+
+export const DEFAULT_PRICE_POINT_STEP_PAISE = 1000; // ₹10 step (₹10, ₹20, ₹30, ₹40, ₹50, ...)
+export const MARKUP_ROUNDING_MODES = Object.freeze(['NEAREST_PRICE_POINT', 'CHARM_9_MARKUP', 'EXACT']);
 
 export function assertValidDocId(id, label = 'ID') {
   const clean = String(id || '').trim();
@@ -23,19 +38,168 @@ export function haversineKm(lat1, lng1, lat2, lng2) {
   return Number((6371 * 2 * Math.atan2(Math.sqrt(h), Math.sqrt(1 - h))).toFixed(2));
 }
 
-export function computeSellingPricePaise(
+export function getMarkupOptionsFromSettings(rest, platformSettings = null, { noMarkup = false, mrpPaise = null } = {}) {
+  const markupEnabled = rest?.markupEnabled === true;
+  const markupBps = rest?.markupBps !== undefined && rest?.markupBps !== null
+    ? Math.max(0, Math.min(5000, Math.round(Number(rest.markupBps))))
+    : 1000;
+  const rawMode = String(platformSettings?.markupRoundingMode || 'NEAREST_PRICE_POINT').toUpperCase();
+  const roundingMode = MARKUP_ROUNDING_MODES.includes(rawMode) ? rawMode : 'NEAREST_PRICE_POINT';
+  const pricePointStepPaise = platformSettings?.markupPriceStepPaise !== undefined && platformSettings?.markupPriceStepPaise !== null
+    ? Math.max(0, Math.round(Number(platformSettings.markupPriceStepPaise)))
+    : DEFAULT_PRICE_POINT_STEP_PAISE;
+  const pricePointsPaise = Array.isArray(platformSettings?.markupPricePointsPaise) && platformSettings.markupPricePointsPaise.length
+    ? platformSettings.markupPricePointsPaise.map((x) => Math.round(Number(x))).filter((x) => x > 0).sort((a, b) => a - b)
+    : null;
+  return { markupEnabled, markupBps, noMarkup, mrpPaise, roundingMode, pricePointStepPaise, pricePointsPaise };
+}
+
+/**
+ * Computes full integer-paise selling price details from a base restaurant price.
+ * Never mutates the original base price.
+ */
+export function computeSellingPriceDetails(
   basePricePaise,
-  { markupEnabled = true, markupBps = 1000, noMarkup = false, mrpPaise = null } = {}
+  {
+    markupEnabled = true,
+    markupBps = 1000,
+    noMarkup = false,
+    mrpPaise = null,
+    roundingMode = 'NEAREST_PRICE_POINT',
+    pricePointStepPaise = DEFAULT_PRICE_POINT_STEP_PAISE,
+    pricePointsPaise = null
+  } = {}
 ) {
   const base = Math.max(0, Math.round(Number(basePricePaise || 0)));
   const bps = Math.max(0, Math.min(5000, Math.round(Number(markupBps ?? 1000))));
-  let selling = (markupEnabled && !noMarkup)
-    ? Math.round((base * (10000 + bps)) / 10000)
-    : base;
+  const step = Math.max(0, Math.round(Number(pricePointStepPaise ?? DEFAULT_PRICE_POINT_STEP_PAISE)));
+  const rawMode = String(roundingMode || 'NEAREST_PRICE_POINT').toUpperCase();
+  const mode = MARKUP_ROUNDING_MODES.includes(rawMode) ? rawMode : 'NEAREST_PRICE_POINT';
+
+  if (!markupEnabled || noMarkup || bps <= 0 || base === 0) {
+    let selling = base;
+    if (mrpPaise !== null && mrpPaise !== undefined && Number(mrpPaise) > 0) {
+      selling = Math.min(selling, Math.round(Number(mrpPaise)));
+    }
+    return {
+      basePricePaise: base,
+      markupBps: 0,
+      rawTargetPaise: base,
+      sellingPricePaise: selling,
+      actualMarkupPaise: selling - base,
+      roundingMode: mode,
+      pricePointStepPaise: step
+    };
+  }
+
+  const rawTargetPaise = Math.round((base * (10000 + bps)) / 10000);
+  const rawMarkupPaise = rawTargetPaise - base;
+  let selling = rawTargetPaise;
+
+  if (mode === 'CHARM_9_MARKUP') {
+    // Snap the 10% markup itself to the nearest ₹10 tier (₹10, ₹20, ₹30, ₹40, ₹50...),
+    // then subtract ₹1 (100 paise) so actual markup is ₹9, ₹19, ₹29, ₹39, ₹49...
+    const effStep = step > 0 ? step : DEFAULT_PRICE_POINT_STEP_PAISE;
+    let tier = Math.floor((rawMarkupPaise + Math.floor(effStep / 2)) / effStep) * effStep;
+    if (tier < effStep) tier = effStep;
+    const charmMarkupPaise = Math.max(0, tier - 100);
+    selling = base + charmMarkupPaise;
+  } else if (mode === 'NEAREST_PRICE_POINT' && (step > 0 || (Array.isArray(pricePointsPaise) && pricePointsPaise.length))) {
+    const customPoints = Array.isArray(pricePointsPaise) && pricePointsPaise.length
+      ? pricePointsPaise.map((x) => Math.round(Number(x))).filter((x) => x > 0).sort((a, b) => a - b)
+      : null;
+
+    if (customPoints && rawTargetPaise <= customPoints[customPoints.length - 1]) {
+      // Pick nearest custom price point >= base; deterministic half-up tie-break (higher point wins)
+      const eligible = customPoints.filter((p) => p >= base);
+      if (eligible.length) {
+        let best = eligible[0];
+        let bestDist = Math.abs(rawTargetPaise - best);
+        for (let i = 1; i < eligible.length; i++) {
+          const cand = eligible[i];
+          const dist = Math.abs(rawTargetPaise - cand);
+          if (dist < bestDist || (dist === bestDist && cand > best)) {
+            best = cand;
+            bestDist = dist;
+          }
+        }
+        selling = best;
+      } else {
+        const effStep = step > 0 ? step : DEFAULT_PRICE_POINT_STEP_PAISE;
+        selling = Math.ceil(base / effStep) * effStep;
+      }
+    } else if (step > 0) {
+      // Nearest multiple of `step` (e.g. ₹10 = 1000 paise); deterministic half-up tie-break
+      let snapped = Math.floor((rawTargetPaise + Math.floor(step / 2)) / step) * step;
+      if (snapped < step) snapped = step;
+      if (snapped < base) snapped = Math.ceil(base / step) * step;
+      selling = snapped;
+    }
+  }
+
   if (mrpPaise !== null && mrpPaise !== undefined && Number(mrpPaise) > 0) {
     selling = Math.min(selling, Math.round(Number(mrpPaise)));
   }
-  return selling;
+
+  return {
+    basePricePaise: base,
+    markupBps: bps,
+    rawTargetPaise,
+    sellingPricePaise: selling,
+    actualMarkupPaise: selling - base,
+    roundingMode: mode,
+    pricePointStepPaise: step
+  };
+}
+
+export function computeSellingPricePaise(basePricePaise, options = {}) {
+  return computeSellingPriceDetails(basePricePaise, options).sellingPricePaise;
+}
+
+/**
+ * Resolves the authoritative FINAL base unit price for a selected variant (in paise).
+ * Supports new absolute variant records (`basePricePaise` / `pricePaise`) as well as
+ * backward-compatible legacy records (`priceDeltaPaise` where owners entered final Half/Full prices).
+ */
+export function resolveVariantBasePricePaise(itemBasePricePaise, variant) {
+  const fallbackBase = Math.max(0, Math.round(Number(itemBasePricePaise || 0)));
+  if (!variant || typeof variant !== 'object') return fallbackBase;
+  if (variant.basePricePaise !== undefined && variant.basePricePaise !== null && Number(variant.basePricePaise) > 0) {
+    return Math.round(Number(variant.basePricePaise));
+  }
+  if (variant.pricePaise !== undefined && variant.pricePaise !== null && Number(variant.pricePaise) > 0) {
+    return Math.round(Number(variant.pricePaise));
+  }
+  if (variant.priceMode === 'DELTA') {
+    return Math.max(0, fallbackBase + Math.round(Number(variant.priceDeltaPaise || 0)));
+  }
+  const legacyAmt = Math.round(Number(variant.priceDeltaPaise || 0));
+  if (legacyAmt > 0) {
+    // Legacy bug fix: owners entered absolute Half/Full prices (e.g. Half=100, Full=160) in priceDeltaPaise.
+    // Treat positive variant price as the FINAL variant price — never add onto base dish price.
+    return legacyAmt;
+  }
+  return fallbackBase;
+}
+
+/**
+ * Resolves the customer-facing FINAL selling unit price for a variant on a public menu item.
+ * Never applies markup a second time and never adds Half/Full price onto base price.
+ */
+export function resolvePublicVariantPricePaise(pubItem, variant) {
+  const fallbackSelling = Math.max(0, Math.round(Number(pubItem?.pricePaise || 0)));
+  if (!variant || typeof variant !== 'object') return fallbackSelling;
+  if (variant.pricePaise !== undefined && variant.pricePaise !== null && Number(variant.pricePaise) > 0) {
+    return Math.round(Number(variant.pricePaise));
+  }
+  if (variant.priceMode === 'DELTA') {
+    return Math.max(0, fallbackSelling + Math.round(Number(variant.priceDeltaPaise || 0)));
+  }
+  if (variant.basePricePaise !== undefined && variant.basePricePaise !== null && Number(variant.basePricePaise) > 0) {
+    return Math.round(Number(variant.basePricePaise));
+  }
+  const legacyAmt = Math.round(Number(variant.priceDeltaPaise || 0));
+  return legacyAmt > 0 ? legacyAmt : fallbackSelling;
 }
 
 export function normalizeCouponDoc(raw) {
@@ -120,7 +284,6 @@ export function computePeakHourChargePaise(platformSettings = null, nowDate = ne
   const charge = Math.max(0, Math.round(Number(platformSettings.peakHourChargePaise || 0)));
   if (charge <= 0) return 0;
 
-  // Convert to IST (UTC+5:30) hours for India food delivery windows
   const utcMs = nowDate.getTime();
   const istDate = new Date(utcMs + 330 * 60 * 1000);
   const mins = istDate.getUTCHours() * 60 + istDate.getUTCMinutes();
@@ -196,7 +359,6 @@ export function calculateOrderPricing({
   const restItems = [];
   const adminItems = [];
   const qtyByItem = new Map();
-  const restMarkupBps = rest.markupBps !== undefined && rest.markupBps !== null ? Number(rest.markupBps) : 1000;
 
   for (const line of lines) {
     const itemId = assertValidDocId(line?.itemId, 'itemId');
@@ -220,12 +382,16 @@ export function calculateOrderPricing({
       }
     }
 
-    const vObj = line.variantName
+    const pubVariant = line.variantName
       ? (Array.isArray(pubItem.variants) ? pubItem.variants.find((v) => v.name === line.variantName) : null)
       : null;
-    if (line.variantName && !vObj) {
+    const baseVariant = line.variantName
+      ? (Array.isArray(baseItem?.variants) ? baseItem.variants.find((v) => v.name === line.variantName) : null)
+      : null;
+    if (line.variantName && !pubVariant) {
       throw Object.assign(new Error(`Invalid variant "${line.variantName}" for ${pubItem.title}.`), { status: 400 });
     }
+
     const reqAddOnNames = Array.isArray(line.addOnNames) ? line.addOnNames : [];
     const selectedAddOns = [];
     for (const addOnName of reqAddOnNames) {
@@ -236,19 +402,38 @@ export function calculateOrderPricing({
       selectedAddOns.push({ name: found.name, pricePaise: Math.max(0, Math.round(Number(found.pricePaise || 0))) });
     }
 
-    const variantDeltaPaise = Math.round(Number(vObj?.priceDeltaPaise || 0));
     const addOnsPaise = selectedAddOns.reduce((s, a) => s + a.pricePaise, 0);
     const itemDiscountPaise = Math.max(0, Math.round(Number(pubItem.discountPaise || 0)));
 
-    const rawBaseUnit = Math.max(0, Math.round(Number(baseItem?.basePricePaise ?? pubItem.pricePaise ?? 0)));
-    const baseUnit = Math.max(0, rawBaseUnit - itemDiscountPaise + variantDeltaPaise + addOnsPaise);
-    const sellBase = computeSellingPricePaise(rawBaseUnit, {
-      markupEnabled: rest.markupEnabled === true,
-      markupBps: restMarkupBps,
+    // Resolve base price for this dish or selected variant (absolute/final variant unit price — NEVER base + variant)
+    const dishBasePaise = Math.max(0, Math.round(Number(baseItem?.basePricePaise ?? pubItem.basePricePaise ?? pubItem.pricePaise ?? 0)));
+    const rawBaseUnit = pubVariant
+      ? resolveVariantBasePricePaise(dishBasePaise, baseVariant || pubVariant)
+      : dishBasePaise;
+
+    // Apply markup ONCE using restaurant + platformSettings configuration
+    const markupOpts = getMarkupOptionsFromSettings(rest, platformSettings, {
       noMarkup: Boolean(pubItem.noMarkup),
       mrpPaise: pubItem.mrpPaise || null
     });
-    const sellUnit = Math.max(0, sellBase - itemDiscountPaise + variantDeltaPaise + addOnsPaise);
+
+    // If baseItem is missing and pubVariant already carries an explicit final selling pricePaise, don't double-markup!
+    const hasAuthoritativeBase = Boolean(baseItem || pubItem.basePricePaise || (pubVariant && pubVariant.basePricePaise));
+    let sellCorePaise;
+    let actualMarkupUnitPaise;
+    if (hasAuthoritativeBase) {
+      const detail = computeSellingPriceDetails(rawBaseUnit, markupOpts);
+      sellCorePaise = detail.sellingPricePaise;
+      actualMarkupUnitPaise = detail.actualMarkupPaise;
+    } else {
+      sellCorePaise = pubVariant
+        ? resolvePublicVariantPricePaise(pubItem, pubVariant)
+        : Math.max(0, Math.round(Number(pubItem.pricePaise || 0)));
+      actualMarkupUnitPaise = Math.max(0, sellCorePaise - rawBaseUnit);
+    }
+
+    const baseUnit = Math.max(0, rawBaseUnit - itemDiscountPaise + addOnsPaise);
+    const sellUnit = Math.max(0, sellCorePaise - itemDiscountPaise + addOnsPaise);
 
     const custLineTotal = sellUnit * qty;
     const restLineTotal = baseUnit * qty;
@@ -260,7 +445,7 @@ export function calculateOrderPricing({
       title: pubItem.title,
       veg: Boolean(pubItem.veg),
       quantity: qty,
-      variantName: vObj?.name || null,
+      variantName: pubVariant?.name || null,
       selectedAddOns,
       unitPricePaise: sellUnit,
       lineTotalPaise: custLineTotal
@@ -270,7 +455,7 @@ export function calculateOrderPricing({
       title: pubItem.title,
       veg: Boolean(pubItem.veg),
       quantity: qty,
-      variantName: vObj?.name || null,
+      variantName: pubVariant?.name || null,
       selectedAddOns,
       basePricePaise: baseUnit,
       lineTotalPaise: restLineTotal
@@ -279,9 +464,10 @@ export function calculateOrderPricing({
       itemId: pubItem.itemId || itemId,
       title: pubItem.title,
       quantity: qty,
-      variantName: vObj?.name || null,
+      variantName: pubVariant?.name || null,
       basePricePaise: baseUnit,
       sellingPricePaise: sellUnit,
+      actualMarkupPaise: actualMarkupUnitPaise * qty,
       marginPaise: (sellUnit - baseUnit) * qty
     });
   }

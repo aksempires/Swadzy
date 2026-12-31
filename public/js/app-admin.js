@@ -21,7 +21,7 @@ let platformSettings = {
   brandName: 'Swadzy – Food Delivery', taxBps: 500, platformFeePaise: 500,
   defaultCommissionBps: 1500, baseDeliveryFeePaise: 2500, deliveryBaseKm: 3, deliveryPerKmPaise: 0,
   peakHourEnabled: false, peakHourChargePaise: 0, autoAssignRider: false,
-  riderBasePayPaise: 2000, riderPerKmPayPaise: 500, supportPhone: '', supportEmail: ''
+  riderBasePayPaise: 2000, riderPerKmPayPaise: 500, markupRoundingMode: 'NEAREST_PRICE_POINT', markupPriceStepPaise: 1000, supportPhone: '', supportEmail: ''
 };
 let auditLogs = [];
 let loginHistory = [];
@@ -280,8 +280,12 @@ function render(mismatchInfo = null) {
       catch (err) { showToast(err.message, 'error'); b.disabled = false; }
     }));
     root.querySelectorAll('[data-rmark]').forEach((b) => b.addEventListener('click', async () => {
-      try { await workerApi('/api/admin/restaurant/update', { restaurantId: b.dataset.rmark, markupEnabled: b.dataset.mk === '1' }); showToast('Markup updated', 'success'); scheduleRender(true); }
-      catch (err) { showToast(err.message, 'error'); }
+      b.disabled = true;
+      try {
+        const res = await workerApi('/api/admin/restaurant/update', { restaurantId: b.dataset.rmark, markupEnabled: b.dataset.mk === '1' });
+        showToast(`Markup updated (${res.repricedItems || 0} dish price(s) synced)!`, 'success');
+        scheduleRender(true);
+      } catch (err) { showToast(err.message, 'error'); b.disabled = false; }
     }));
     root.querySelectorAll('[data-rfeat]').forEach((b) => b.addEventListener('click', async () => {
       try { await workerApi('/api/admin/restaurant/update', { restaurantId: b.dataset.rfeat, featured: b.dataset.f === '1' }); showToast('Featured updated', 'success'); scheduleRender(true); }
@@ -599,6 +603,22 @@ function render(mismatchInfo = null) {
           <div class="form-group"><label>Rider Base Pay (INR)</label><input class="input" name="riderBasePayInr" type="number" step="1" value="${((platformSettings.riderBasePayPaise ?? 2000) / 100).toFixed(0)}" /></div>
           <div class="form-group"><label>Rider Per-KM Pay (INR)</label><input class="input" name="riderPerKmPayInr" type="number" step="1" value="${((platformSettings.riderPerKmPayPaise ?? 500) / 100).toFixed(0)}" /></div>
         </div>
+        <div class="grid-2">
+          <div class="form-group">
+            <label>Markup Price-Point Rule</label>
+            <select class="select" name="markupRoundingMode">
+              <option value="NEAREST_PRICE_POINT" ${(platformSettings.markupRoundingMode || 'NEAREST_PRICE_POINT') === 'NEAREST_PRICE_POINT' ? 'selected' : ''}>Nearest Price Point (₹10, ₹20, ₹30...)</option>
+              <option value="CHARM_9_MARKUP" ${platformSettings.markupRoundingMode === 'CHARM_9_MARKUP' ? 'selected' : ''}>Charm-9 Markup (₹9, ₹19, ₹29, ₹39, ₹49...)</option>
+              <option value="EXACT" ${platformSettings.markupRoundingMode === 'EXACT' ? 'selected' : ''}>Exact Percentage (No Rounding)</option>
+            </select>
+            <span style="font-size:0.75rem;color:var(--text-secondary)">Nearest ₹10 rounds final price (₹100→₹110, ₹160→₹180); Charm-9 sets markup to ₹9/₹19/₹29/₹39/₹49 (₹100→₹109, ₹200→₹219).</span>
+          </div>
+          <div class="form-group">
+            <label>Nearest Price Point Step (INR)</label>
+            <input class="input" name="markupPriceStepInr" type="number" min="0" step="1" value="${((platformSettings.markupPriceStepPaise ?? 1000) / 100).toFixed(0)}" />
+            <span style="font-size:0.75rem;color:var(--text-secondary)">Default ₹10 step (snaps 10% target to nearest ₹10; never below base price).</span>
+          </div>
+        </div>
         <div class="form-group" style="display:flex;gap:18px;flex-wrap:wrap">
           <label><input type="checkbox" name="peakHourEnabled" ${platformSettings.peakHourEnabled ? 'checked' : ''} /> Enable Peak-Hour Surcharge</label>
           <label><input type="checkbox" name="autoAssignRider" ${platformSettings.autoAssignRider ? 'checked' : ''} /> Auto-Assign Nearest Online Rider on Ready</label>
@@ -626,10 +646,12 @@ function render(mismatchInfo = null) {
           autoAssignRider: Boolean(f.autoAssignRider.checked),
           riderBasePayPaise: Math.round(Number(f.riderBasePayInr.value) * 100),
           riderPerKmPayPaise: Math.round(Number(f.riderPerKmPayInr.value) * 100),
+          markupRoundingMode: f.markupRoundingMode.value,
+          markupPriceStepPaise: Math.max(0, Math.round(Number(f.markupPriceStepInr.value || 10) * 100)),
           supportPhone: f.supportPhone.value.trim(),
           supportEmail: f.supportEmail.value.trim()
         });
-        showToast('Automation & global settings saved!', 'success');
+        showToast('Automation & markup pricing rules saved & synced across menus!', 'success');
       } catch (err) { showToast(err.message, 'error'); }
       finally { btn.disabled = false; btn.textContent = 'Save Automation & Settings'; }
     });

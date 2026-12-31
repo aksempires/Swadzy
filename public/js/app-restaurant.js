@@ -78,8 +78,9 @@ function bindLivePreview(inputEl, previewWrap, imgEl, errEl) {
 function parseVariantLines(text) {
   return String(text || '').split('\n').map((l) => l.trim()).filter(Boolean).map((l) => {
     const [name, inr] = l.split(':').map((x) => x.trim());
-    return { name, priceDeltaPaise: Math.max(0, Math.round(Number(inr || 0) * 100)) };
-  }).filter((v) => v.name);
+    const basePricePaise = Math.max(0, Math.round(Number(inr || 0) * 100));
+    return { name, basePricePaise, priceMode: 'ABSOLUTE' };
+  }).filter((v) => v.name && v.basePricePaise > 0);
 }
 function parseAddOnLines(text) {
   return String(text || '').split('\n').map((l) => l.trim()).filter(Boolean).map((l) => {
@@ -179,7 +180,10 @@ function render(mismatchInfo = null) {
     }));
   } else if (activeTab === 'menu') {
     const editing = editingItemId ? menuItems.find((x) => x.itemId === editingItemId) : null;
-    const varText = (editing?.variants || []).map((v) => `${v.name}: ${(Number(v.priceDeltaPaise || 0) / 100).toFixed(0)}`).join('\n');
+    const varText = (editing?.variants || []).map((v) => {
+      const amt = Number(v.basePricePaise ?? v.pricePaise ?? v.priceDeltaPaise ?? editing?.basePricePaise ?? 0);
+      return `${v.name}: ${(amt / 100).toFixed(amt % 100 === 0 ? 0 : 2)}`;
+    }).join('\n');
     const addText = (editing?.addOns || []).map((a) => `${a.name}: ${(Number(a.pricePaise || 0) / 100).toFixed(0)}`).join('\n');
 
     root.innerHTML = `
@@ -202,7 +206,7 @@ function render(mismatchInfo = null) {
         </div>
         <div class="form-group"><label>Description</label><input class="input" name="description" value="${escapeHtml(editing?.description || '')}" placeholder="Short appetizing description" /></div>
         <div class="grid-2">
-          <div class="form-group"><label>Variants (one per line: Name: +INR)</label><textarea class="textarea" name="variants" rows="2" placeholder="Half: 0&#10;Full: 120">${escapeHtml(varText)}</textarea></div>
+          <div class="form-group"><label>Variants — Final Base Price per Variant (Name: INR)</label><textarea class="textarea" name="variants" rows="2" placeholder="Half: 100&#10;Full: 160">${escapeHtml(varText)}</textarea><span style="font-size:0.75rem;color:var(--text-secondary)">Enter the FULL final base price for each variant (not an extra add-on charge).</span></div>
           <div class="form-group"><label>Add-Ons (one per line: Name: INR)</label><textarea class="textarea" name="addOns" rows="2" placeholder="Butter Naan: 45&#10;Extra Cheese: 40">${escapeHtml(addText)}</textarea></div>
         </div>
         <button class="btn btn-primary btn-sm" type="submit" id="btn-save-item">${editing ? 'Update Menu Item' : '+ Save Menu Item'}</button>

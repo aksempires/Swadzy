@@ -2,9 +2,10 @@ import { SwadzyAPI, calculateCouponDiscountPaise } from './api-service.js';
 import { workerApi } from './staff-auth.js';
 import { renderEnvBanner, openAuthModal, getCurrentDemoUser, subscribeAuthState, signOutUser } from './auth-ui.js';
 import { ORDER_STEPS, STATUS_LABELS, statusBadgeClass } from './state-machine.js';
-import { computeDistanceAndEta, requestBrowserGps, isLocationStale } from './geo-utils.js';
+import { computeDistanceAndEta, requestBrowserGps, isLocationStale, haversineKm } from './geo-utils.js';
 import { escapeHtml, formatINR, formatTimeAgo, showToast, confirmDialog, registerServiceWorker } from './ui-utils.js';
 import { openNotificationsModal, triggerLocalBrowserNotification } from './notifications.js';
+import { resolveVariantFinalPricePaise, computeCustomerUnitPricePaise, getDishPriceRangePaise } from './pricing-utils.js';
 
 registerServiceWorker();
 renderEnvBanner();
@@ -26,6 +27,7 @@ function saveJsonLS(key, val) {
 
 let activeTab = 'home'; // home | restaurant | cart | orders | profile
 let selectedRestaurantId = null;
+let highlightedItemId = null;
 let searchQuery = '';
 let selectedCuisine = 'All';
 let vegOnly = false;
@@ -136,8 +138,17 @@ function safeImageUrl(url) {
 function attachImageErrorGuards(container) {
   if (!container) return;
   container.querySelectorAll('img[data-hide-on-error]').forEach((img) => {
-    img.addEventListener('error', () => { img.style.display = 'none'; }, { once: true });
+    img.addEventListener('error', () => {
+      img.style.display = 'none';
+      const fallback = img.parentElement?.querySelector('[data-img-fallback]');
+      if (fallback) fallback.style.display = 'flex';
+    }, { once: true });
   });
+}
+
+function formatDishPriceLabel(item) {
+  const { minPaise, maxPaise, hasRange } = getDishPriceRangePaise(item);
+  return hasRange ? `${formatINR(minPaise)} – ${formatINR(maxPaise)}` : formatINR(minPaise);
 }
 
 const splash = document.getElementById('splash-screen');
@@ -180,23 +191,149 @@ async function toggleFavorite(restaurantId) {
   render(true);
 }
 
+// ==================== TASK 1 & TASK 2: CART QUANTITY & VARIANT PRICING ====================
+function getCartLinesForItem(itemId) {
+  return cart.filter((c) => c.itemId === itemId);
+}
+
+function changeCartLineQty(cartKey, delta) {
+  const idx = cart.findIndex((c) => c.key === cartKey);
+  if (idx === -1) return;
+  const nextQty = Number(cart[idx].quantity || 0) + Number(delta || 0);
+  if (nextQty <= 0) {
+    cart.splice(idx, 1);
+  } else {
+    cart[idx].quantity = Math.min(50, nextQty);
+  }
+  if (!cart.length) appliedCoupon = null;
+  persistCart();
+  resetCheckoutIdempotencyKey();
+  refreshCurrentViewAfterCartChange();
+}
+
 function addToCart(item, variantName = null, addOnNames = [], qtyToAdd = 1) {
+  const rest = (appState?.restaurants || []).find((r) => r.restaurantId === item.restaurantId);
+  if (rest && (!rest.isOpen || rest.suspended === true || rest.approvalStatus !== 'approved')) {
+    showToast(`${rest.name || 'This restaurant'} is currently closed.`, 'error');
+    return;
+  }
   if (cart.length && cart[0].restaurantId !== item.restaurantId) {
     if (!confirm('Your cart has items from another restaurant. Clear cart and add this item?')) return;
     cart = [];
     appliedCoupon = null;
   }
-  const vObj = (item.variants || []).find((v) => v.name === variantName);
-  const addOns = addOnNames.map((n) => (item.addOns || []).find((a) => a.name === n)).filter(Boolean);
-  const unitPricePaise = Math.max(0, Number(item.pricePaise || 0) - Number(item.discountPaise || 0) + Number(vObj?.priceDeltaPaise || 0) + addOns.reduce((s, a) => s + Number(a.pricePaise || 0), 0));
-  const key = `${item.itemId}|${variantName || ''}|${addOnNames.slice().sort().join(',')}`;
+  const cleanAddOns = Array.isArray(addOnNames) ? addOnNames.slice().sort() : [];
+  const unitPricePaise = computeCustomerUnitPricePaise(item, variantName, cleanAddOns);
+  const key = `${item.itemId}|${variantName || ''}|${cleanAddOns.join(',')}`;
   const existing = cart.find((c) => c.key === key);
-  if (existing) existing.quantity = Math.min(50, existing.quantity + qtyToAdd);
-  else cart.push({ key, itemId: item.itemId, restaurantId: item.restaurantId, title: item.title, veg: item.veg, unitPricePaise, quantity: Math.min(50, qtyToAdd), variantName, addOnNames });
+  const addAmt = Math.max(1, Math.min(50, Math.round(Number(qtyToAdd || 1))));
+  if (existing) {
+    existing.quantity = Math.min(50, existing.quantity + addAmt);
+    existing.unitPricePaise = unitPricePaise;
+  } else {
+    cart.push({
+      key,
+      itemId: item.itemId,
+      restaurantId: item.restaurantId,
+      title: item.title,
+      veg: Boolean(item.veg),
+      unitPricePaise,
+      quantity: addAmt,
+      variantName: variantName || null,
+      addOnNames: cleanAddOns
+    });
+  }
   persistCart();
   resetCheckoutIdempotencyKey();
-  showToast(`Added ${item.title} to cart`, 'success');
-  render(true);
+  showToast(`Added ${item.title}${variantName ? ` (${variantName})` : ''} to cart`, 'success');
+  refreshCurrentViewAfterCartChange();
+}
+
+function refreshCurrentViewAfterCartChange() {
+  if (activeTab === 'home' && searchQuery.trim()) {
+    updateHomeSearchResults();
+    renderStickyCart();
+  } else {
+    render(true);
+  }
+}
+
+/**
+ * Renders the Add + button OR live [ - ] qty [ + ] stepper for any dish card (Menu or Search).
+ * For customizable items with variants/add-ons, renders clear per-variant steppers so Half & Full
+ * never merge and are both visibly tracked.
+ */
+function renderDishActionControlHtml(item, restOpen = true) {
+  if (!restOpen) return `<span class="badge badge-danger">Closed</span>`;
+  if (!item.availability || (item.stock !== undefined && Number(item.stock) <= 0)) {
+    return `<span class="badge badge-danger">Out of Stock</span>`;
+  }
+  const lines = getCartLinesForItem(item.itemId);
+  const isCustomizable = Boolean((item.variants && item.variants.length > 0) || (item.addOns && item.addOns.length > 0));
+
+  if (!lines.length) {
+    return `<button type="button" class="btn btn-sm btn-primary" data-add="${escapeHtml(item.itemId)}" aria-label="Add ${escapeHtml(item.title)} to cart">Add +</button>`;
+  }
+
+  if (!isCustomizable && lines.length === 1) {
+    const line = lines[0];
+    return `
+      <div class="qty-control" role="group" aria-label="Quantity for ${escapeHtml(item.title)}">
+        <button type="button" data-cdec="${escapeHtml(line.key)}" aria-label="Decrease quantity of ${escapeHtml(item.title)}">&minus;</button>
+        <span class="qty-count">${line.quantity}</span>
+        <button type="button" data-cinc="${escapeHtml(line.key)}" aria-label="Increase quantity of ${escapeHtml(item.title)}">+</button>
+      </div>`;
+  }
+
+  const totalQty = lines.reduce((s, l) => s + Number(l.quantity || 0), 0);
+  return `
+    <div style="display:flex;flex-direction:column;align-items:flex-end;gap:6px">
+      <div style="display:flex;align-items:center;gap:6px">
+        <span class="badge badge-orange" aria-label="${totalQty} in cart">${totalQty} in cart</span>
+        <button type="button" class="btn btn-sm btn-outline" data-add="${escapeHtml(item.itemId)}" aria-label="Add another variant of ${escapeHtml(item.title)}">+ Variant</button>
+      </div>
+    </div>`;
+}
+
+function renderVariantCartBreakdownHtml(item) {
+  const lines = getCartLinesForItem(item.itemId);
+  const isCustomizable = Boolean((item.variants && item.variants.length > 0) || (item.addOns && item.addOns.length > 0));
+  if (!lines.length || (!isCustomizable && lines.length === 1)) return '';
+  return `
+    <div class="variant-cart-list">
+      ${lines.map((line) => `
+        <div class="variant-cart-row">
+          <div class="variant-cart-label">
+            <strong>${escapeHtml(line.variantName || 'Standard')}</strong>
+            ${line.addOnNames?.length ? `<span>+ ${escapeHtml(line.addOnNames.join(', '))}</span>` : ''}
+            <span>• ${formatINR(line.unitPricePaise * line.quantity)}</span>
+          </div>
+          <div class="qty-control qty-control-sm" role="group" aria-label="Quantity for ${escapeHtml(item.title)} ${escapeHtml(line.variantName || '')}">
+            <button type="button" data-cdec="${escapeHtml(line.key)}" aria-label="Decrease ${escapeHtml(line.variantName || item.title)} quantity">&minus;</button>
+            <span class="qty-count">${line.quantity}</span>
+            <button type="button" data-cinc="${escapeHtml(line.key)}" aria-label="Increase ${escapeHtml(line.variantName || item.title)} quantity">+</button>
+          </div>
+        </div>`).join('')}
+    </div>`;
+}
+
+function bindDishCartControls(container, itemLookupList) {
+  if (!container) return;
+  container.querySelectorAll('[data-add]').forEach((btn) => btn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    const it = itemLookupList.find((x) => x.itemId === btn.dataset.add);
+    if (!it) return;
+    if ((it.variants && it.variants.length > 0) || (it.addOns && it.addOns.length > 0)) openCustomizeModal(it);
+    else addToCart(it);
+  }));
+  container.querySelectorAll('[data-cinc]').forEach((btn) => btn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    changeCartLineQty(btn.dataset.cinc, 1);
+  }));
+  container.querySelectorAll('[data-cdec]').forEach((btn) => btn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    changeCartLineQty(btn.dataset.cdec, -1);
+  }));
 }
 
 function reorderPreviousOrder(order) {
@@ -209,13 +346,11 @@ function reorderPreviousOrder(order) {
     const live = menuById.get(snap.itemId);
     if (!live || !live.availability) { skipped++; continue; }
     const vName = snap.variantName || null;
-    const addOnNames = (snap.selectedAddOns || []).map((a) => a.name).filter(Boolean);
-    const vObj = (live.variants || []).find((v) => v.name === vName);
-    const addOns = addOnNames.map((n) => (live.addOns || []).find((a) => a.name === n)).filter(Boolean);
-    const unitPricePaise = Math.max(0, Number(live.pricePaise || 0) - Number(live.discountPaise || 0) + Number(vObj?.priceDeltaPaise || 0) + addOns.reduce((s, a) => s + Number(a.pricePaise || 0), 0));
+    const addOnNames = (snap.selectedAddOns || []).map((a) => a.name).filter(Boolean).sort();
+    const unitPricePaise = computeCustomerUnitPricePaise(live, vName, addOnNames);
     nextCart.push({
-      key: `${live.itemId}|${vName || ''}|${addOnNames.slice().sort().join(',')}`,
-      itemId: live.itemId, restaurantId: live.restaurantId, title: live.title, veg: live.veg,
+      key: `${live.itemId}|${vName || ''}|${addOnNames.join(',')}`,
+      itemId: live.itemId, restaurantId: live.restaurantId, title: live.title, veg: Boolean(live.veg),
       unitPricePaise, quantity: Math.max(1, Math.min(50, Number(snap.quantity || 1))),
       variantName: vName, addOnNames
     });
@@ -231,43 +366,60 @@ function reorderPreviousOrder(order) {
   render(true);
 }
 
+// ==================== TASK 2: CUSTOMIZE MODAL WITH FINAL VARIANT PRICES ====================
 function openCustomizeModal(item) {
   const b = document.createElement('div');
   b.className = 'modal-backdrop';
+  const itemDiscount = Math.max(0, Math.round(Number(item.discountPaise || 0)));
+  let modalQty = 1;
+
   const variantsHtml = (item.variants || []).length ? `
-    <div class="form-group"><label>Choose Variant</label>
-      ${item.variants.map((v, idx) => `<label style="display:flex;justify-content:space-between;padding:8px;border:1px solid var(--border-color);border-radius:8px;margin-bottom:6px;cursor:pointer">
-        <span><input type="radio" name="variant" value="${escapeHtml(v.name)}" ${idx === 0 ? 'checked' : ''}/> ${escapeHtml(v.name)}</span>
-        <strong>+${formatINR(v.priceDeltaPaise)}</strong></label>`).join('')}
+    <div class="form-group"><label>Choose Variant (Final Price)</label>
+      ${item.variants.map((v, idx) => {
+        const finalVariantPaise = Math.max(0, resolveVariantFinalPricePaise(item, v) - itemDiscount);
+        return `<label class="variant-opt-row">
+          <span><input type="radio" name="variant" value="${escapeHtml(v.name)}" ${idx === 0 ? 'checked' : ''}/> ${escapeHtml(v.name)}</span>
+          <strong>${formatINR(finalVariantPaise)}</strong>
+        </label>`;
+      }).join('')}
     </div>` : '';
+
   const addOnsHtml = (item.addOns || []).length ? `
     <div class="form-group"><label>Optional Add-Ons</label>
-      ${item.addOns.map((a) => `<label style="display:flex;justify-content:space-between;padding:8px;border:1px solid var(--border-color);border-radius:8px;margin-bottom:6px;cursor:pointer">
+      ${item.addOns.map((a) => `<label class="variant-opt-row">
         <span><input type="checkbox" name="addon" value="${escapeHtml(a.name)}"/> ${escapeHtml(a.name)}</span>
         <strong>+${formatINR(a.pricePaise)}</strong></label>`).join('')}
     </div>` : '';
 
   const computeCurrentUnit = () => {
     const vName = b.querySelector('input[name="variant"]:checked')?.value || null;
-    const vObj = (item.variants || []).find((v) => v.name === vName);
     const selectedAddOnNames = Array.from(b.querySelectorAll('input[name="addon"]:checked')).map((x) => x.value);
-    const addOnTotal = selectedAddOnNames
-      .map((n) => (item.addOns || []).find((a) => a.name === n))
-      .filter(Boolean)
-      .reduce((s, a) => s + Number(a.pricePaise || 0), 0);
-    return Math.max(0, Number(item.pricePaise || 0) - Number(item.discountPaise || 0) + Number(vObj?.priceDeltaPaise || 0) + addOnTotal);
+    return computeCustomerUnitPricePaise(item, vName, selectedAddOnNames);
   };
 
-  b.innerHTML = `<div class="modal-dialog"><div class="modal-header"><h3>Customize ${escapeHtml(item.title)}</h3><button class="modal-close" data-c>&times;</button></div>
+  b.innerHTML = `<div class="modal-dialog" role="dialog" aria-modal="true"><div class="modal-header"><h3>Customize ${escapeHtml(item.title)}</h3><button class="modal-close" data-c aria-label="Close">&times;</button></div>
     <p style="margin:0 0 14px;color:var(--text-secondary);font-size:0.9rem">${escapeHtml(item.description || '')}</p>
     <form id="cust-form">${variantsHtml}${addOnsHtml}
-      <button type="submit" id="cust-add-btn" class="btn btn-primary btn-block">Add to Cart • ${formatINR(item.pricePaise - (item.discountPaise || 0))}</button>
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;margin-top:14px">
+        <div class="qty-control" role="group" aria-label="Select quantity">
+          <button type="button" id="cust-q-dec" aria-label="Decrease quantity">&minus;</button>
+          <span id="cust-q-val">1</span>
+          <button type="button" id="cust-q-inc" aria-label="Increase quantity">+</button>
+        </div>
+        <button type="submit" id="cust-add-btn" class="btn btn-primary" style="flex:1">Add to Cart • ${formatINR(computeCustomerUnitPricePaise(item, item.variants?.[0]?.name || null, []))}</button>
+      </div>
     </form></div>`;
 
   const updateBtnPrice = () => {
+    const unit = computeCurrentUnit();
     const btn = b.querySelector('#cust-add-btn');
-    if (btn) btn.textContent = `Add to Cart • ${formatINR(computeCurrentUnit())}`;
+    const qSpan = b.querySelector('#cust-q-val');
+    if (qSpan) qSpan.textContent = String(modalQty);
+    if (btn) btn.textContent = `Add to Cart (${modalQty}) • ${formatINR(unit * modalQty)}`;
   };
+
+  b.querySelector('#cust-q-dec').addEventListener('click', () => { if (modalQty > 1) { modalQty--; updateBtnPrice(); } });
+  b.querySelector('#cust-q-inc').addEventListener('click', () => { if (modalQty < 50) { modalQty++; updateBtnPrice(); } });
   b.addEventListener('change', updateBtnPrice);
   updateBtnPrice();
 
@@ -276,7 +428,7 @@ function openCustomizeModal(item) {
     e.preventDefault();
     const v = b.querySelector('input[name="variant"]:checked')?.value || null;
     const adds = Array.from(b.querySelectorAll('input[name="addon"]:checked')).map((x) => x.value);
-    addToCart(item, v, adds);
+    addToCart(item, v, adds, modalQty);
     b.remove();
   });
   document.body.appendChild(b);
@@ -346,6 +498,163 @@ function syncNav() {
   });
 }
 
+// ==================== TASK 4: DISH SEARCH RESULTS (ZOMATO-STYLE REFERENCE, SWADZY THEME) ====================
+function getBestOfferLabelForRestaurant(restaurantId, dishDiscountPaise = 0) {
+  const now = Date.now();
+  const validCoupons = (appState.coupons || []).filter((c) => {
+    if (!c || !c.active) return false;
+    if (c.expiresAt && Date.parse(c.expiresAt) < now) return false;
+    if (c.usageLimit !== null && c.usedCount >= c.usageLimit) return false;
+    if (c.allowedRestaurantIds?.length && !c.allowedRestaurantIds.includes(restaurantId)) return false;
+    return true;
+  });
+  if (validCoupons.length) {
+    const c = validCoupons[0];
+    const minPart = c.minimumOrderPaise > 0 ? ` above ${formatINR(c.minimumOrderPaise)}` : '';
+    if (c.discountType === 'PERCENT') {
+      const capPart = c.maxDiscountPaise ? ` up to ${formatINR(c.maxDiscountPaise)}` : '';
+      return `${c.discountValue}% OFF${capPart}${minPart} • Code ${c.code}`;
+    }
+    return `Flat ${formatINR(c.discountValue)} OFF${minPart} • Code ${c.code}`;
+  }
+  if (Number(dishDiscountPaise || 0) > 0) {
+    return `Save ${formatINR(dishDiscountPaise)} on this dish`;
+  }
+  return '';
+}
+
+function getMatchingDishes() {
+  const q = searchQuery.trim().toLowerCase();
+  if (!q) return [];
+  const approvedRests = new Map(
+    (appState.restaurants || [])
+      .filter((r) => r.approvalStatus === 'approved' && r.suspended !== true)
+      .map((r) => [r.restaurantId, r])
+  );
+  const favs = new Set(getActiveFavorites());
+  const seenIds = new Set();
+  const results = [];
+
+  for (const m of (appState.menuItems || [])) {
+    if (!m || !m.itemId || seenIds.has(m.itemId)) continue;
+    if (m.availability === false) continue;
+    if (m.stock !== undefined && m.stock !== null && Number(m.stock) <= 0) continue;
+    const rest = approvedRests.get(m.restaurantId);
+    if (!rest) continue;
+
+    if (onlyFavorites && !favs.has(rest.restaurantId)) continue;
+    if (vegOnly && !m.veg) continue;
+    if (minRatingFilter > 0 && Number(rest.ratingAvg || 4.5) < minRatingFilter) continue;
+    const { minPaise } = getDishPriceRangePaise(m);
+    if (maxPriceFilter > 0 && minPaise > maxPriceFilter) continue;
+    if (selectedCuisine !== 'All') {
+      const matchC = (rest.cuisines || []).includes(selectedCuisine)
+        || String(m.category || '').toLowerCase() === selectedCuisine.toLowerCase();
+      if (!matchC) continue;
+    }
+
+    const matchQuery = String(m.title || '').toLowerCase().includes(q)
+      || String(m.category || '').toLowerCase().includes(q)
+      || String(m.description || '').toLowerCase().includes(q)
+      || String(rest.name || '').toLowerCase().includes(q);
+    if (!matchQuery) continue;
+
+    seenIds.add(m.itemId);
+    const distKm = (
+      Number.isFinite(Number(deliveryAddress?.lat)) &&
+      Number.isFinite(Number(deliveryAddress?.lng)) &&
+      Number.isFinite(Number(rest.lat)) &&
+      Number.isFinite(Number(rest.lng))
+    ) ? Number(haversineKm(deliveryAddress.lat, deliveryAddress.lng, rest.lat, rest.lng).toFixed(1)) : null;
+
+    results.push({ item: m, rest, distKm, minPaise });
+  }
+
+  return results.sort((a, b) =>
+    Number(Boolean(b.rest.isOpen)) - Number(Boolean(a.rest.isOpen)) ||
+    Number(b.rest.ratingAvg || 4.5) - Number(a.rest.ratingAvg || 4.5) ||
+    a.minPaise - b.minPaise
+  );
+}
+
+function renderDishSearchCardsHtml(matches) {
+  if (!matches.length) {
+    return `<div class="empty-state">
+      <strong>No matching dishes found for "${escapeHtml(searchQuery.trim())}"</strong>
+      <p style="margin:6px 0 12px;font-size:0.86rem">Try another dish name or clear your active filters.</p>
+      <button type="button" class="btn btn-sm btn-outline" id="btn-clear-search-empty">Clear Search</button>
+    </div>`;
+  }
+  const favs = new Set(getActiveFavorites());
+  return matches.map(({ item, rest, distKm }) => {
+    const dishPhoto = safeImageUrl(item.imageUrl);
+    const priceLabel = formatDishPriceLabel(item);
+    const isFav = favs.has(rest.restaurantId);
+    const offerText = getBestOfferLabelForRestaurant(rest.restaurantId, item.discountPaise);
+    const prepMin = Number(rest.defaultPrepMins || 20);
+    const hasRating = rest.ratingAvg !== undefined && rest.ratingAvg !== null && Number(rest.ratingAvg) > 0;
+
+    return `
+      <article class="dish-search-card" data-open-dish="${escapeHtml(item.itemId)}" data-open-rest="${escapeHtml(rest.restaurantId)}">
+        <div class="dish-photo-wrap">
+          ${dishPhoto
+            ? `<img class="dish-photo-img" src="${escapeHtml(dishPhoto)}" alt="${escapeHtml(item.title)}" loading="lazy" data-hide-on-error="1" />
+               <div class="dish-photo-fallback" data-img-fallback style="display:none"><img src="/assets/logo/icon-192.png" alt="Swadzy" /><span>${escapeHtml(item.category || 'Freshly Prepared')}</span></div>`
+            : `<div class="dish-photo-fallback"><img src="/assets/logo/icon-192.png" alt="Swadzy" /><span>${escapeHtml(item.category || 'Freshly Prepared')}</span></div>`
+          }
+          <div class="dish-overlay-pill">
+            <span class="diet-mark ${item.veg ? 'veg' : 'nonveg'}"></span>
+            <span class="dish-overlay-title">${escapeHtml(item.title)}</span>
+            <span class="dish-overlay-price">&bull; ${priceLabel}</span>
+          </div>
+          <button type="button" class="fav-btn dish-fav-btn ${isFav ? 'active' : ''}" data-fav="${escapeHtml(rest.restaurantId)}" aria-label="Toggle Favourite">${isFav ? '&#9829;' : '&#9825;'}</button>
+        </div>
+        <div class="dish-search-body">
+          <div class="dish-search-top">
+            <div>
+              <div class="dish-rest-name">${escapeHtml(rest.name)}</div>
+              <div class="dish-meta-row">
+                <span>&#9201; ${prepMin}-${prepMin + 12} mins</span>
+                ${distKm !== null ? `<span>&bull; ${distKm} km</span>` : ''}
+                <span class="badge ${rest.isOpen ? 'badge-success' : 'badge-danger'}">${rest.isOpen ? 'Open' : 'Closed'}</span>
+              </div>
+            </div>
+            ${hasRating ? `<span class="dish-rating-pill">&#9733; ${escapeHtml(rest.ratingAvg)}</span>` : ''}
+          </div>
+          ${offerText ? `<div class="dish-offer-line">&#127991; ${escapeHtml(offerText)}</div>` : ''}
+          <div class="dish-search-footer">
+            <div class="dish-price-stack">
+              <strong>${priceLabel}</strong>
+              ${item.variants?.length ? `<span class="dish-customizable-note">${item.variants.length} size option${item.variants.length > 1 ? 's' : ''}</span>` : ''}
+            </div>
+            <div>${renderDishActionControlHtml(item, rest.isOpen)}</div>
+          </div>
+          ${renderVariantCartBreakdownHtml(item)}
+        </div>
+      </article>`;
+  }).join('');
+}
+
+function bindDishSearchCards(container, matches) {
+  if (!container) return;
+  attachImageErrorGuards(container);
+  container.querySelector('#btn-clear-search-empty')?.addEventListener('click', () => {
+    searchQuery = '';
+    render(true);
+  });
+  container.querySelectorAll('[data-fav]').forEach((btn) => btn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    toggleFavorite(btn.dataset.fav);
+  }));
+  bindDishCartControls(container, matches.map((m) => m.item));
+  container.querySelectorAll('[data-open-dish]').forEach((card) => card.addEventListener('click', () => {
+    selectedRestaurantId = card.dataset.openRest;
+    highlightedItemId = card.dataset.openDish;
+    activeTab = 'restaurant';
+    render(true);
+  }));
+}
+
 function getFilteredRestaurants() {
   const approved = (appState.restaurants || []).filter((r) => r.approvalStatus === 'approved' && r.suspended !== true);
   const favs = new Set(getActiveFavorites());
@@ -357,7 +666,7 @@ function getFilteredRestaurants() {
     if (minRatingFilter > 0 && Number(r.ratingAvg || 4.5) < minRatingFilter) return false;
     const restItems = allMenu.filter((m) => m.restaurantId === r.restaurantId && m.availability !== false);
     if (vegOnly && !restItems.some((m) => m.veg)) return false;
-    if (maxPriceFilter > 0 && !restItems.some((m) => Math.max(0, Number(m.pricePaise || 0) - Number(m.discountPaise || 0)) <= maxPriceFilter)) return false;
+    if (maxPriceFilter > 0 && !restItems.some((m) => getDishPriceRangePaise(m).minPaise <= maxPriceFilter)) return false;
 
     const matchCuisine = selectedCuisine === 'All'
       || (r.cuisines || []).includes(selectedCuisine)
@@ -373,7 +682,7 @@ function getFilteredRestaurants() {
 }
 
 function renderRestaurantCardsHtml(filtered) {
-  if (!filtered.length) return '<div class="empty-state">No matching restaurants or dishes found. Try adjusting filters.</div>';
+  if (!filtered.length) return '<div class="empty-state">No matching restaurants found. Try adjusting filters.</div>';
   const favs = new Set(getActiveFavorites());
   const visible = filtered.slice(0, homePageLimit);
   return visible.map((r) => {
@@ -414,9 +723,41 @@ function bindRestaurantCardClicks(container) {
   }));
   container.querySelectorAll('[data-rest]').forEach((el) => el.addEventListener('click', () => {
     selectedRestaurantId = el.dataset.rest;
+    highlightedItemId = null;
     activeTab = 'restaurant';
     render(true);
   }));
+}
+
+function updateHomeSearchResults() {
+  const root = document.getElementById('customer-root');
+  if (!root) return;
+  const dishSec = root.querySelector('#home-dish-search-section');
+  const dishMatches = getMatchingDishes();
+  if (dishSec) {
+    if (searchQuery.trim()) {
+      dishSec.style.display = 'block';
+      dishSec.innerHTML = `
+        <div style="display:flex;align-items:center;justify-content:space-between;margin:8px 0 12px;flex-wrap:wrap;gap:8px">
+          <h2 style="margin:0;font-size:1.2rem">Dishes matching "${escapeHtml(searchQuery.trim())}" (${dishMatches.length})</h2>
+          <button type="button" class="btn btn-sm btn-outline" id="btn-clear-search-top">Clear</button>
+        </div>
+        <div class="grid-2">${renderDishSearchCardsHtml(dishMatches)}</div>`;
+      dishSec.querySelector('#btn-clear-search-top')?.addEventListener('click', () => { searchQuery = ''; render(true); });
+      bindDishSearchCards(dishSec, dishMatches);
+    } else {
+      dishSec.style.display = 'none';
+      dishSec.innerHTML = '';
+    }
+  }
+  const nextFiltered = getFilteredRestaurants();
+  const grid = root.querySelector('#home-rest-grid');
+  const cnt = root.querySelector('#home-rest-count');
+  if (cnt) cnt.textContent = String(nextFiltered.length);
+  if (grid) {
+    grid.innerHTML = renderRestaurantCardsHtml(nextFiltered);
+    bindRestaurantCardClicks(grid);
+  }
 }
 
 function renderHome(root) {
@@ -424,6 +765,7 @@ function renderHome(root) {
   const customCats = (appState.categories || []).filter((c) => c.active !== false).map((c) => c.name);
   const cuisines = ['All', ...new Set([...customCats, ...approved.flatMap((r) => r.cuisines || [])])];
   const filtered = getFilteredRestaurants();
+  const dishMatches = getMatchingDishes();
   const activeCoupons = (appState.coupons || []).filter((c) => c.active);
 
   root.innerHTML = `
@@ -432,7 +774,7 @@ function renderHome(root) {
         <h1>Craving something delicious?</h1>
         <p>Delivering to <strong>${escapeHtml(deliveryAddress.line1)}</strong></p>
         <div class="search-bar-wrap">
-          <input id="home-search" type="search" placeholder="Search restaurants, dishes, biryani, pizza..." value="${escapeHtml(searchQuery)}" />
+          <input id="home-search" type="search" placeholder="Search dishes (e.g. Shahi Paneer) or restaurants..." value="${escapeHtml(searchQuery)}" />
           <button class="btn btn-primary btn-sm" id="btn-gps-home">Use GPS</button>
         </div>
       </div>
@@ -475,6 +817,15 @@ function renderHome(root) {
       </select>
     </div>
 
+    <section id="home-dish-search-section" style="margin-bottom:20px;display:${searchQuery.trim() ? 'block' : 'none'}">
+      ${searchQuery.trim() ? `
+        <div style="display:flex;align-items:center;justify-content:space-between;margin:8px 0 12px;flex-wrap:wrap;gap:8px">
+          <h2 style="margin:0;font-size:1.2rem">Dishes matching "${escapeHtml(searchQuery.trim())}" (${dishMatches.length})</h2>
+          <button type="button" class="btn btn-sm btn-outline" id="btn-clear-search-top">Clear</button>
+        </div>
+        <div class="grid-2">${renderDishSearchCardsHtml(dishMatches)}</div>` : ''}
+    </section>
+
     <div style="display:flex;align-items:center;justify-content:space-between;margin:10px 0 14px;flex-wrap:wrap;gap:8px">
       <h2 style="margin:0;font-size:1.25rem">Restaurants Near You (<span id="home-rest-count">${filtered.length}</span>)</h2>
       <button class="btn btn-sm btn-secondary" id="btn-open-orders">My Orders (${(appState.orders || []).length})</button>
@@ -488,12 +839,12 @@ function renderHome(root) {
 
   root.querySelector('#home-search').addEventListener('input', (e) => {
     searchQuery = e.target.value;
-    const nextFiltered = getFilteredRestaurants();
-    const grid = root.querySelector('#home-rest-grid');
-    const cnt = root.querySelector('#home-rest-count');
-    if (cnt) cnt.textContent = String(nextFiltered.length);
-    if (grid) { grid.innerHTML = renderRestaurantCardsHtml(nextFiltered); bindRestaurantCardClicks(grid); }
+    updateHomeSearchResults();
   });
+  root.querySelector('#btn-clear-search-top')?.addEventListener('click', () => { searchQuery = ''; render(true); });
+  if (searchQuery.trim()) {
+    bindDishSearchCards(root.querySelector('#home-dish-search-section'), dishMatches);
+  }
   root.querySelector('#flt-veg').addEventListener('change', (e) => { vegOnly = e.target.checked; render(true); });
   root.querySelector('#flt-fav').addEventListener('click', () => { onlyFavorites = !onlyFavorites; render(true); });
   root.querySelector('#flt-rating').addEventListener('change', (e) => { minRatingFilter = Number(e.target.value); render(true); });
@@ -505,6 +856,7 @@ function renderHome(root) {
       const pos = await requestBrowserGps();
       deliveryAddress.lat = pos.lat; deliveryAddress.lng = pos.lng; deliveryAddress.locationConsent = true;
       showToast(`GPS captured (±${pos.accuracyMeters}m)`, 'success');
+      if (searchQuery.trim()) updateHomeSearchResults();
     } catch (err) { showToast(err.message, 'error'); }
   });
   root.querySelectorAll('[data-cuisine]').forEach((el) => el.addEventListener('click', () => { selectedCuisine = el.dataset.cuisine; render(true); }));
@@ -530,9 +882,9 @@ function renderRestaurantMenu(root) {
         <div style="display:flex;gap:12px;align-items:flex-start">
           ${safeImageUrl(rest.logoUrl) ? `<img class="rest-logo-lg" src="${escapeHtml(safeImageUrl(rest.logoUrl))}" alt="${escapeHtml(rest.name)} logo" loading="lazy" data-hide-on-error="1" />` : ''}
           <div>
-          <h2 style="margin:0 0 4px">${escapeHtml(rest.name)}</h2>
-          <div style="color:var(--text-secondary);font-size:0.9rem">${escapeHtml((rest.cuisines || []).join(' • '))} • ${escapeHtml(rest.address)}${rest.phone ? ` • 📞 ${escapeHtml(rest.phone)}` : ''}</div>
-          <div style="font-size:0.84rem;margin-top:6px">Min Order: <strong>${formatINR(rest.minimumOrderPaise)}</strong> • Delivery: <strong>${formatINR(rest.deliveryFeePaise)}</strong> • Radius: ${escapeHtml(rest.deliveryRadiusKm || 10)} km • Hours: ${escapeHtml(rest.openingHours)}</div>
+            <h2 style="margin:0 0 4px">${escapeHtml(rest.name)}</h2>
+            <div style="color:var(--text-secondary);font-size:0.9rem">${escapeHtml((rest.cuisines || []).join(' • '))} • ${escapeHtml(rest.address)}${rest.phone ? ` • 📞 ${escapeHtml(rest.phone)}` : ''}</div>
+            <div style="font-size:0.84rem;margin-top:6px">Min Order: <strong>${formatINR(rest.minimumOrderPaise)}</strong> • Delivery: <strong>${formatINR(rest.deliveryFeePaise)}</strong> • Radius: ${escapeHtml(rest.deliveryRadiusKm || 10)} km • Hours: ${escapeHtml(rest.openingHours)}</div>
           </div>
         </div>
         <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
@@ -548,26 +900,28 @@ function renderRestaurantMenu(root) {
       <div class="grid-2">
         ${items.filter((i) => (i.category || 'Menu') === cat).map((it) => {
           const thumb = safeImageUrl(it.imageUrl);
+          const priceLabel = formatDishPriceLabel(it);
+          const isHl = highlightedItemId && highlightedItemId === it.itemId;
           return `
-          <div class="menu-item-card">
-            <div style="display:flex;gap:12px;align-items:flex-start">
-              ${thumb ? `<img class="menu-thumb" src="${escapeHtml(thumb)}" alt="${escapeHtml(it.title)}" loading="lazy" data-hide-on-error="1" />` : ''}
-              <div>
-                <div style="display:flex;align-items:center;gap:8px;margin-bottom:4px">
-                  <span class="diet-mark ${it.veg ? 'veg' : 'nonveg'}"></span>
-                  <strong>${escapeHtml(it.title)}</strong>
+          <div class="menu-item-card menu-item-stack ${isHl ? 'menu-item-highlight' : ''}" id="dish-card-${escapeHtml(it.itemId)}">
+            <div class="menu-item-top">
+              <div style="display:flex;gap:12px;align-items:flex-start;min-width:0">
+                ${thumb ? `<img class="menu-thumb" src="${escapeHtml(thumb)}" alt="${escapeHtml(it.title)}" loading="lazy" data-hide-on-error="1" />` : ''}
+                <div style="min-width:0">
+                  <div style="display:flex;align-items:center;gap:8px;margin-bottom:4px">
+                    <span class="diet-mark ${it.veg ? 'veg' : 'nonveg'}"></span>
+                    <strong>${escapeHtml(it.title)}</strong>
+                  </div>
+                  <div style="font-size:0.84rem;color:var(--text-secondary);margin-bottom:6px">${escapeHtml(it.description || '')}</div>
+                  <div style="font-weight:800;color:var(--brand-burgundy)">${priceLabel} ${it.discountPaise && !it.variants?.length ? `<span style="text-decoration:line-through;color:var(--text-muted);font-weight:500;font-size:0.82rem">${formatINR(it.pricePaise)}</span>` : ''}</div>
+                  ${it.variants?.length ? `<div style="font-size:0.75rem;color:var(--text-secondary);margin-top:2px">${it.variants.map((v) => `${escapeHtml(v.name)} ${formatINR(Math.max(0, resolveVariantFinalPricePaise(it, v) - Number(it.discountPaise || 0)))}`).join(' • ')}</div>` : ''}
                 </div>
-                <div style="font-size:0.84rem;color:var(--text-secondary);margin-bottom:6px">${escapeHtml(it.description || '')}</div>
-                <div style="font-weight:800;color:var(--brand-burgundy)">${formatINR(it.pricePaise - (it.discountPaise || 0))} ${it.discountPaise ? `<span style="text-decoration:line-through;color:var(--text-muted);font-weight:500;font-size:0.82rem">${formatINR(it.pricePaise)}</span>` : ''}</div>
+              </div>
+              <div style="flex-shrink:0">
+                ${renderDishActionControlHtml(it, rest.isOpen)}
               </div>
             </div>
-            <div>
-              ${!rest.isOpen
-                ? `<span class="badge badge-danger">Closed</span>`
-                : (it.availability && (it.stock === undefined || it.stock > 0)
-                  ? `<button class="btn btn-sm btn-primary" data-add="${escapeHtml(it.itemId)}">Add +</button>`
-                  : `<span class="badge badge-danger">Out of Stock</span>`)}
-            </div>
+            ${renderVariantCartBreakdownHtml(it)}
           </div>`;
         }).join('')}
       </div>`).join('') : '<div class="empty-state">No dishes match this filter.</div>'}
@@ -578,15 +932,17 @@ function renderRestaurantMenu(root) {
     </div>
   `;
   attachImageErrorGuards(root);
-  root.querySelector('#btn-back-home').addEventListener('click', () => { activeTab = 'home'; render(true); });
+  root.querySelector('#btn-back-home').addEventListener('click', () => { activeTab = 'home'; highlightedItemId = null; render(true); });
   root.querySelector('#btn-menu-fav').addEventListener('click', () => toggleFavorite(rest.restaurantId));
   root.querySelector('#veg-toggle').addEventListener('change', (e) => { vegOnly = e.target.checked; render(true); });
-  root.querySelectorAll('[data-add]').forEach((btn) => btn.addEventListener('click', () => {
-    const it = items.find((x) => x.itemId === btn.dataset.add);
-    if (!it) return;
-    if ((it.variants && it.variants.length > 0) || (it.addOns && it.addOns.length > 0)) openCustomizeModal(it);
-    else addToCart(it);
-  }));
+  bindDishCartControls(root, items);
+
+  if (highlightedItemId) {
+    const targetCard = document.getElementById(`dish-card-${highlightedItemId}`);
+    if (targetCard) {
+      setTimeout(() => targetCard.scrollIntoView({ behavior: 'smooth', block: 'center' }), 80);
+    }
+  }
 }
 
 function renderCart(root) {
@@ -597,15 +953,13 @@ function renderCart(root) {
   }
   const rest = (appState.restaurants || []).find((r) => r.restaurantId === cart[0].restaurantId);
   const restAvailable = Boolean(rest && rest.isOpen && rest.approvalStatus === 'approved' && rest.suspended !== true);
-  // Sync displayed cart prices with latest live catalog
+  // Sync displayed cart prices with latest live catalog using absolute final variant pricing (no double markup!)
   const liveMenuById = new Map((appState.menuItems || []).map((m) => [m.itemId, m]));
   let priceSynced = false;
   cart.forEach((c) => {
     const live = liveMenuById.get(c.itemId);
     if (!live) return;
-    const vObj = (live.variants || []).find((v) => v.name === c.variantName);
-    const addOns = (c.addOnNames || []).map((n) => (live.addOns || []).find((a) => a.name === n)).filter(Boolean);
-    const freshUnit = Math.max(0, Number(live.pricePaise || 0) - Number(live.discountPaise || 0) + Number(vObj?.priceDeltaPaise || 0) + addOns.reduce((s, a) => s + Number(a.pricePaise || 0), 0));
+    const freshUnit = computeCustomerUnitPricePaise(live, c.variantName || null, c.addOnNames || []);
     if (freshUnit !== c.unitPricePaise) { c.unitPricePaise = freshUnit; priceSynced = true; }
   });
   if (priceSynced) persistCart();
@@ -627,10 +981,11 @@ function renderCart(root) {
   const minOrderPaise = Number(safeRest.minimumOrderPaise || 0);
   const belowMin = minOrderPaise > 0 && subtotal < minOrderPaise;
   const savedAddrs = getSavedAddresses();
+  const totalItemCount = cart.reduce((s, c) => s + Number(c.quantity || 0), 0);
 
   root.innerHTML = `
     <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:12px">
-      <h2 style="margin:0">Checkout — ${escapeHtml(safeRest.name || 'Restaurant')}</h2>
+      <h2 style="margin:0">Checkout — ${escapeHtml(safeRest.name || 'Restaurant')} (${totalItemCount} item${totalItemCount > 1 ? 's' : ''})</h2>
       <button type="button" class="btn btn-sm btn-outline" id="btn-clear-cart">Clear Cart</button>
     </div>
     ${!restAvailable ? `<div class="card" style="background:var(--danger-bg);color:var(--danger);border-color:var(--danger);margin-bottom:14px"><strong>Restaurant Unavailable:</strong> ${escapeHtml(safeRest.name || 'This restaurant')} is currently closed or unavailable. You can clear your cart or wait until it opens.</div>` : ''}
@@ -638,14 +993,22 @@ function renderCart(root) {
       <div class="card">
         <h3 style="margin-top:0">Order Items</h3>
         ${cart.map((c, idx) => `
-          <div style="display:flex;justify-content:space-between;align-items:center;padding:10px 0;border-bottom:1px solid var(--border-color)">
-            <div>
-              <strong>${escapeHtml(c.title)}</strong>
-              <div style="font-size:0.78rem;color:var(--text-secondary)">${c.variantName ? escapeHtml(c.variantName) : ''} ${c.addOnNames?.length ? '+ ' + escapeHtml(c.addOnNames.join(', ')) : ''}</div>
+          <div style="display:flex;justify-content:space-between;align-items:center;padding:10px 0;border-bottom:1px solid var(--border-color);gap:10px">
+            <div style="min-width:0">
+              <div style="display:flex;align-items:center;gap:6px">
+                <span class="diet-mark ${c.veg ? 'veg' : 'nonveg'}"></span>
+                <strong>${escapeHtml(c.title)}</strong>
+              </div>
+              <div style="font-size:0.78rem;color:var(--text-secondary)">
+                ${c.variantName ? `${escapeHtml(c.variantName)} (${formatINR(c.unitPricePaise)} each)` : `${formatINR(c.unitPricePaise)} each`}
+                ${c.addOnNames?.length ? ' • + ' + escapeHtml(c.addOnNames.join(', ')) : ''}
+              </div>
             </div>
-            <div style="display:flex;align-items:center;gap:10px">
-              <div class="qty-control">
-                <button type="button" data-dec="${idx}">-</button><span>${c.quantity}</span><button type="button" data-inc="${idx}">+</button>
+            <div style="display:flex;align-items:center;gap:10px;flex-shrink:0">
+              <div class="qty-control" role="group" aria-label="Quantity for ${escapeHtml(c.title)} ${escapeHtml(c.variantName || '')}">
+                <button type="button" data-dec="${idx}" aria-label="Decrease quantity">&minus;</button>
+                <span class="qty-count">${c.quantity}</span>
+                <button type="button" data-inc="${idx}" aria-label="Increase quantity">+</button>
               </div>
               <strong>${formatINR(c.unitPricePaise * c.quantity)}</strong>
             </div>
@@ -663,7 +1026,7 @@ function renderCart(root) {
         </label>` : ''}
         ${belowMin ? `<div class="badge badge-warning" style="margin-top:10px;width:100%;padding:8px 10px">Add ${formatINR(minOrderPaise - subtotal)} more to meet minimum order (${formatINR(minOrderPaise)}).</div>` : ''}
         <div style="margin-top:14px;font-size:0.9rem;display:flex;flex-direction:column;gap:6px">
-          <div style="display:flex;justify-content:space-between"><span>Item Subtotal</span><span>${formatINR(subtotal)}</span></div>
+          <div style="display:flex;justify-content:space-between"><span>Item Subtotal (${totalItemCount} item${totalItemCount > 1 ? 's' : ''})</span><span>${formatINR(subtotal)}</span></div>
           ${discount ? `<div style="display:flex;justify-content:space-between;color:var(--success)"><span>Coupon (${escapeHtml(appliedCoupon.code)})</span><span>-${formatINR(discount)}</span></div>` : ''}
           <div style="display:flex;justify-content:space-between"><span>Delivery Fee (est.)</span><span>${formatINR(deliveryFee)}</span></div>
           <div style="display:flex;justify-content:space-between"><span>Platform Fee</span><span>${formatINR(platformFee)}</span></div>
@@ -720,12 +1083,17 @@ function renderCart(root) {
     render(true);
   });
   root.querySelectorAll('[data-inc]').forEach((b) => b.addEventListener('click', () => {
-    cart[Number(b.dataset.inc)].quantity = Math.min(50, cart[Number(b.dataset.inc)].quantity + 1);
-    persistCart(); resetCheckoutIdempotencyKey(); render(true);
+    const idx = Number(b.dataset.inc);
+    if (cart[idx]) {
+      cart[idx].quantity = Math.min(50, cart[idx].quantity + 1);
+      persistCart(); resetCheckoutIdempotencyKey(); render(true);
+    }
   }));
   root.querySelectorAll('[data-dec]').forEach((b) => b.addEventListener('click', () => {
     const idx = Number(b.dataset.dec);
+    if (!cart[idx]) return;
     if (cart[idx].quantity > 1) cart[idx].quantity--; else cart.splice(idx, 1);
+    if (!cart.length) appliedCoupon = null;
     persistCart(); resetCheckoutIdempotencyKey(); render(true);
   }));
   root.querySelector('#btn-clear-cart')?.addEventListener('click', async () => {
@@ -834,7 +1202,7 @@ async function renderOrders(root) {
           <span class="badge ${statusBadgeClass(o.orderStatus)}">${escapeHtml(STATUS_LABELS[o.orderStatus] || o.orderStatus)}</span>
         </div>
         <div style="font-size:0.85rem;color:var(--text-secondary);margin:6px 0">
-          ${(o.itemSnapshots || []).map((i) => `${i.quantity}x ${escapeHtml(i.title)}`).join(', ')} • <strong>${formatINR(o.totalPaise)}</strong> (${escapeHtml(o.paymentMethod)} / ${escapeHtml(o.paymentStatus)})
+          ${(o.itemSnapshots || []).map((i) => `${i.quantity}x ${escapeHtml(i.title)}${i.variantName ? ` (${escapeHtml(i.variantName)})` : ''}`).join(', ')} • <strong>${formatINR(o.totalPaise)}</strong> (${escapeHtml(o.paymentMethod)} / ${escapeHtml(o.paymentStatus)})
         </div>
         ${o.delayNote ? `<div class="badge badge-warning" style="margin:4px 0">Kitchen Update: ${escapeHtml(o.delayNote)}</div>` : ''}
         ${['RIDER_ASSIGNED','PICKED_UP','OUT_FOR_DELIVERY'].includes(o.orderStatus) ? `<div class="badge badge-warning" style="margin:6px 0">Customer Delivery OTP: <strong>${escapeHtml(o.deliveryOtp)}</strong> (Share only at doorstep)</div>` : ''}

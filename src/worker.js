@@ -9,7 +9,13 @@
 import {
   assertValidDocId,
   haversineKm,
+  DEFAULT_PRICE_POINT_STEP_PAISE,
+  MARKUP_ROUNDING_MODES,
+  getMarkupOptionsFromSettings,
+  computeSellingPriceDetails,
   computeSellingPricePaise,
+  resolveVariantBasePricePaise,
+  resolvePublicVariantPricePaise,
   normalizeCouponDoc,
   computeDeliveryFeePaise,
   computePeakHourChargePaise,
@@ -28,7 +34,13 @@ import {
 export {
   assertValidDocId,
   haversineKm,
+  DEFAULT_PRICE_POINT_STEP_PAISE,
+  MARKUP_ROUNDING_MODES,
+  getMarkupOptionsFromSettings,
+  computeSellingPriceDetails,
   computeSellingPricePaise,
+  resolveVariantBasePricePaise,
+  resolvePublicVariantPricePaise,
   normalizeCouponDoc,
   computeDeliveryFeePaise,
   computePeakHourChargePaise,
@@ -1020,6 +1032,58 @@ async function handleAdminCreateRestaurant(request, env) {
   return json({ ok: true, restaurantId, restaurant: restDoc }, 201, request, env);
 }
 
+async function recalculateMenuItemsForRestaurants(env, restMap, platformSettings) {
+  const [privItems, pubItems] = await Promise.all([
+    fsList(env, 'restaurantMenuItems'),
+    fsList(env, 'menuItems')
+  ]);
+  const pubById = new Map(pubItems.map((m) => [m.itemId || m._id, m]));
+  const nowIso = new Date().toISOString();
+  const writes = [];
+
+  for (const priv of privItems) {
+    const itemId = priv.itemId || priv._id;
+    const rest = restMap.get(priv.restaurantId);
+    if (!rest) continue;
+    const existingPub = pubById.get(itemId);
+    const basePricePaise = Math.max(0, Math.round(Number(priv.basePricePaise || 0)));
+    if (basePricePaise <= 0) continue;
+
+    const markupOpts = getMarkupOptionsFromSettings(rest, platformSettings, {
+      noMarkup: Boolean(existingPub?.noMarkup),
+      mrpPaise: existingPub?.mrpPaise || null
+    });
+    const priceInfo = computeSellingPriceDetails(basePricePaise, markupOpts);
+
+    const rawVars = Array.isArray(priv.variants) ? priv.variants : [];
+    const pubVars = rawVars.map((v) => {
+      const vBase = resolveVariantBasePricePaise(basePricePaise, v);
+      const vInfo = computeSellingPriceDetails(vBase, markupOpts);
+      return {
+        name: v.name,
+        basePricePaise: vBase,
+        pricePaise: vInfo.sellingPricePaise,
+        actualMarkupPaise: vInfo.actualMarkupPaise,
+        markupBps: vInfo.markupBps,
+        priceMode: 'ABSOLUTE'
+      };
+    });
+
+    if (existingPub) {
+      writes.push(makePatchWrite(env, `menuItems/${itemId}`, {
+        basePricePaise,
+        pricePaise: priceInfo.sellingPricePaise,
+        actualMarkupPaise: priceInfo.actualMarkupPaise,
+        markupBps: priceInfo.markupBps,
+        variants: pubVars,
+        updatedAt: nowIso
+      }));
+    }
+  }
+  if (writes.length) await fsBatchWrite(env, writes);
+  return writes.length;
+}
+
 async function handleAdminToggleRestaurant(request, env) {
   const { uid: adminUid } = await requireAuth(request, env, ['superadmin']);
   const b = await readJsonBody(request);
@@ -1059,7 +1123,14 @@ async function handleAdminToggleRestaurant(request, env) {
     makePatchWrite(env, `restaurants/${restaurantId}`, patch),
     makeAuditWrite(env, { actorUid: adminUid, actorRole: 'superadmin', action: 'RESTAURANT_UPDATED', targetId: restaurantId, details: JSON.stringify(patch).slice(0, 280) })
   ]);
-  return json({ ok: true, restaurantId, patch }, 200, request, env);
+
+  let repricedItems = 0;
+  if (patch.markupEnabled !== undefined || patch.markupBps !== undefined) {
+    const platformSettings = await fsGet(env, 'platformSettings/public');
+    const updatedRest = { ...existing, ...patch, restaurantId };
+    repricedItems = await recalculateMenuItemsForRestaurants(env, new Map([[restaurantId, updatedRest]]), platformSettings);
+  }
+  return json({ ok: true, restaurantId, patch, repricedItems }, 200, request, env);
 }
 
 async function handleRestaurantProfileUpdate(request, env) {
@@ -1749,6 +1820,17 @@ async function handleAdminUpdateSettings(request, env) {
   const existing = (await fsGet(env, 'platformSettings/public')) || {};
   const taxBps = b.taxBps !== undefined ? Math.max(0, Math.min(5000, Math.round(Number(b.taxBps)))) : Number(existing.taxBps ?? 500);
   const platformFeePaise = b.platformFeePaise !== undefined ? Math.max(0, Math.round(Number(b.platformFeePaise))) : Number(existing.platformFeePaise ?? 500);
+  const reqMode = b.markupRoundingMode !== undefined ? String(b.markupRoundingMode).toUpperCase() : null;
+  const markupRoundingMode = reqMode && MARKUP_ROUNDING_MODES.includes(reqMode)
+    ? reqMode
+    : (existing.markupRoundingMode || 'NEAREST_PRICE_POINT');
+  const markupPriceStepPaise = b.markupPriceStepPaise !== undefined
+    ? Math.max(0, Math.min(50000, Math.round(Number(b.markupPriceStepPaise))))
+    : Number(existing.markupPriceStepPaise ?? DEFAULT_PRICE_POINT_STEP_PAISE);
+  const markupPricePointsPaise = Array.isArray(b.markupPricePointsPaise)
+    ? b.markupPricePointsPaise.map((x) => Math.round(Number(x))).filter((x) => x > 0).sort((a, c) => a - c).slice(0, 50)
+    : (existing.markupPricePointsPaise || []);
+
   const next = {
     ...existing,
     brandName: String(b.brandName ?? existing.brandName ?? 'Swadzy – Food Delivery').trim().slice(0, 80),
@@ -1763,15 +1845,25 @@ async function handleAdminUpdateSettings(request, env) {
     autoAssignRider: b.autoAssignRider !== undefined ? Boolean(b.autoAssignRider) : Boolean(existing.autoAssignRider),
     riderBasePayPaise: b.riderBasePayPaise !== undefined ? Math.max(0, Math.round(Number(b.riderBasePayPaise))) : Number(existing.riderBasePayPaise ?? 2000),
     riderPerKmPayPaise: b.riderPerKmPayPaise !== undefined ? Math.max(0, Math.round(Number(b.riderPerKmPayPaise))) : Number(existing.riderPerKmPayPaise ?? 500),
+    markupRoundingMode,
+    markupPriceStepPaise,
+    markupPricePointsPaise,
     supportPhone: String(b.supportPhone ?? existing.supportPhone ?? '').trim().slice(0, 30),
     supportEmail: String(b.supportEmail ?? existing.supportEmail ?? '').trim().slice(0, 100),
     updatedAt: new Date().toISOString()
   };
   await fsBatchWrite(env, [
     makeUpdateWrite(env, 'platformSettings/public', next),
-    makeAuditWrite(env, { actorUid: adminUid, actorRole: 'superadmin', action: 'SETTINGS_UPDATED', targetId: 'public', details: `taxBps=${taxBps} fee=${platformFeePaise} peak=${next.peakHourEnabled} autoAssign=${next.autoAssignRider}` })
+    makeAuditWrite(env, { actorUid: adminUid, actorRole: 'superadmin', action: 'SETTINGS_UPDATED', targetId: 'public', details: `taxBps=${taxBps} fee=${platformFeePaise} markup=${markupRoundingMode}/${markupPriceStepPaise}` })
   ]);
-  return json({ ok: true, settings: next }, 200, request, env);
+
+  let repricedItems = 0;
+  if (b.markupRoundingMode !== undefined || b.markupPriceStepPaise !== undefined || b.markupPricePointsPaise !== undefined) {
+    const rests = await fsList(env, 'restaurants');
+    const restMap = new Map(rests.map((r) => [r.restaurantId || r._id, r]));
+    repricedItems = await recalculateMenuItemsForRestaurants(env, restMap, next);
+  }
+  return json({ ok: true, settings: next, repricedItems }, 200, request, env);
 }
 
 async function handleAdminUpdateSupport(request, env) {
@@ -1801,8 +1893,9 @@ async function handleMenuSave(request, env) {
   const isUpdate = Boolean(b.itemId);
   const itemId = isUpdate ? assertValidDocId(b.itemId, 'itemId') : generateSecureId('item');
 
-  const [rest, existingPublic, existingPrivate] = await Promise.all([
+  const [rest, platformSettings, existingPublic, existingPrivate] = await Promise.all([
     fsGet(env, `restaurants/${restaurantId}`),
+    fsGet(env, 'platformSettings/public'),
     isUpdate ? fsGet(env, `menuItems/${itemId}`) : Promise.resolve(null),
     isUpdate ? fsGet(env, `restaurantMenuItems/${itemId}`) : Promise.resolve(null)
   ]);
@@ -1820,26 +1913,45 @@ async function handleMenuSave(request, env) {
   const mrpPaise = role === 'superadmin'
     ? (b.mrpPaise ? Math.round(Number(b.mrpPaise)) : null)
     : (existingPublic?.mrpPaise || null);
-  const sellingPricePaise = computeSellingPricePaise(basePricePaise, {
-    markupEnabled: rest.markupEnabled === true,
-    markupBps: rest.markupBps ?? 1000,
-    noMarkup,
-    mrpPaise
-  });
+  const markupOpts = getMarkupOptionsFromSettings(rest, platformSettings, { noMarkup, mrpPaise });
+  const priceInfo = computeSellingPriceDetails(basePricePaise, markupOpts);
 
   const title = String(b.title || '').trim();
   if (!title || title.length > 120) return json({ error: 'Dish title is required (max 120 chars).' }, 400, request, env);
 
   const imageUrl = validateSafeImageUrl(b.imageUrl ?? existingPublic?.imageUrl ?? '', 'Dish image URL');
 
-  const sanitizeVariants = (arr) => Array.isArray(arr)
-    ? arr.slice(0, 20).map((v) => ({ name: String(v?.name || '').trim().slice(0, 60), priceDeltaPaise: Math.max(0, Math.round(Number(v?.priceDeltaPaise || 0))) })).filter((v) => v.name)
-    : (existingPublic?.variants || []);
+  // Task 2: Variants represent ABSOLUTE final unit prices (never add-ons on top of base price)
+  const sanitizeBaseVariants = (arr) => Array.isArray(arr)
+    ? arr.slice(0, 20).map((v) => {
+        const name = String(v?.name || '').trim().slice(0, 60);
+        if (!name) return null;
+        const vBase = resolveVariantBasePricePaise(basePricePaise, v);
+        return { name, basePricePaise: vBase, priceMode: 'ABSOLUTE' };
+      }).filter(Boolean)
+    : (existingPrivate?.variants || existingPublic?.variants || []).map((v) => ({
+        name: v.name,
+        basePricePaise: resolveVariantBasePricePaise(basePricePaise, v),
+        priceMode: 'ABSOLUTE'
+      }));
+
   const sanitizeAddOns = (arr) => Array.isArray(arr)
     ? arr.slice(0, 20).map((a) => ({ name: String(a?.name || '').trim().slice(0, 60), pricePaise: Math.max(0, Math.round(Number(a?.pricePaise || 0))) })).filter((a) => a.name)
     : (existingPublic?.addOns || []);
 
-  const variants = b.variants !== undefined ? sanitizeVariants(b.variants) : (existingPublic?.variants || []);
+  const privateVariants = b.variants !== undefined ? sanitizeBaseVariants(b.variants) : sanitizeBaseVariants(undefined);
+  const publicVariants = privateVariants.map((v) => {
+    const vInfo = computeSellingPriceDetails(v.basePricePaise, markupOpts);
+    return {
+      name: v.name,
+      basePricePaise: v.basePricePaise,
+      pricePaise: vInfo.sellingPricePaise,
+      actualMarkupPaise: vInfo.actualMarkupPaise,
+      markupBps: vInfo.markupBps,
+      priceMode: 'ABSOLUTE'
+    };
+  });
+
   const addOns = b.addOns !== undefined ? sanitizeAddOns(b.addOns) : (existingPublic?.addOns || []);
   const discountPaise = Math.max(0, Math.min(basePricePaise, Math.round(Number(b.discountPaise ?? existingPublic?.discountPaise ?? 0))));
   const stock = Math.max(0, Math.min(10000, Math.round(Number(b.stock ?? existingPrivate?.stock ?? 50))));
@@ -1851,20 +1963,39 @@ async function handleMenuSave(request, env) {
     imageUrl,
     veg: Boolean(b.veg),
     availability: b.availability !== false,
-    stock, variants, addOns, discountPaise,
+    stock, addOns, discountPaise,
     updatedAt: new Date().toISOString()
   };
 
   const writes = [
-    makeUpdateWrite(env, `restaurantMenuItems/${itemId}`, { ...common, basePricePaise }),
-    makeUpdateWrite(env, `menuItems/${itemId}`, { ...common, pricePaise: sellingPricePaise, noMarkup, mrpPaise })
+    makeUpdateWrite(env, `restaurantMenuItems/${itemId}`, {
+      ...common,
+      basePricePaise,
+      variants: privateVariants
+    }),
+    makeUpdateWrite(env, `menuItems/${itemId}`, {
+      ...common,
+      basePricePaise,
+      pricePaise: priceInfo.sellingPricePaise,
+      actualMarkupPaise: priceInfo.actualMarkupPaise,
+      markupBps: priceInfo.markupBps,
+      variants: publicVariants,
+      noMarkup,
+      mrpPaise
+    })
   ];
   if (role === 'superadmin') {
     writes.push(makeAuditWrite(env, { actorUid: uid, actorRole: role, action: 'MENU_ITEM_SAVED', targetId: itemId, details: restaurantId }));
   }
 
   await fsBatchWrite(env, writes);
-  return json({ ok: true, itemId, ...(role === 'superadmin' ? { basePricePaise, sellingPricePaise } : { basePricePaise }) }, 200, request, env);
+  return json({
+    ok: true,
+    itemId,
+    ...(role === 'superadmin'
+      ? { basePricePaise, sellingPricePaise: priceInfo.sellingPricePaise, actualMarkupPaise: priceInfo.actualMarkupPaise }
+      : { basePricePaise })
+  }, 200, request, env);
 }
 
 async function handleMenuDelete(request, env) {
@@ -2722,7 +2853,7 @@ export default {
       }
       try {
         if (request.method === 'GET' && url.pathname === '/api/health') {
-          return json({ ok: true, version: '4.0.2-verified', razorpayEnabled: isRazorpayConfigured(env) }, 200, request, env);
+          return json({ ok: true, version: '4.0.3-verified', razorpayEnabled: isRazorpayConfigured(env) }, 200, request, env);
         }
         if (request.method === 'GET' && url.pathname === '/api/payments/config') return await handlePaymentConfig(request, env);
         if (request.method === 'POST' && url.pathname === '/api/login') return await handleLogin(request, env);
