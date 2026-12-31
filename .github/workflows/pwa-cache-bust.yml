@@ -37,5 +37,3 @@ jobs:
             git commit -m "Auto-bump PWA cache version [skip ci]"
             git push
           fi
-concurrency:
-  
