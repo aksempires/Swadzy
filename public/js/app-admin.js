@@ -116,6 +116,11 @@ function openRestaurantLocationModal(rest) {
         <button type="button" class="btn btn-secondary btn-sm" id="btn-adm-cap-shop-gps">Use this phone's GPS as shop location</button>
         <span id="adm-loc-acc" style="font-size:0.8rem;color:var(--text-secondary)"></span>
       </div>
+      <div class="grid-3" style="margin-bottom:8px;align-items:end">
+        <div class="form-group" style="margin-bottom:0"><label style="font-size:0.75rem">Manual Lat (optional)</label><input class="input" id="adm-manual-lat" type="number" step="any" placeholder="e.g. 24.3742" value="${hasSaved && !isLegacyRewa ? curLat : ''}" /></div>
+        <div class="form-group" style="margin-bottom:0"><label style="font-size:0.75rem">Manual Lng (optional)</label><input class="input" id="adm-manual-lng" type="number" step="any" placeholder="e.g. 81.3008" value="${hasSaved && !isLegacyRewa ? curLng : ''}" /></div>
+        <button type="button" class="btn btn-outline btn-sm" id="btn-adm-preview-manual">Preview Pin</button>
+      </div>
       <div id="adm-loc-warn" style="display:none;font-size:0.8rem;color:var(--warning);font-weight:600;margin-bottom:8px"></div>
       <div class="tracking-map-box" id="${escapeHtml(mapId)}" style="height:220px"><div class="map-fallback-note">${hasSaved ? 'Loading map preview...' : 'Tap button above to capture phone GPS.'}</div></div>
       <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:12px">
@@ -147,6 +152,10 @@ function openRestaurantLocationModal(rest) {
       } else {
         warnEl.style.display = 'none';
       }
+      const ml = b.querySelector('#adm-manual-lat');
+      const mo = b.querySelector('#adm-manual-lng');
+      if (ml) ml.value = String(pos.lat);
+      if (mo) mo.value = String(pos.lng);
       b.querySelector('#btn-adm-save-shop-gps').disabled = false;
       renderShopLocationPreviewMap(mapId, { lat: pos.lat, lng: pos.lng, name: `${rest.name} (New GPS)`, accuracyMeters: acc.accuracyMeters });
     } catch (err) {
@@ -154,6 +163,19 @@ function openRestaurantLocationModal(rest) {
     } finally {
       btn.disabled = false; btn.textContent = orig;
     }
+  });
+  b.querySelector('#btn-adm-preview-manual')?.addEventListener('click', () => {
+    const mLat = parseOptionalCoord(b.querySelector('#adm-manual-lat')?.value, -90, 90);
+    const mLng = parseOptionalCoord(b.querySelector('#adm-manual-lng')?.value, -180, 180);
+    if (mLat === null || mLng === null) {
+      showToast('Sahi Latitude (-90..90) aur Longitude (-180..180) dalein.', 'error');
+      return;
+    }
+    captured = { lat: mLat, lng: mLng, accuracyMeters: null };
+    b.querySelector('#adm-loc-acc').textContent = `Manual Pin: ${mLat.toFixed(5)}, ${mLng.toFixed(5)}`;
+    b.querySelector('#adm-loc-warn').style.display = 'none';
+    b.querySelector('#btn-adm-save-shop-gps').disabled = false;
+    renderShopLocationPreviewMap(mapId, { lat: mLat, lng: mLng, name: `${rest.name} (Preview)` });
   });
 
   b.querySelector('#btn-adm-save-shop-gps').addEventListener('click', async (e) => {
@@ -267,6 +289,21 @@ function getOverdueUnacceptedOrders() {
     .filter((o) => o.elapsedMins >= timeoutMins);
 }
 
+function renderShopLocationWarningBannerHtml() {
+  const legacyRewaRests = restaurants.filter((r) => isDefaultLegacyRewaCoords(r.lat, r.lng, r.locationVerified === true));
+  const missingLocRests = restaurants.filter((r) => parseOptionalCoord(r.lat, -90, 90) === null || parseOptionalCoord(r.lng, -180, 180) === null);
+  if (!legacyRewaRests.length && !missingLocRests.length) return '';
+  return `
+    <div class="card" style="background:var(--danger-bg);border:2px solid var(--danger);margin-bottom:14px">
+      <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px">
+        <strong style="color:var(--danger)">&#9888; Shop GPS Location Warning</strong>
+        ${activeTab !== 'restaurants' ? '<button class="btn btn-sm btn-danger" data-goto-rests="1">Fix Shop GPS Now</button>' : ''}
+      </div>
+      ${legacyRewaRests.length ? `<div style="font-size:0.86rem;margin-top:4px"><strong>${legacyRewaRests.length}</strong> restaurant(s) abhi bhi purane default Rewa coordinate (24.5385, 81.3070) par hain: <strong>${escapeHtml(legacyRewaRests.map((r) => r.name).join(', '))}</strong>. Isse galat ~17 km distance surcharge lag sakta hai — <strong>Shop Location</strong> par click karke asli GPS set karein.</div>` : ''}
+      ${missingLocRests.length ? `<div style="font-size:0.84rem;margin-top:4px"><strong>${missingLocRests.length}</strong> restaurant(s) ka shop GPS abhi set nahi hai: <strong>${escapeHtml(missingLocRests.map((r) => r.name).join(', '))}</strong>.</div>` : ''}
+    </div>`;
+}
+
 function renderSlaAlertBannerHtml() {
   const overdue = getOverdueUnacceptedOrders();
   if (!overdue.length) return '';
@@ -340,6 +377,7 @@ function render(mismatchInfo = null) {
   if (activeTab === 'overview') {
     root.innerHTML = `
       ${errBanner}
+      ${renderShopLocationWarningBannerHtml()}
       ${renderSlaAlertBannerHtml()}
       <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:14px">
         <h2 style="margin:0">Business Overview</h2>
@@ -370,6 +408,11 @@ function render(mismatchInfo = null) {
     });
     bindSlaCheck(root.querySelector('#btn-check-sla-ov'));
     bindSlaCheck(root.querySelector('#btn-run-sla-check'));
+    root.querySelectorAll('[data-goto-rests]').forEach((b) => b.addEventListener('click', () => {
+      activeTab = 'restaurants';
+      document.querySelectorAll('[data-atab]').forEach((x) => x.classList.toggle('active', x.dataset.atab === 'restaurants'));
+      render();
+    }));
     root.querySelectorAll('[data-goto-orders]').forEach((b) => b.addEventListener('click', () => {
       activeTab = 'orders';
       document.querySelectorAll('[data-atab]').forEach((x) => x.classList.toggle('active', x.dataset.atab === 'orders'));
@@ -467,6 +510,40 @@ function render(mismatchInfo = null) {
         lat: newRestGpsDraft.lat, lng: newRestGpsDraft.lng, name: 'New Shop Pin', accuracyMeters: newRestGpsDraft.accuracyMeters
       });
     }
+    // BUG-5 FIX: Update GPS status & map preview in-place without re-rendering #adm-rest-form (preserves all typed inputs!)
+    const updateNewShopGpsUiInPlace = () => {
+      const stEl = root.querySelector('#adm-new-gps-status');
+      const mapEl = root.querySelector('#adm-new-shop-map');
+      let clrBtn = root.querySelector('#btn-adm-clear-new-gps');
+      let chkWrap = root.querySelector('#adm-new-gps-confirm-wrap');
+      if (newRestGpsDraft) {
+        if (stEl) stEl.textContent = `Captured: ${newRestGpsDraft.lat.toFixed(5)}, ${newRestGpsDraft.lng.toFixed(5)} (±${newRestGpsDraft.accuracyMeters}m)`;
+        if (mapEl) {
+          mapEl.style.display = 'block';
+          renderShopLocationPreviewMap('adm-new-shop-map', {
+            lat: newRestGpsDraft.lat, lng: newRestGpsDraft.lng, name: 'New Shop Pin', accuracyMeters: newRestGpsDraft.accuracyMeters
+          });
+        }
+        if (!clrBtn && stEl?.parentElement) {
+          clrBtn = document.createElement('button');
+          clrBtn.type = 'button'; clrBtn.id = 'btn-adm-clear-new-gps'; clrBtn.className = 'btn btn-outline btn-sm'; clrBtn.textContent = 'Clear';
+          clrBtn.addEventListener('click', () => { newRestGpsDraft = null; updateNewShopGpsUiInPlace(); });
+          stEl.parentElement.appendChild(clrBtn);
+        }
+        if (!chkWrap && mapEl?.parentElement) {
+          chkWrap = document.createElement('label');
+          chkWrap.id = 'adm-new-gps-confirm-wrap';
+          chkWrap.style.cssText = 'display:flex;align-items:center;gap:6px;margin-top:6px;font-size:0.84rem;cursor:pointer';
+          chkWrap.innerHTML = '<input type="checkbox" id="chk-confirm-new-shop-gps" checked /> Confirm this map pin as the shop location';
+          mapEl.parentElement.appendChild(chkWrap);
+        }
+      } else {
+        if (stEl) stEl.textContent = 'Not captured yet';
+        if (mapEl) { mapEl.style.display = 'none'; mapEl.innerHTML = ''; }
+        clrBtn?.remove();
+        chkWrap?.remove();
+      }
+    };
     root.querySelector('#btn-adm-new-shop-gps')?.addEventListener('click', async (e) => {
       const btn = e.currentTarget; const orig = btn.textContent;
       btn.disabled = true; btn.textContent = 'Locating Phone GPS...';
@@ -475,13 +552,14 @@ function render(mismatchInfo = null) {
         const acc = evaluateGpsAccuracy(pos.accuracyMeters);
         newRestGpsDraft = { lat: pos.lat, lng: pos.lng, accuracyMeters: acc.accuracyMeters };
         showToast(acc.isLowAccuracy ? acc.warningMessage : `Shop GPS captured (±${acc.accuracyMeters}m)`, acc.isLowAccuracy ? 'error' : 'success');
-        render();
+        updateNewShopGpsUiInPlace();
       } catch (err) {
         showToast(err.message, 'error');
+      } finally {
         btn.disabled = false; btn.textContent = orig;
       }
     });
-    root.querySelector('#btn-adm-clear-new-gps')?.addEventListener('click', () => { newRestGpsDraft = null; render(); });
+    root.querySelector('#btn-adm-clear-new-gps')?.addEventListener('click', () => { newRestGpsDraft = null; updateNewShopGpsUiInPlace(); });
     root.querySelector('#adm-rest-form').addEventListener('submit', async (e) => {
       e.preventDefault(); const f = e.target; const btn = root.querySelector('#btn-add-r');
       const useCapturedGps = Boolean(newRestGpsDraft && root.querySelector('#chk-confirm-new-shop-gps')?.checked);

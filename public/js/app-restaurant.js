@@ -16,6 +16,7 @@ let settlements = [];
 let staffList = [];
 let notifications = [];
 let pendingShopGps = null;
+let profFormDraft = null;
 let activeTab = 'orders'; // orders | menu | reports | staff | profile
 let orderFilter = 'active'; // active | history
 let editingItemId = null;
@@ -135,9 +136,19 @@ function render(mismatchInfo = null) {
     const activeOrders = orders.filter((o) => !['DELIVERED', 'CANCELLED', 'REJECTED'].includes(o.orderStatus));
     const historyOrders = orders.filter((o) => ['DELIVERED', 'CANCELLED', 'REJECTED'].includes(o.orderStatus));
     const shown = orderFilter === 'active' ? activeOrders : historyOrders;
+    const _rLat = parseOptionalCoord(restaurantDoc?.lat, -90, 90);
+    const _rLng = parseOptionalCoord(restaurantDoc?.lng, -180, 180);
+    const _isLegRewa = isDefaultLegacyRewaCoords(_rLat, _rLng, restaurantDoc?.locationVerified === true);
+    const shopLocAlert = (restaurantDoc && (_rLat === null || _rLng === null || _isLegRewa))
+      ? `<div class="card" style="background:var(--danger-bg);border:2px solid var(--danger);margin-bottom:14px;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px">
+           <span style="color:var(--danger);font-size:0.86rem"><strong>&#9888; Shop GPS Alert:</strong> ${_isLegRewa ? 'Aapki shop abhi purane default Rewa location (24.5385, 81.3070) par set hai — customers ko galat ~17 km charge lag sakta hai!' : 'Aapki shop ka GPS location abhi set nahi hai.'}</span>
+           <button class="btn btn-sm btn-danger" id="btn-fix-shop-gps-now">Set Shop GPS Now</button>
+         </div>`
+      : '';
 
     root.innerHTML = `
       ${errBanner}
+      ${shopLocAlert}
       <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:14px;flex-wrap:wrap;gap:8px">
         <h2 style="margin:0">${escapeHtml(restName)} — Orders</h2>
         <div style="display:flex;gap:8px;align-items:center">
@@ -170,6 +181,11 @@ function render(mismatchInfo = null) {
         </div>`).join('') : '<div class="empty-state">No orders in this view.</div>'}
     `;
     root.querySelectorAll('[data-of]').forEach((b) => b.addEventListener('click', () => { orderFilter = b.dataset.of; render(); }));
+    root.querySelector('#btn-fix-shop-gps-now')?.addEventListener('click', () => {
+      activeTab = 'profile';
+      document.querySelectorAll('[data-rtab]').forEach((x) => x.classList.toggle('active', x.dataset.rtab === 'profile'));
+      render();
+    });
     root.querySelector('#btn-toggle-open')?.addEventListener('click', async (e) => {
       e.currentTarget.disabled = true;
       try {
@@ -424,7 +440,30 @@ function render(mismatchInfo = null) {
         accuracyMeters: previewLoc.accuracyMeters
       });
     }
+    if (profFormDraft) {
+      const pf = root.querySelector('#rest-prof-form');
+      if (pf) {
+        if (profFormDraft.phone !== undefined) pf.phone.value = profFormDraft.phone;
+        if (profFormDraft.openingHours !== undefined) pf.openingHours.value = profFormDraft.openingHours;
+        if (profFormDraft.description !== undefined) pf.description.value = profFormDraft.description;
+        if (profFormDraft.logoUrl !== undefined) pf.logoUrl.value = profFormDraft.logoUrl;
+        if (profFormDraft.bannerUrl !== undefined) pf.bannerUrl.value = profFormDraft.bannerUrl;
+        if (profFormDraft.defaultPrepMins !== undefined) pf.defaultPrepMins.value = profFormDraft.defaultPrepMins;
+        if (profFormDraft.deliveryRadiusKm !== undefined) pf.deliveryRadiusKm.value = profFormDraft.deliveryRadiusKm;
+        if (profFormDraft.minimumOrderInr !== undefined) pf.minimumOrderInr.value = profFormDraft.minimumOrderInr;
+      }
+    }
+    const snapshotProfDraft = () => {
+      const pf = root.querySelector('#rest-prof-form');
+      if (!pf) return;
+      profFormDraft = {
+        phone: pf.phone.value, openingHours: pf.openingHours.value, description: pf.description.value,
+        logoUrl: pf.logoUrl.value, bannerUrl: pf.bannerUrl.value,
+        defaultPrepMins: pf.defaultPrepMins.value, deliveryRadiusKm: pf.deliveryRadiusKm.value, minimumOrderInr: pf.minimumOrderInr.value
+      };
+    };
     root.querySelector('#btn-rest-shop-gps')?.addEventListener('click', async (e) => {
+      snapshotProfDraft();
       const btn = e.currentTarget;
       const orig = btn.textContent;
       btn.disabled = true; btn.textContent = 'Locating Phone GPS...';
@@ -483,6 +522,7 @@ function render(mismatchInfo = null) {
           deliveryRadiusKm: Math.max(0, Number(f.deliveryRadiusKm.value || 0)),
           minimumOrderPaise: Math.round(Number(f.minimumOrderInr.value || 0) * 100)
         });
+        profFormDraft = null;
         showToast('Restaurant profile saved!', 'success');
       } catch (err) { showToast(err.message, 'error'); }
       finally { btn.disabled = false; btn.textContent = 'Save Profile Changes'; }

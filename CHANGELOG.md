@@ -1,3 +1,43 @@
+# Swadzy V4.1.5 — Full Security & Live-Testing Bug Audit (8 Confirmed Fixes)
+
+## Fixed Confirmed Bugs
+1. **AUDIT-01 (CRITICAL — Customer View Real-Time Order Status Broken After Listener Error):**
+   - `public/js/api-service.js`: Stopped `fallbackPull()` from wiping `state.ordersError` when `onSnapshot` is dead; added `ordersListenerDead` flag and `SwadzyAPI.reconnectOrdersListener()` (for both customer and superadmin); `shouldPollMyOrders` stays active while `ordersListenerDead` is true and stops automatically once live `onSnapshot` recovers.
+   - `public/js/app-customer.js`: Reconnects dead Firestore listener on tab focus/online/Orders tab switch and displays accurate `Live` vs `Auto-Sync (Fallback)` badge.
+2. **AUDIT-02 (CRITICAL — Mobile GPS Unused on Radius=0 Shops & Wiped in Profile Form):**
+   - `public/js/app-customer.js`: Auto-captures real mobile GPS at Checkout whenever the restaurant has shop coordinates and customer GPS is missing (blocks on GPS failure when `deliveryRadiusKm > 0`, gracefully falls back without fake coords when `deliveryRadiusKm === 0`); stopped Profile `#add-addr-form` from wiping freshly captured mobile GPS while typing address text.
+3. **AUDIT-03 (CRITICAL — `handleCustomerProfileSave` Non-Transactional Wallet & `orderCount` Overwrite Race):**
+   - `src/worker.js`: Wrapped `handleCustomerProfileSave` in a Firestore transaction using `makePatchWrite` with `{ updateTime }` on safe profile fields only — never overwriting `walletBalancePaise` or `orderCount`.
+4. **AUDIT-04 (CRITICAL — `NaN` Validation Bypass on Money Endpoints):**
+   - `src/worker.js`: Added strict `Number.isFinite(...)` checks across `handleAdminCreateRefund`, `handleAdminCodReconcile`, `handleAdminRiderIncentive`, `handleAdminWalletCredit`, `handleAdminSaveCoupon`, `handleMenuSave`, and `handleOrderStatus` (`prepMins`) so `"abc"`/`NaN` inputs are rejected with `400` instead of corrupting balances.
+5. **AUDIT-05 (HIGH — `handleCreateReview` Non-Transactional Rating Race):**
+   - `src/worker.js`: Wrapped `handleCreateReview` in a Firestore transaction with `{ updateTime }` on `restaurants/{id}` and `{ exists: false }` on `reviews/rev_{orderId}`.
+6. **AUDIT-06 (HIGH — Kitchen Priority/Delay Mutating Terminal Orders):**
+   - `src/worker.js`: Blocked `handleKitchenPriority` and `handleKitchenDelay` with `409` on `DELIVERED`, `CANCELLED`, `REJECTED`, and `OUT_FOR_DELIVERY` orders and guarded `extraMins` against `NaN`.
+7. **AUDIT-07 (HIGH — FCM Token Left Registered on Role-Switch / Sign-Out):**
+   - `public/js/staff-auth.js` & `public/js/auth-ui.js`: Always unregister stored FCM token via `/api/push/unregister` before Firebase `signOut`.
+8. **AUDIT-08 (MEDIUM — Concurrent Auto-Assign Rider Double-Booking):**
+   - `src/worker.js`: Verified rider free state and locked `riderProfiles/{uid}.activeOrderId` inside `handleOrderStatus` transaction with `{ updateTime }` (cleared on deliver/reject).
+
+---
+
+# Swadzy V4.1.4 — Follow-Up Deep Bug Audit Fixes (7 Bugs)
+
+## Fixed Issues
+1. **BUG-1 (CRITICAL — Checkout Quote Confirmation Bypass After Auto-GPS):** `public/js/app-customer.js` now always compares `freshQuote.totalPaise` against the actual total displayed on screen (`checkoutQuote ? checkoutQuote.totalPaise : total`), so even if auto-GPS ran during Place Order and added a distance/peak-hour charge, the customer is always asked to confirm before placing.
+2. **BUG-2 (HIGH — Auto-GPS Overwriting `locationConsent` to `false`):** `public/js/app-customer.js` now checks `#gps-consent-chk` and preserves `deliveryAddress.locationConsent = true` when auto-GPS captures location during Place Order.
+3. **BUG-3 (HIGH — `handleRiderLocation` Null/Empty Coercing to `(0, 0)`):** `src/worker.js` now uses `parseOptionalCoord` in `handleRiderLocation`, rejecting `null`/`""` with `400` instead of saving `(0, 0)`.
+4. **BUG-4 (HIGH — Legacy Rewa `(24.5385, 81.307)` Warnings Everywhere + Manual Pin Option):**
+   - `POST /api/orders/quote` returns `shopLocationUnverified: true` + Hinglish warning whenever a restaurant still carries legacy Rewa coordinates; shown in Checkout.
+   - Added immediate warning banners on **Admin Overview** and **Restaurant Live Orders** with 1-tap jump to fix shop GPS.
+   - Added optional Manual Lat/Lng + **Preview Pin** inside Admin's Shop Location modal (alongside `"Use this phone's GPS as shop location"`).
+   - Dish Search hides misleading `~18 km` distance badges for restaurants with unverified legacy Rewa coords.
+5. **BUG-5 (HIGH — Form Fields Wiped on Shop GPS Capture):** Fixed Admin **Onboard New Restaurant** and Restaurant **Profile** forms so tapping `"Use this phone's GPS as shop location"` updates GPS status/map preview without erasing typed form inputs.
+6. **BUG-6 (MEDIUM — Removed Coupon Sticking in Input):** Clicking **Remove** on an applied coupon now clears `checkoutFormStore.couponInput`.
+7. **BUG-7 (MEDIUM — Progress Bar Running Behind Confirm Dialog):** Pauses/hides the 5-second green Place Order progress line while the quote-change confirmation dialog is awaiting customer action.
+
+---
+
 # Swadzy V4.1.3 — Location, Quote/Charges, Place-Order Lock, Form Persistence & Admin-Disabled Staff Fixes
 
 ## Fixed Issues (5 Issues Only)

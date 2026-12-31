@@ -57,7 +57,7 @@ export function calculateCouponDiscountPaise(coupon, subtotalPaise) {
  * BUG 1 FIX: Poll GET /api/orders/my ONLY while the real-time Firestore listener is failing.
  * Stops polling automatically as soon as the live listener recovers (ordersError === '').
  */
-export function shouldPollMyOrders({ isLive, activeTab, currentUser, ordersError }) {
+export function shouldPollMyOrders({ isLive, activeTab, currentUser, ordersError, ordersListenerDead = false }) {
   return Boolean(
     isLive &&
     activeTab === 'orders' &&
@@ -65,12 +65,17 @@ export function shouldPollMyOrders({ isLive, activeTab, currentUser, ordersError
     !currentUser.isGuest &&
     currentUser.uid &&
     (!currentUser.role || ['customer', 'superadmin'].includes(currentUser.role)) &&
-    Boolean(ordersError)
+    Boolean(ordersError || ordersListenerDead)
   );
 }
 
 export const SwadzyAPI = {
   isLive: IS_LIVE_FIREBASE,
+
+  _reconnectOrdersListener: null,
+  reconnectOrdersListener() {
+    if (typeof this._reconnectOrdersListener === 'function') this._reconnectOrdersListener();
+  },
 
   async fetchMyOrders() {
     if (!IS_LIVE_FIREBASE) {
@@ -106,19 +111,28 @@ export const SwadzyAPI = {
 
     let active = true;
     let dataUnsubs = [];
+    let orderUnsubs = [];
     let pubUnsubs = [];
     let authUnsub = null;
+    let reconnectOrdersFn = null;
     const state = {
       platformSettings: { brandName: 'Swadzy – Food Delivery', taxBps: 500, platformFeePaise: 500 },
       banners: [], categories: [], serviceZones: [], coupons: [], restaurants: [], menuItems: [],
       orders: [], riders: [], riderLocations: {}, reviews: [], supportTickets: [], auditLogs: [],
-      customerProfile: null, walletLedger: [], notifications: [], ordersError: '', ordersLastSyncMs: 0
+      customerProfile: null, walletLedger: [], notifications: [],
+      ordersError: '', ordersListenerDead: false, ordersLastSyncMs: 0
     };
     const emit = () => active && callback({ ...state });
 
+    const clearOrderUnsubs = () => {
+      orderUnsubs.forEach((u) => { try { u && u(); } catch (_) {} });
+      orderUnsubs = [];
+    };
     const clearDataUnsubs = () => {
+      clearOrderUnsubs();
       dataUnsubs.forEach((u) => { try { u && u(); } catch (_) {} });
       dataUnsubs = [];
+      reconnectOrdersFn = null;
     };
 
     getFirebaseServices().then((fb) => {
@@ -184,12 +198,72 @@ export const SwadzyAPI = {
           }, () => {}
         ));
 
-        if (isAdmin) {
-          dataUnsubs.push(fsMod.onSnapshot(fsMod.collection(db, 'customerOrders'), (snap) => {
-            state.orders = snap.docs.map((d) => ({ orderId: d.id, ...d.data() }))
-              .sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
+        const fallbackPull = async () => {
+          try {
+            const fresh = await SwadzyAPI.fetchMyOrders();
+            if (!active) return;
+            if (Array.isArray(fresh.orders)) {
+              state.orders = fresh.orders;
+              state.ordersLastSyncMs = Date.now();
+              // AUDIT-01 FIX: NEVER clear state.ordersError or state.ordersListenerDead here!
+              // The Firestore onSnapshot listener is still dead; polling must continue until onSnapshot recovers.
+            }
+            if (fresh.riderLocations && typeof fresh.riderLocations === 'object') {
+              state.riderLocations = fresh.riderLocations;
+            }
             emit();
-          }, () => {}));
+          } catch (_) {}
+        };
+
+        const attachOrderListeners = () => {
+          clearOrderUnsubs();
+          const ordersQuery = isAdmin
+            ? fsMod.collection(db, 'customerOrders')
+            : fsMod.query(fsMod.collection(db, 'customerOrders'), fsMod.where('customerUid', '==', user.uid));
+          const locsQuery = isAdmin
+            ? fsMod.collection(db, 'riderLocations')
+            : fsMod.query(fsMod.collection(db, 'riderLocations'), fsMod.where('customerUid', '==', user.uid));
+
+          orderUnsubs.push(fsMod.onSnapshot(
+            ordersQuery,
+            (snap) => {
+              state.orders = snap.docs.map((d) => ({ orderId: d.id, ...d.data() }))
+                .sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
+              state.ordersError = '';
+              state.ordersListenerDead = false;
+              state.ordersLastSyncMs = Date.now();
+              emit();
+            },
+            (err) => {
+              console.error('[Swadzy] customerOrders live listener error:', err);
+              state.ordersError = err?.message || err?.code || 'Live order sync interrupted';
+              state.ordersListenerDead = true;
+              emit();
+              fallbackPull();
+            }
+          ));
+          orderUnsubs.push(fsMod.onSnapshot(
+            locsQuery,
+            (snap) => {
+              const locMap = {};
+              snap.docs.forEach((d) => { locMap[d.id] = d.data(); });
+              state.riderLocations = locMap;
+              emit();
+            },
+            (err) => { console.error('[Swadzy] riderLocations listener error:', err); }
+          ));
+        };
+
+        reconnectOrdersFn = attachOrderListeners;
+        SwadzyAPI._reconnectOrdersListener = () => {
+          if (active && reconnectOrdersFn && state.ordersListenerDead) {
+            reconnectOrdersFn();
+          }
+        };
+
+        attachOrderListeners();
+
+        if (isAdmin) {
           dataUnsubs.push(fsMod.onSnapshot(fsMod.collection(db, 'riderProfiles'), (snap) => {
             state.riders = snap.docs.map((d) => ({ riderUid: d.id, ...d.data() }));
             emit();
@@ -206,48 +280,6 @@ export const SwadzyAPI = {
                 .sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
               emit();
             }, () => {}
-          ));
-          const fallbackPull = async () => {
-            try {
-              const fresh = await SwadzyAPI.fetchMyOrders();
-              if (!active) return;
-              if (Array.isArray(fresh.orders)) {
-                state.orders = fresh.orders;
-                state.ordersLastSyncMs = Date.now();
-                state.ordersError = '';
-              }
-              if (fresh.riderLocations && typeof fresh.riderLocations === 'object') {
-                state.riderLocations = fresh.riderLocations;
-              }
-              emit();
-            } catch (_) {}
-          };
-
-          dataUnsubs.push(fsMod.onSnapshot(
-            fsMod.query(fsMod.collection(db, 'customerOrders'), fsMod.where('customerUid', '==', user.uid)),
-            (snap) => {
-              state.orders = snap.docs.map((d) => ({ orderId: d.id, ...d.data() }))
-                .sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
-              state.ordersError = '';
-              state.ordersLastSyncMs = Date.now();
-              emit();
-            },
-            (err) => {
-              console.error('[Swadzy] customerOrders live listener error:', err);
-              state.ordersError = err?.message || err?.code || 'Live order sync interrupted';
-              emit();
-              fallbackPull();
-            }
-          ));
-          dataUnsubs.push(fsMod.onSnapshot(
-            fsMod.query(fsMod.collection(db, 'riderLocations'), fsMod.where('customerUid', '==', user.uid)),
-            (snap) => {
-              const locMap = {};
-              snap.docs.forEach((d) => { locMap[d.id] = d.data(); });
-              state.riderLocations = locMap;
-              emit();
-            },
-            (err) => { console.error('[Swadzy] riderLocations listener error:', err); }
           ));
         }
       });

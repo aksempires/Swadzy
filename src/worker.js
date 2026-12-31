@@ -859,46 +859,67 @@ async function handleLogin(request, env) {
 async function handleCustomerProfileSave(request, env) {
   const { uid, claims } = await requireAuth(request, env, ['customer', 'superadmin']);
   const b = await readJsonBody(request);
-  const existing = (await fsGet(env, `customerProfiles/${uid}`)) || {
-    uid,
-    email: claims.email || '',
-    displayName: claims.name || '',
-    walletBalancePaise: 0,
-    savedAddresses: [],
-    favorites: [],
-    city: '',
-    zone: '',
-    orderCount: 0
-  };
 
-  const next = { ...existing, uid, updatedAt: new Date().toISOString() };
-  if (b.displayName !== undefined) next.displayName = String(b.displayName || '').trim().slice(0, 80);
-  if (b.phone !== undefined) next.phone = String(b.phone || '').trim().slice(0, 20);
-  if (b.city !== undefined) next.city = String(b.city || '').trim().slice(0, 60);
-  if (b.zone !== undefined) next.zone = String(b.zone || '').trim().slice(0, 60);
-  if (b.pushPermission !== undefined) next.pushPermission = String(b.pushPermission).slice(0, 20);
-  if (b.fcmToken !== undefined) next.fcmToken = String(b.fcmToken || '').slice(0, 300);
+  const transaction = await fsBeginTransaction(env);
+  try {
+    const existingRaw = await fsGetRaw(env, `customerProfiles/${uid}`, transaction);
+    const existing = docToObj(existingRaw);
+    const nowIso = new Date().toISOString();
 
-  if (Array.isArray(b.savedAddresses)) {
-    next.savedAddresses = b.savedAddresses.slice(0, 10).map((a) => ({
-      id: String(a?.id || generateSecureId('addr')).slice(0, 48),
-      label: String(a?.label || 'Home').trim().slice(0, 40),
-      line1: String(a?.line1 || '').trim().slice(0, 200),
-      landmark: String(a?.landmark || '').trim().slice(0, 120),
-      city: String(a?.city || next.city || '').trim().slice(0, 60),
-      lat: parseOptionalCoord(a?.lat, -90, 90),
-      lng: parseOptionalCoord(a?.lng, -180, 180)
-    })).filter((a) => a.line1.length >= 3);
+    const safePatch = { updatedAt: nowIso };
+    if (b.displayName !== undefined) safePatch.displayName = String(b.displayName || '').trim().slice(0, 80);
+    if (b.phone !== undefined) safePatch.phone = String(b.phone || '').trim().slice(0, 20);
+    if (b.city !== undefined) safePatch.city = String(b.city || '').trim().slice(0, 60);
+    if (b.zone !== undefined) safePatch.zone = String(b.zone || '').trim().slice(0, 60);
+    if (b.pushPermission !== undefined) safePatch.pushPermission = String(b.pushPermission).slice(0, 20);
+    if (b.fcmToken !== undefined) safePatch.fcmToken = String(b.fcmToken || '').slice(0, 300);
+
+    if (Array.isArray(b.savedAddresses)) {
+      const cityFallback = safePatch.city !== undefined ? safePatch.city : (existing?.city || '');
+      safePatch.savedAddresses = b.savedAddresses.slice(0, 10).map((a) => ({
+        id: String(a?.id || generateSecureId('addr')).slice(0, 48),
+        label: String(a?.label || 'Home').trim().slice(0, 40),
+        line1: String(a?.line1 || '').trim().slice(0, 200),
+        landmark: String(a?.landmark || '').trim().slice(0, 120),
+        city: String(a?.city || cityFallback).trim().slice(0, 60),
+        lat: parseOptionalCoord(a?.lat, -90, 90),
+        lng: parseOptionalCoord(a?.lng, -180, 180)
+      })).filter((a) => a.line1.length >= 3);
+    }
+    if (Array.isArray(b.favorites)) {
+      safePatch.favorites = [...new Set(b.favorites.map((x) => String(x || '').trim()).filter((x) => /^[A-Za-z0-9_-]{2,96}$/.test(x)))].slice(0, 50);
+    }
+
+    let finalProfile;
+    if (existingRaw && existing) {
+      // AUDIT-03 FIX: Patch ONLY safe profile fields inside transaction — NEVER overwrite walletBalancePaise or orderCount!
+      await fsBatchWrite(env, [
+        makePatchWrite(env, `customerProfiles/${uid}`, safePatch, { updateTime: existingRaw.updateTime })
+      ], transaction);
+      finalProfile = { ...existing, ...safePatch, uid };
+    } else {
+      finalProfile = {
+        uid,
+        email: claims.email || '',
+        displayName: claims.name || '',
+        walletBalancePaise: 0,
+        savedAddresses: [],
+        favorites: [],
+        city: '',
+        zone: '',
+        orderCount: 0,
+        ...safePatch
+      };
+      await fsBatchWrite(env, [
+        makeUpdateWrite(env, `customerProfiles/${uid}`, finalProfile, { exists: false })
+      ], transaction);
+    }
+    return json({ ok: true, profile: finalProfile }, 200, request, env);
+  } catch (err) {
+    await fsRollback(env, transaction);
+    if (err.status === 409) return json({ error: 'Profile updated concurrently. Please retry.' }, 409, request, env);
+    throw err;
   }
-  if (Array.isArray(b.favorites)) {
-    next.favorites = [...new Set(b.favorites.map((x) => String(x || '').trim()).filter((x) => /^[A-Za-z0-9_-]{2,96}$/.test(x)))].slice(0, 50);
-  }
-  // Never allow client to mutate walletBalancePaise or orderCount
-  next.walletBalancePaise = Math.max(0, Math.round(Number(existing.walletBalancePaise || 0)));
-  next.orderCount = Math.max(0, Math.round(Number(existing.orderCount || 0)));
-
-  await fsBatchWrite(env, [makeUpdateWrite(env, `customerProfiles/${uid}`, next)]);
-  return json({ ok: true, profile: next }, 200, request, env);
 }
 
 async function handleNotificationsRead(request, env) {
@@ -1697,8 +1718,8 @@ async function handleAdminCodReconcile(request, env) {
   const { uid: adminUid } = await requireAuth(request, env, ['superadmin']);
   const b = await readJsonBody(request);
   const riderUid = assertValidDocId(b.riderUid, 'riderUid');
-  const settledPaise = Math.round(Number(b.amountPaise || 0));
-  if (settledPaise <= 0) return json({ error: 'Settlement amount must be greater than 0.' }, 400, request, env);
+  const settledPaise = Math.round(Number(b.amountPaise));
+  if (!Number.isFinite(settledPaise) || settledPaise <= 0) return json({ error: 'Settlement amount must be a valid number greater than 0.' }, 400, request, env);
 
   const transaction = await fsBeginTransaction(env);
   try {
@@ -1738,8 +1759,8 @@ async function handleAdminRiderIncentive(request, env) {
   const { uid: adminUid } = await requireAuth(request, env, ['superadmin']);
   const b = await readJsonBody(request);
   const riderUid = assertValidDocId(b.riderUid, 'riderUid');
-  const amountPaise = Math.round(Number(b.amountPaise || 0));
-  if (amountPaise <= 0) return json({ error: 'Incentive amount must be positive.' }, 400, request, env);
+  const amountPaise = Math.round(Number(b.amountPaise));
+  if (!Number.isFinite(amountPaise) || amountPaise <= 0) return json({ error: 'Incentive amount must be a valid positive number.' }, 400, request, env);
 
   const transaction = await fsBeginTransaction(env);
   try {
@@ -1770,8 +1791,8 @@ async function handleAdminWalletCredit(request, env) {
   const { uid: adminUid } = await requireAuth(request, env, ['superadmin']);
   const b = await readJsonBody(request);
   const customerUid = assertValidDocId(b.customerUid, 'customerUid');
-  const deltaPaise = Math.round(Number(b.amountPaise || 0));
-  if (deltaPaise === 0) return json({ error: 'Non-zero amountPaise required.' }, 400, request, env);
+  const deltaPaise = Math.round(Number(b.amountPaise));
+  if (!Number.isFinite(deltaPaise) || deltaPaise === 0) return json({ error: 'Valid non-zero amountPaise required.' }, 400, request, env);
 
   const transaction = await fsBeginTransaction(env);
   try {
@@ -1845,11 +1866,12 @@ async function handleAdminCreateRefund(request, env) {
       return json({ error: 'Cannot issue refund: no payment or unrefunded wallet amount was collected for this order.' }, 400, request, env);
     }
 
-    const amountPaise = b.amountPaise ? Math.min(maxRefundable, Math.round(Number(b.amountPaise))) : maxRefundable;
-    if (amountPaise <= 0) {
+    const rawReqAmt = b.amountPaise !== undefined && b.amountPaise !== null && b.amountPaise !== '' ? Math.round(Number(b.amountPaise)) : maxRefundable;
+    if (!Number.isFinite(rawReqAmt) || rawReqAmt <= 0) {
       await fsRollback(env, transaction);
       return json({ error: 'Valid positive refund amount required.' }, 400, request, env);
     }
+    const amountPaise = Math.min(maxRefundable, rawReqAmt);
 
     let gatewayRefundId = null;
     if (mode === 'RAZORPAY') {
@@ -2165,8 +2187,8 @@ async function handleAdminSaveCoupon(request, env) {
   const code = String(b.code || '').trim().toUpperCase();
   assertValidDocId(code, 'coupon code');
   const discountType = String(b.discountType || b.type || 'FLAT').toUpperCase() === 'PERCENT' ? 'PERCENT' : 'FLAT';
-  const discountValue = Math.round(Number(b.discountValue ?? b.valuePaise ?? 0));
-  if (discountValue <= 0 || (discountType === 'PERCENT' && discountValue > 90)) {
+  const discountValue = Math.round(Number(b.discountValue ?? b.valuePaise));
+  if (!Number.isFinite(discountValue) || discountValue <= 0 || (discountType === 'PERCENT' && discountValue > 90)) {
     return json({ error: discountType === 'PERCENT' ? 'Percent discount must be between 1 and 90.' : 'Flat discount must be greater than 0.' }, 400, request, env);
   }
   const minimumOrderPaise = Math.max(0, Math.round(Number(b.minimumOrderPaise ?? b.minOrderPaise ?? 0)));
@@ -2301,8 +2323,9 @@ async function handleMenuSave(request, env) {
     return json({ error: 'Forbidden: menu item belongs to another restaurant.' }, 403, request, env);
   }
 
-  const basePricePaise = Math.max(0, Math.round(Number(b.basePricePaise ?? b.pricePaise ?? 0)));
-  if (basePricePaise <= 0) return json({ error: 'Valid base price is required.' }, 400, request, env);
+  const rawBasePrice = Math.round(Number(b.basePricePaise ?? b.pricePaise));
+  if (!Number.isFinite(rawBasePrice) || rawBasePrice <= 0) return json({ error: 'Valid base price is required.' }, 400, request, env);
+  const basePricePaise = rawBasePrice;
 
   const noMarkup = role === 'superadmin' ? Boolean(b.noMarkup) : Boolean(existingPublic?.noMarkup || false);
   const mrpPaise = role === 'superadmin'
@@ -2519,10 +2542,15 @@ async function handleOrderQuote(request, env) {
     useWallet: Boolean(b.useWallet)
   });
 
+  const shopLocationUnverified = isDefaultLegacyRewaCoords(rest?.lat, rest?.lng, rest?.locationVerified === true);
   return json({
     ok: true,
     quote: {
       restaurantId,
+      shopLocationUnverified,
+      shopLocationWarning: shopLocationUnverified
+        ? `${rest?.name || 'Restaurant'} par purana default Rewa GPS (24.5385, 81.3070) save hai. Distance aur extra km charge galat aa sakta hai — Admin/Restaurant se shop GPS update karwayein.`
+        : '',
       subtotalPaise: pricing.subtotalPaise,
       discountPaise: pricing.discountPaise,
       appliedCoupon: pricing.appliedCoupon,
@@ -2986,7 +3014,8 @@ async function handleOrderStatus(request, env, ctx = null) {
   const body = await readJsonBody(request);
   const orderId = assertValidDocId(body.orderId, 'orderId');
   const nextStatus = String(body.nextStatus || '').trim();
-  const prepMins = body.prepMins !== undefined ? Math.max(5, Math.min(120, Math.round(Number(body.prepMins)))) : null;
+  const parsedPrep = body.prepMins !== undefined && body.prepMins !== null ? Math.round(Number(body.prepMins)) : null;
+  const prepMins = parsedPrep !== null && Number.isFinite(parsedPrep) ? Math.max(5, Math.min(120, parsedPrep)) : null;
 
   let autoRider = null;
   let platformSettings = null;
@@ -3026,10 +3055,22 @@ async function handleOrderStatus(request, env, ctx = null) {
     }
 
     const nowIso = new Date().toISOString();
-    const effectiveStatus = (nextStatus === 'READY_FOR_PICKUP' && autoRider) ? 'RIDER_ASSIGNED' : nextStatus;
-    const assignedRiderUid = (nextStatus === 'READY_FOR_PICKUP' && autoRider) ? (autoRider.riderUid || autoRider._id) : null;
-    const assignedRiderName = (nextStatus === 'READY_FOR_PICKUP' && autoRider) ? String(autoRider.name || 'Rider') : null;
-    const assignedRiderPhone = (nextStatus === 'READY_FOR_PICKUP' && autoRider) ? sanitizePhoneForCall(autoRider.phone || '') : null;
+    let verifiedAutoRider = null;
+    let verifiedAutoRiderRaw = null;
+    if (nextStatus === 'READY_FOR_PICKUP' && autoRider) {
+      const candUid = autoRider.riderUid || autoRider._id;
+      const candRaw = candUid ? await fsGetRaw(env, `riderProfiles/${candUid}`, transaction) : null;
+      const candProf = docToObj(candRaw);
+      const isBusyInTx = Boolean(candProf?.activeOrderId && candProf.activeOrderId !== orderId);
+      if (candRaw && candProf && candProf.approvalStatus === 'approved' && candProf.suspended !== true && candProf.availability !== false && !isBusyInTx) {
+        verifiedAutoRider = { ...candProf, riderUid: candUid };
+        verifiedAutoRiderRaw = candRaw;
+      }
+    }
+    const effectiveStatus = (nextStatus === 'READY_FOR_PICKUP' && verifiedAutoRider) ? 'RIDER_ASSIGNED' : nextStatus;
+    const assignedRiderUid = verifiedAutoRider ? verifiedAutoRider.riderUid : null;
+    const assignedRiderName = verifiedAutoRider ? String(verifiedAutoRider.name || 'Rider') : null;
+    const assignedRiderPhone = verifiedAutoRider ? sanitizePhoneForCall(verifiedAutoRider.phone || '') : null;
 
     let restoreResult = { writes: [], restoredInventory: false, walletRefundPaise: 0 };
     if (nextStatus === 'REJECTED') {
@@ -3065,6 +3106,9 @@ async function handleOrderStatus(request, env, ctx = null) {
     if (nextStatus === 'READY_FOR_PICKUP') {
       const restDoc = rOrd.restaurantId ? await fsGet(env, `restaurants/${rOrd.restaurantId}`, transaction) : null;
       writes.push(makeUpdateWrite(env, `riderJobs/${orderId}`, buildRiderJobDoc(orderId, { rOrd, cOrd, aOrd, rest: restDoc, nowIso, assignedRiderUid, assignedRiderName, assignedRiderPhone })));
+      if (assignedRiderUid && verifiedAutoRiderRaw) {
+        writes.push(makePatchWrite(env, `riderProfiles/${assignedRiderUid}`, { activeOrderId: orderId, updatedAt: nowIso }, { updateTime: verifiedAutoRiderRaw.updateTime }));
+      }
     }
     if (cOrd?.customerUid) {
       writes.push(makeNotificationWrite(env, {
@@ -3143,6 +3187,9 @@ async function handleKitchenPriority(request, env) {
   if ((role === 'restaurant' || role === 'kitchen') && rOrd.restaurantId !== claims.restaurantId) {
     return json({ error: 'Forbidden.' }, 403, request, env);
   }
+  if (TERMINAL_ORDER_STATES.includes(rOrd.orderStatus) || rOrd.orderStatus === 'OUT_FOR_DELIVERY') {
+    return json({ error: `Cannot change kitchen priority once order is ${rOrd.orderStatus}.` }, 409, request, env);
+  }
   await fsBatchWrite(env, [makePatchWrite(env, `restaurantOrders/${orderId}`, { priority, updatedAt: new Date().toISOString() })]);
   return json({ ok: true, orderId, priority }, 200, request, env);
 }
@@ -3151,7 +3198,8 @@ async function handleKitchenDelay(request, env, ctx = null) {
   const { role, claims } = await requireAuth(request, env, ['restaurant', 'kitchen', 'superadmin']);
   const b = await readJsonBody(request);
   const orderId = assertValidDocId(b.orderId, 'orderId');
-  const extraMins = Math.max(5, Math.min(60, Math.round(Number(b.extraMins || 10))));
+  const rawExtra = b.extraMins !== undefined && b.extraMins !== null ? Math.round(Number(b.extraMins)) : 10;
+  const extraMins = Number.isFinite(rawExtra) ? Math.max(5, Math.min(60, rawExtra)) : 10;
   const note = String(b.note || `Kitchen running ~${extraMins} mins behind`).slice(0, 200);
   const [rOrd, cOrd] = await Promise.all([
     fsGet(env, `restaurantOrders/${orderId}`),
@@ -3161,8 +3209,11 @@ async function handleKitchenDelay(request, env, ctx = null) {
   if ((role === 'restaurant' || role === 'kitchen') && rOrd.restaurantId !== claims.restaurantId) {
     return json({ error: 'Forbidden.' }, 403, request, env);
   }
+  if (TERMINAL_ORDER_STATES.includes(rOrd.orderStatus) || rOrd.orderStatus === 'OUT_FOR_DELIVERY') {
+    return json({ error: `Cannot send kitchen delay alert once order is ${rOrd.orderStatus}.` }, 409, request, env);
+  }
   const nowIso = new Date().toISOString();
-  const nextPrep = Number(rOrd.preparationEstimateMins || 20) + extraMins;
+  const nextPrep = Math.min(240, Number(rOrd.preparationEstimateMins || 20) + extraMins);
   const writes = [
     makePatchWrite(env, `restaurantOrders/${orderId}`, { delayNotified: true, delayNote: note, preparationEstimateMins: nextPrep, updatedAt: nowIso }),
     ...(cOrd ? [makePatchWrite(env, `customerOrders/${orderId}`, { delayNote: note, preparationEstimateMins: nextPrep, updatedAt: nowIso })] : []),
@@ -3426,7 +3477,7 @@ async function handleRiderReject(request, env) {
       if (aOrd) writes.push(makePatchWrite(env, `adminOrders/${orderId}`, { orderStatus: 'READY_FOR_PICKUP', assignedRiderUid: null, updatedAt: nowIso }));
     }
     if (riderProf) {
-      writes.push(makePatchWrite(env, `riderProfiles/${uid}`, { rejectedCount: Number(riderProf.rejectedCount || 0) + 1, updatedAt: nowIso }));
+      writes.push(makePatchWrite(env, `riderProfiles/${uid}`, { rejectedCount: Number(riderProf.rejectedCount || 0) + 1, ...(isReleasing ? { activeOrderId: null } : {}), updatedAt: nowIso }));
     }
 
     await fsBatchWrite(env, writes, transaction);
@@ -3601,6 +3652,7 @@ async function handleRiderDeliver(request, env, ctx = null) {
         completedDeliveries: Number(riderProf.completedDeliveries || 0) + 1,
         totalEarningsPaise: Math.max(0, Math.round(Number(riderProf.totalEarningsPaise || 0))) + riderPayPaise,
         codHoldingPaise: nextHolding,
+        activeOrderId: null,
         updatedAt: nowIso
       }, { updateTime: riderDoc.updateTime }));
       if (job.amountToCollectPaise > 0) {
@@ -3639,9 +3691,9 @@ async function handleRiderLocation(request, env) {
   const { uid } = await requireAuth(request, env, ['rider']);
   const b = await readJsonBody(request);
   const orderId = assertValidDocId(b.orderId, 'orderId');
-  const lat = Number(b.lat);
-  const lng = Number(b.lng);
-  if (!Number.isFinite(lat) || !Number.isFinite(lng) || lat < -90 || lat > 90 || lng < -180 || lng > 180) {
+  const lat = parseOptionalCoord(b.lat, -90, 90);
+  const lng = parseOptionalCoord(b.lng, -180, 180);
+  if (lat === null || lng === null) {
     return json({ error: 'Valid GPS coordinates are required.' }, 400, request, env);
   }
 
@@ -3676,36 +3728,60 @@ async function handleCreateReview(request, env) {
   }
   const comment = String(b.comment || '').trim().slice(0, 500);
 
-  const [cOrd, existingRev] = await Promise.all([
-    fsGet(env, `customerOrders/${orderId}`),
-    fsGet(env, `reviews/rev_${orderId}`)
-  ]);
-  if (!cOrd) return json({ error: 'Order not found.' }, 404, request, env);
-  if (cOrd.customerUid !== uid) return json({ error: 'Forbidden.' }, 403, request, env);
-  if (cOrd.orderStatus !== 'DELIVERED') {
-    return json({ error: 'You can rate an order only after delivery is completed.' }, 400, request, env);
+  const transaction = await fsBeginTransaction(env);
+  try {
+    const [cOrd, existingRev] = await Promise.all([
+      fsGet(env, `customerOrders/${orderId}`, transaction),
+      fsGet(env, `reviews/rev_${orderId}`, transaction)
+    ]);
+    if (!cOrd) {
+      await fsRollback(env, transaction);
+      return json({ error: 'Order not found.' }, 404, request, env);
+    }
+    if (cOrd.customerUid !== uid) {
+      await fsRollback(env, transaction);
+      return json({ error: 'Forbidden.' }, 403, request, env);
+    }
+    if (cOrd.orderStatus !== 'DELIVERED') {
+      await fsRollback(env, transaction);
+      return json({ error: 'You can rate an order only after delivery is completed.' }, 400, request, env);
+    }
+    if (existingRev) {
+      await fsRollback(env, transaction);
+      return json({ error: 'You have already rated this order.' }, 409, request, env);
+    }
+
+    const restRaw = cOrd.restaurantId ? await fsGetRaw(env, `restaurants/${cOrd.restaurantId}`, transaction) : null;
+    const rest = docToObj(restRaw);
+    const reviewId = `rev_${orderId}`;
+    const nowIso = new Date().toISOString();
+    const customerName = String(b.customerName || claims.name || (claims.email ? claims.email.split('@')[0] : 'Customer')).trim().slice(0, 60);
+    const revDoc = {
+      reviewId, orderId, customerUid: uid, customerName,
+      restaurantId: cOrd.restaurantId, rating, comment, createdAt: nowIso
+    };
+
+    const writes = [makeUpdateWrite(env, `reviews/${reviewId}`, revDoc, { exists: false })];
+    if (restRaw && rest) {
+      const prevCount = Math.max(0, Number(rest.ratingCount || 0));
+      const prevAvg = Number(rest.ratingAvg || 4.5);
+      const nextCount = prevCount + 1;
+      const nextAvg = Number((((prevAvg * prevCount) + rating) / nextCount).toFixed(2));
+      writes.push(makePatchWrite(
+        env,
+        `restaurants/${cOrd.restaurantId}`,
+        { ratingAvg: nextAvg, ratingCount: nextCount, updatedAt: nowIso },
+        { updateTime: restRaw.updateTime }
+      ));
+    }
+
+    await fsBatchWrite(env, writes, transaction);
+    return json({ ok: true, reviewId }, 201, request, env);
+  } catch (err) {
+    await fsRollback(env, transaction);
+    if (err.status === 409) return json({ error: 'Review conflict or already submitted. Please refresh.' }, 409, request, env);
+    throw err;
   }
-  if (existingRev) return json({ error: 'You have already rated this order.' }, 409, request, env);
-
-  const rest = await fsGet(env, `restaurants/${cOrd.restaurantId}`);
-  const reviewId = `rev_${orderId}`;
-  const customerName = String(b.customerName || claims.name || (claims.email ? claims.email.split('@')[0] : 'Customer')).trim().slice(0, 60);
-  const revDoc = {
-    reviewId, orderId, customerUid: uid, customerName,
-    restaurantId: cOrd.restaurantId, rating, comment, createdAt: new Date().toISOString()
-  };
-
-  const writes = [makeUpdateWrite(env, `reviews/${reviewId}`, revDoc, { exists: false })];
-  if (rest) {
-    const prevCount = Math.max(0, Number(rest.ratingCount || 0));
-    const prevAvg = Number(rest.ratingAvg || 4.5);
-    const nextCount = prevCount + 1;
-    const nextAvg = Number((((prevAvg * prevCount) + rating) / nextCount).toFixed(2));
-    writes.push(makePatchWrite(env, `restaurants/${cOrd.restaurantId}`, { ratingAvg: nextAvg, ratingCount: nextCount, updatedAt: new Date().toISOString() }));
-  }
-
-  await fsBatchWrite(env, writes);
-  return json({ ok: true, reviewId }, 201, request, env);
 }
 
 
@@ -3980,7 +4056,7 @@ export default {
         if (request.method === 'GET' && url.pathname === '/api/health') {
           return json({
             ok: true,
-            version: '4.1.3',
+            version: '4.1.5',
             razorpayEnabled: isOnlinePaymentEnabled(env),
             fcmEnabled: isFcmVapidConfigured(env)
           }, 200, request, env);

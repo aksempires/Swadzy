@@ -88,6 +88,14 @@ export function renderStaffLoginCard(container, title, subtitle, onSuccess, mism
 }
 
 export async function staffLogout(onDone) {
+  // AUDIT-07 FIX: Always unregister stored FCM token before Firebase signOut so shared devices don't keep getting prior user's pushes
+  try {
+    const token = typeof localStorage !== 'undefined' ? localStorage.getItem('swadzy_fcm_token_v1') : null;
+    if (token) {
+      await workerApi('/api/push/unregister', { token }).catch(() => {});
+      localStorage.removeItem('swadzy_fcm_token_v1');
+    }
+  } catch (_) {}
   const fb = await getFirebaseServices();
   if (fb) await fb.authMod.signOut(fb.auth);
   if (onDone) onDone();

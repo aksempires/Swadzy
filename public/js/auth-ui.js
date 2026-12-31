@@ -46,6 +46,19 @@ export async function signOutUser(onDone) {
   try {
     if (isFirebaseConfigured()) {
       const fb = await getFirebaseServices();
+      // AUDIT-07 FIX: Unregister stored FCM device token before signing out
+      try {
+        const storedTok = typeof localStorage !== 'undefined' ? localStorage.getItem('swadzy_fcm_token_v1') : null;
+        if (storedTok && fb?.auth?.currentUser) {
+          const idToken = await fb.auth.currentUser.getIdToken();
+          await fetch('/api/push/unregister', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${idToken}` },
+            body: JSON.stringify({ token: storedTok })
+          }).catch(() => {});
+          localStorage.removeItem('swadzy_fcm_token_v1');
+        }
+      } catch (_) {}
       await fb.authMod.signOut(fb.auth);
     } else {
       sessionStorage.removeItem(KEY);
