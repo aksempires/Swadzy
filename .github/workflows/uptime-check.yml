@@ -2,7 +2,7 @@ name: Website Uptime Check
 
 on:
   schedule:
-    - cron: '*/15 * * * *'
+    - cron: '*/2 * * * *'
   workflow_dispatch:
 
 jobs:
@@ -11,7 +11,7 @@ jobs:
     steps:
       - name: Check Swadzy Live Status
         run: |
-          STATUS=$(curl -sL --max-time 15 -o /dev/null -w "%{http_code}" https://swadzy.empiresaks.workers.dev)
+          STATUS=$(curl -sL --max-time 2 -o /dev/null -w "%{http_code}" https://swadzy.empiresaks.workers.dev)
           echo "HTTP Status: $STATUS"
           if [ "$STATUS" -ne 200 ]; then
             echo "Website down! Status code: $STATUS"
