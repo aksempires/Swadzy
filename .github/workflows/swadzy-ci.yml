@@ -1,0 +1,74 @@
+name: Swadzy Automated Tests & Checks
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  verify:
+    name: Syntax, Security & Full Test Suite
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: 1. Syntax Check (all JS & MJS files)
+        run: npm run test:syntax
+
+      - name: 2. Validate JSON & PWA Manifests
+        run: |
+          node -e '
+            const fs = require("fs");
+            const files = [
+              "package.json",
+              "firestore.indexes.json",
+              "public/manifest.webmanifest",
+              "public/manifest-restaurant.webmanifest",
+              "public/manifest-kitchen.webmanifest",
+              "public/manifest-rider.webmanifest"
+            ];
+            for (const f of files) {
+              if (fs.existsSync(f)) {
+                JSON.parse(fs.readFileSync(f, "utf8"));
+                console.log("[PASS] Valid JSON:", f);
+              }
+            }
+          '
+
+      - name: 3. Private Secret Leak Check
+        run: |
+          node -e '
+            const fs = require("fs");
+            const path = require("path");
+            const bad = [];
+            function scan(dir) {
+              for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+                if ([".git", "node_modules", ".wrangler", "tests"].includes(ent.name)) continue;
+                const full = path.join(dir, ent.name);
+                if (ent.isDirectory()) { scan(full); continue; }
+                if (ent.name === ".env.example" || /\.(png|jpg|jpeg|ico|webp|zip)$/i.test(ent.name)) continue;
+                const txt = fs.readFileSync(full, "utf8");
+                if (txt.includes("BEGIN PRIVATE KEY")) bad.push(full + " (private_key)");
+                if (/pbkdf2_sha256\$\d+\$[A-Za-z0-9+/=]{12,}\$[A-Za-z0-9+/=]{20,}/.test(txt)) bad.push(full + " (password_hash)");
+                if (/rzp_live_[A-Za-z0-9]{10,}/.test(txt)) bad.push(full + " (razorpay_live_key)");
+              }
+            }
+            scan(".");
+            if (bad.length) {
+              console.error("[FAIL] Secret detected in:", bad);
+              process.exit(1);
+            }
+            console.log("[PASS] 0 private secrets found.");
+          '
+
+      - name: 4. Run Full Automated Test Suite (with Hang Protection)
+        run: timeout 120s npm test
