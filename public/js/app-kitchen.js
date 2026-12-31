@@ -3,7 +3,7 @@ import { getVerifiedStaffSession, renderStaffLoginCard, workerApi, staffLogout }
 import { escapeHtml, formatTimeAgo, showToast, playOrderAlertTone, registerServiceWorker } from './ui-utils.js';
 import { triggerLocalBrowserNotification } from './notifications.js';
 
-registerServiceWorker();
+registerServiceWorker('/Kitchen/sw.js', '/Kitchen');
 
 let session = null;
 let orders = [];
@@ -36,7 +36,7 @@ function render(mismatchInfo = null) {
     if (hdr) hdr.innerHTML = '';
     renderStaffLoginCard(
       root,
-      'Kitchen KDS — Restaurant or Kitchen Staff Login',
+      'Swadzy Dining Partner Login',
       'Sign in with your restaurant owner or kitchen staff account.',
       (newSess) => {
         if (!['restaurant', 'kitchen'].includes(newSess.role)) {
@@ -52,7 +52,7 @@ function render(mismatchInfo = null) {
   }
   if (hdr) {
     hdr.innerHTML = `
-      ${session.role === 'restaurant' ? '<a class="btn btn-sm btn-secondary" href="/restaurant.html">&larr; Panel</a>' : ''}
+      ${session.role === 'restaurant' ? '<a class="btn btn-sm btn-secondary" href="/Restaurant">&larr; Restaurant</a>' : ''}
       <button class="btn btn-sm btn-outline" id="btn-kds-logout">Logout</button>`;
     hdr.querySelector('#btn-kds-logout').addEventListener('click', () => {
       if (unsub) { unsub(); unsub = null; }
@@ -77,7 +77,7 @@ function render(mismatchInfo = null) {
   root.innerHTML = `
     ${listenError ? `<div class="card" style="background:var(--danger-bg);color:var(--danger);margin-bottom:14px">${escapeHtml(listenError)}</div>` : ''}
     <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:16px;flex-wrap:wrap;gap:10px">
-      <h2 style="margin:0;color:#FFF">Kitchen Display System V4.0</h2>
+      <h2 style="margin:0;color:#FFF">Swadzy Dining Partner</h2>
       <div style="display:flex;gap:8px;align-items:center">
         <button class="chip ${kdsView === 'active' ? 'active' : ''}" data-kv="active">Active Queue (${active.length})</button>
         <button class="chip ${kdsView === 'completed' ? 'active' : ''}" data-kv="completed">Completed (${completed.length})</button>

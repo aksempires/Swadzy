@@ -1,0 +1,26 @@
+{
+  "id": "/kitchen-app",
+  "name": "Swadzy Dining Partner",
+  "short_name": "Swadzy Dining",
+  "description": "Live Kitchen Display System (KDS) for Swadzy dining and kitchen partners.",
+  "start_url": "/Kitchen",
+  "scope": "/Kitchen",
+  "display": "standalone",
+  "orientation": "any",
+  "theme_color": "#180707",
+  "background_color": "#180707",
+  "icons": [
+    {
+      "src": "/assets/logo/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "/assets/logo/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ]
+}

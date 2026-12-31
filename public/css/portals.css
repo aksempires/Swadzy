@@ -144,3 +144,324 @@ body.customer-page.staff-mode .portal-switcher { display: flex; }
 .dish-price-stack { display: flex; flex-direction: column; line-height: 1.2; }
 .dish-price-stack strong { font-size: 1rem; color: var(--brand-burgundy); }
 .dish-customizable-note { font-size: 0.72rem; color: var(--text-secondary); }
+
+
+/* ==================== V4.0.3 LIVE ORDER TRACKING, 4-STAGE GREEN TIMELINE & FREE MAPS ==================== */
+.track-order-card {
+  background: var(--bg-surface);
+  border: 1.5px solid var(--border-color);
+  border-radius: var(--radius-lg);
+  padding: 18px;
+  margin-bottom: 16px;
+  box-shadow: var(--shadow-sm);
+  overflow: hidden;
+}
+.track-order-card.is-live {
+  border-color: var(--brand-orange);
+  box-shadow: var(--shadow-md);
+}
+.track-header-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.track-order-title {
+  margin: 0;
+  font-size: 1.08rem;
+  font-weight: 800;
+  color: var(--brand-burgundy);
+  line-height: 1.25;
+}
+.track-order-meta {
+  font-size: 0.84rem;
+  color: var(--text-secondary);
+  margin-top: 3px;
+  font-weight: 600;
+}
+.track-status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 12px;
+  border-radius: var(--radius-pill);
+  font-size: 0.8rem;
+  font-weight: 700;
+  margin-top: 10px;
+  background: var(--warning-bg);
+  color: #8A4F00;
+}
+.track-status-pill.is-delivered {
+  background: var(--success-bg);
+  color: var(--success);
+}
+.track-status-pill.is-error {
+  background: var(--danger-bg);
+  color: var(--danger);
+}
+.track-status-pill.is-onway {
+  background: var(--info-bg);
+  color: var(--info);
+}
+
+/* 4-Stage Horizontal Progress Stepper — Green completed nodes & green connecting lines */
+.progress-stepper {
+  position: relative;
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 4px;
+  margin: 18px 0 14px;
+  padding: 0 2px;
+  width: 100%;
+  box-sizing: border-box;
+}
+.progress-stepper-line {
+  position: absolute;
+  top: 17px;
+  left: 12.5%;
+  right: 12.5%;
+  height: 4px;
+  background: #E2DBD5;
+  border-radius: 999px;
+  z-index: 0;
+}
+.progress-stepper-line-fill {
+  height: 100%;
+  background: var(--success);
+  border-radius: 999px;
+  transition: width 0.35s ease;
+}
+.progress-stage {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  min-width: 0;
+}
+.progress-node {
+  width: 34px;
+  height: 34px;
+  border-radius: 50%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 0.85rem;
+  font-weight: 800;
+  background: #EAE4DE;
+  color: #7D6B66;
+  border: 2.5px solid #EAE4DE;
+  transition: all 0.25s ease;
+}
+.progress-stage.completed .progress-node {
+  background: var(--success);
+  border-color: var(--success);
+  color: #FFFFFF;
+}
+.progress-stage.active .progress-node {
+  background: var(--brand-orange);
+  border-color: var(--brand-orange);
+  color: #FFFFFF;
+  box-shadow: 0 0 0 5px rgba(242, 82, 34, 0.2);
+}
+.progress-stage.completed.active .progress-node {
+  background: var(--success);
+  border-color: var(--success);
+  color: #FFFFFF;
+  box-shadow: 0 0 0 5px rgba(31, 138, 76, 0.22);
+}
+.progress-label {
+  margin-top: 7px;
+  font-size: 0.74rem;
+  font-weight: 600;
+  color: var(--text-muted);
+  line-height: 1.2;
+  word-break: break-word;
+}
+.progress-stage.completed .progress-label {
+  color: var(--success);
+  font-weight: 700;
+}
+.progress-stage.active .progress-label {
+  color: var(--brand-burgundy);
+  font-weight: 800;
+}
+
+.track-terminal-banner {
+  background: var(--danger-bg);
+  border: 1.5px solid rgba(211, 47, 47, 0.28);
+  color: var(--danger);
+  border-radius: var(--radius-md);
+  padding: 12px 14px;
+  margin: 14px 0;
+  font-size: 0.86rem;
+  font-weight: 600;
+}
+
+.track-time-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  background: var(--bg-muted);
+  border-radius: var(--radius-sm);
+  padding: 9px 12px;
+  font-size: 0.82rem;
+  color: var(--text-secondary);
+  margin-bottom: 12px;
+}
+
+/* Delivery Verification PIN Box */
+.pin-verify-card {
+  background: #FFF9F2;
+  border: 1.5px dashed var(--brand-orange);
+  border-radius: var(--radius-md);
+  padding: 14px 12px;
+  text-align: center;
+  margin: 12px 0;
+}
+.pin-verify-title {
+  font-size: 0.76rem;
+  font-weight: 800;
+  letter-spacing: 0.06em;
+  color: var(--brand-burgundy);
+  text-transform: uppercase;
+  margin-bottom: 10px;
+}
+.pin-digit-row {
+  display: flex;
+  justify-content: center;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+.pin-digit-box {
+  width: 44px;
+  height: 48px;
+  border-radius: 12px;
+  background: #FFFFFF;
+  border: 2px solid var(--brand-burgundy);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 1.35rem;
+  font-weight: 800;
+  color: var(--brand-burgundy);
+}
+.pin-verify-hint {
+  font-size: 0.78rem;
+  color: var(--text-secondary);
+  margin: 0;
+}
+
+/* Free Interactive Leaflet Map Panel */
+.live-map-panel {
+  border: 1.5px solid var(--border-color);
+  border-radius: var(--radius-md);
+  overflow: hidden;
+  background: #FFFFFF;
+  margin: 12px 0;
+}
+.live-map-stats {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 12px;
+  background: var(--bg-subtle);
+  border-bottom: 1px solid var(--border-color);
+  font-size: 0.84rem;
+}
+.live-map-canvas {
+  width: 100%;
+  height: 220px;
+  background: #F4EFEA;
+  z-index: 1;
+}
+@media (min-width: 768px) {
+  .live-map-canvas {
+    height: 260px;
+  }
+}
+.live-map-footer {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 12px;
+  font-size: 0.78rem;
+  color: var(--text-secondary);
+  background: #FFFFFF;
+  border-top: 1px solid var(--border-color);
+}
+.map-fallback-box {
+  height: 100%;
+  min-height: 120px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  padding: 16px;
+  color: var(--text-secondary);
+  font-size: 0.84rem;
+  font-weight: 600;
+}
+.swadzy-map-pin-wrap {
+  background: transparent;
+  border: none;
+}
+.swadzy-map-pin {
+  width: 34px;
+  height: 34px;
+  border-radius: 50% 50% 50% 0;
+  transform: rotate(-45deg);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: 2.5px solid #FFFFFF;
+  box-shadow: 0 3px 10px rgba(0, 0, 0, 0.28);
+}
+.swadzy-map-pin span {
+  transform: rotate(45deg);
+  font-size: 0.95rem;
+  line-height: 1;
+}
+
+.track-actions-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  margin-top: 12px;
+}
+.track-cancel-note {
+  font-size: 0.78rem;
+  color: var(--text-secondary);
+  margin-top: 6px;
+}
+.track-live-dot {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.76rem;
+  font-weight: 700;
+  color: var(--success);
+  margin-top: 10px;
+}
+.track-live-dot::before {
+  content: '';
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--success);
+  display: inline-block;
+}
+.contact-disclosure-note {
+  font-size: 0.74rem;
+  color: var(--text-muted);
+  margin-top: 4px;
+}

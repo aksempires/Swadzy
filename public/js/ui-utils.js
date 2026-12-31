@@ -97,8 +97,25 @@ export function exportRowsToCsv(filename, headers, rows) {
   URL.revokeObjectURL(url);
 }
 
-export function registerServiceWorker() {
+export function formatClockTime(isoOrMs) {
+  if (!isoOrMs) return '';
+  const ms = typeof isoOrMs === 'number' ? isoOrMs : Date.parse(isoOrMs);
+  if (Number.isNaN(ms)) return '';
+  try {
+    return new Date(ms).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+  } catch (_) {
+    return '';
+  }
+}
+
+export function registerServiceWorker(swUrl = '/sw.js', scope = '/') {
   if ('serviceWorker' in navigator) {
-    navigator.serviceWorker.register('/sw.js').catch(() => {});
+    const opts = scope ? { scope } : undefined;
+    navigator.serviceWorker.register(swUrl, opts).catch(() => {
+      // Fallback safely when opened via legacy .html route outside partner directory scope
+      if (swUrl !== '/sw.js') {
+        navigator.serviceWorker.register(swUrl).catch(() => {});
+      }
+    });
   }
 }

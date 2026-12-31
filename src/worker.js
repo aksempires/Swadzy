@@ -587,14 +587,43 @@ async function requireAuth(request, env, allowedRoles = []) {
   return { uid, role, claims };
 }
 
-function buildRiderJobDoc(orderId, { rOrd, cOrd, aOrd, nowIso, assignedRiderUid = null, estimatedRiderPayPaise = 2500 }) {
+export function normalizeOrderPhone(rawPhone) {
+  const raw = String(rawPhone || '').trim();
+  if (!raw) return { valid: false, display: '', telHref: '' };
+  const hasPlus = raw.startsWith('+');
+  const digits = raw.replace(/[^0-9]/g, '');
+  if (digits.length < 7 || digits.length > 15) {
+    return { valid: false, display: '', telHref: '' };
+  }
+  const normalized = hasPlus ? `+${digits}` : (digits.length === 10 ? `+91${digits}` : digits);
+  return { valid: true, display: raw.slice(0, 20), telHref: `tel:${normalized}` };
+}
+
+export function isValidGpsCoord(lat, lng) {
+  const la = Number(lat);
+  const ln = Number(lng);
+  if (!Number.isFinite(la) || !Number.isFinite(ln)) return false;
+  if (la < -90 || la > 90 || ln < -180 || ln > 180) return false;
+  if (Math.abs(la) < 0.0001 && Math.abs(ln) < 0.0001) return false;
+  return true;
+}
+
+function buildRiderJobDoc(orderId, { rOrd, cOrd, aOrd, rest = null, nowIso, assignedRiderUid = null, estimatedRiderPayPaise = 2500 }) {
   const src = cOrd || rOrd || aOrd || {};
   const paymentMethod = cOrd?.paymentMethod || 'COD';
   const totalPaise = Number(cOrd?.totalPaise ?? aOrd?.totalPaise ?? rOrd?.baseSubtotalPaise ?? 0);
+  const restLat = Number.isFinite(Number(rest?.lat)) ? Number(rest.lat) : (Number.isFinite(Number(cOrd?.restaurantLat)) ? Number(cOrd.restaurantLat) : null);
+  const restLng = Number.isFinite(Number(rest?.lng)) ? Number(rest.lng) : (Number.isFinite(Number(cOrd?.restaurantLng)) ? Number(cOrd.restaurantLng) : null);
+  // SECURITY: Customer mobile number is NEVER stored on riderJobs because unassigned jobs are readable by eligible riders.
+  // Assigned riders retrieve customer contact strictly via POST /api/orders/contact after active assignment verification.
   return {
     orderId,
     restaurantId: rOrd?.restaurantId || cOrd?.restaurantId || aOrd?.restaurantId || '',
     restaurantName: rOrd?.restaurantName || cOrd?.restaurantName || aOrd?.restaurantName || 'Restaurant',
+    restaurantAddress: rest?.address || cOrd?.restaurantAddress || '',
+    restaurantLat: restLat,
+    restaurantLng: restLng,
+    customerName: cOrd?.customerName || '',
     deliveryAddressSnapshot: cOrd?.deliveryAddressSnapshot || { line1: 'Customer address pending' },
     customerInstructions: cOrd?.customerInstructions || rOrd?.customerInstructions || '',
     amountToCollectPaise: paymentMethod === 'COD' ? totalPaise : 0,
@@ -1348,7 +1377,7 @@ async function handleAdminAssignRider(request, env) {
 
   const writes = [
     makeUpdateWrite(env, `riderJobs/${orderId}`, nextJob),
-    ...(cOrd ? [makePatchWrite(env, `customerOrders/${orderId}`, { orderStatus: 'RIDER_ASSIGNED', assignedRiderUid: riderUid, updatedAt: nowIso })] : []),
+    ...(cOrd ? [makePatchWrite(env, `customerOrders/${orderId}`, { orderStatus: 'RIDER_ASSIGNED', assignedRiderUid: riderUid, assignedRiderName: rider.name || 'Delivery Partner', updatedAt: nowIso })] : []),
     ...(rOrd ? [makePatchWrite(env, `restaurantOrders/${orderId}`, { orderStatus: 'RIDER_ASSIGNED', updatedAt: nowIso })] : []),
     ...(aOrd ? [makePatchWrite(env, `adminOrders/${orderId}`, { orderStatus: 'RIDER_ASSIGNED', assignedRiderUid: riderUid, updatedAt: nowIso })] : []),
     makeNotificationWrite(env, { targetUid: riderUid, targetRole: 'rider', title: 'New Delivery Assigned', body: `Admin assigned Order #${orderId} to you.`, orderId, type: 'assignment' }),
@@ -2105,6 +2134,11 @@ async function handleOrderCreate(request, env) {
   const otpExpiresAtMs = nowMs + OTP_TTL_MS;
   const instructions = String(b.customerInstructions || '').trim().slice(0, 300);
 
+  const rawCustomerPhone = String(b.customerPhone || custProfile?.phone || '').trim();
+  const parsedPhone = normalizeOrderPhone(rawCustomerPhone);
+  const customerPhone = parsedPhone.valid ? parsedPhone.display : '';
+  const customerName = String(b.customerName || custProfile?.displayName || claims.name || (claims.email ? claims.email.split('@')[0] : 'Customer')).trim().slice(0, 80);
+
   const initialPayStatus = pricing.totalPaise === 0
     ? 'PAID'
     : (paymentMethod === 'RAZORPAY' ? 'PENDING_PAYMENT' : 'COD_PENDING');
@@ -2112,7 +2146,11 @@ async function handleOrderCreate(request, env) {
 
   const writes = [
     makeUpdateWrite(env, `customerOrders/${orderId}`, {
-      orderId, customerUid: uid, restaurantId, restaurantName: rest.name,
+      orderId, customerUid: uid, customerName, customerPhone,
+      restaurantId, restaurantName: rest.name,
+      restaurantAddress: String(rest.address || '').slice(0, 200),
+      restaurantLat: Number.isFinite(Number(rest.lat)) ? Number(rest.lat) : null,
+      restaurantLng: Number.isFinite(Number(rest.lng)) ? Number(rest.lng) : null,
       itemSnapshots: pricing.custItems,
       subtotalPaise: pricing.subtotalPaise, discountPaise: pricing.discountPaise, couponCode: pricing.appliedCoupon,
       distanceKm: pricing.distanceKm, deliveryFeePaise: pricing.deliveryFeePaise,
@@ -2136,7 +2174,7 @@ async function handleOrderCreate(request, env) {
       createdAt: nowIso, updatedAt: nowIso
     }, { exists: false }),
     makeUpdateWrite(env, `adminOrders/${orderId}`, {
-      orderId, customerUid: uid, restaurantId, restaurantName: rest.name,
+      orderId, customerUid: uid, customerName, customerPhone, restaurantId, restaurantName: rest.name,
       items: pricing.adminItems, baseSubtotalPaise: pricing.baseSubtotalPaise,
       sellingSubtotalPaise: pricing.subtotalPaise, discountPaise: pricing.discountPaise,
       couponCode: pricing.appliedCoupon, distanceKm: pricing.distanceKm,
@@ -2186,6 +2224,7 @@ async function handleOrderCreate(request, env) {
   const nextProfile = {
     ...(custProfile || { uid, email: claims.email || '', displayName: claims.name || '', savedAddresses: [], favorites: [] }),
     uid,
+    ...(customerPhone && !custProfile?.phone ? { phone: customerPhone } : {}),
     orderCount: Number(custProfile?.orderCount || 0) + 1,
     walletBalancePaise: Math.max(0, Number(custProfile?.walletBalancePaise || 0) - pricing.walletUsedPaise),
     updatedAt: nowIso
@@ -2247,12 +2286,13 @@ async function handleOrderStatus(request, env) {
 
   let autoRider = null;
   let platformSettings = null;
+  let pickupRest = null;
   if (nextStatus === 'READY_FOR_PICKUP') {
     platformSettings = await fsGet(env, 'platformSettings/public');
+    const preROrd = await fsGet(env, `restaurantOrders/${orderId}`);
+    pickupRest = preROrd?.restaurantId ? await fsGet(env, `restaurants/${preROrd.restaurantId}`) : null;
     if (platformSettings?.autoAssignRider === true) {
-      const preROrd = await fsGet(env, `restaurantOrders/${orderId}`);
-      const rest = preROrd?.restaurantId ? await fsGet(env, `restaurants/${preROrd.restaurantId}`) : null;
-      autoRider = await findAutoAssignRider(env, rest);
+      autoRider = await findAutoAssignRider(env, pickupRest);
     }
   }
 
@@ -2292,7 +2332,7 @@ async function handleOrderStatus(request, env) {
     if (cOrd) {
       const cPatch = { orderStatus: effectiveStatus, updatedAt: nowIso };
       if (prepMins !== null) cPatch.preparationEstimateMins = prepMins;
-      if (assignedRiderUid) cPatch.assignedRiderUid = assignedRiderUid;
+      if (assignedRiderUid) { cPatch.assignedRiderUid = assignedRiderUid; cPatch.assignedRiderName = autoRider?.name || 'Delivery Partner'; }
       if (shouldRefundWallet) cPatch.walletRefunded = true;
       writes.push(makePatchWrite(env, `customerOrders/${orderId}`, cPatch));
     }
@@ -2315,7 +2355,7 @@ async function handleOrderStatus(request, env) {
       }));
     }
     if (nextStatus === 'READY_FOR_PICKUP') {
-      writes.push(makeUpdateWrite(env, `riderJobs/${orderId}`, buildRiderJobDoc(orderId, { rOrd, cOrd, aOrd, nowIso, assignedRiderUid })));
+      writes.push(makeUpdateWrite(env, `riderJobs/${orderId}`, buildRiderJobDoc(orderId, { rOrd, cOrd, aOrd, rest: pickupRest, nowIso, assignedRiderUid })));
     }
     if (cOrd?.customerUid) {
       writes.push(makeNotificationWrite(env, {
@@ -2522,7 +2562,7 @@ async function handleRiderClaim(request, env) {
       update: { name: jobDoc.name, fields: toFsFields(updatedJob) },
       currentDocument: { updateTime: jobDoc.updateTime }
     }];
-    if (cOrd) writes.push(makePatchWrite(env, `customerOrders/${orderId}`, { orderStatus: 'RIDER_ASSIGNED', assignedRiderUid: uid, updatedAt: nowIso }));
+    if (cOrd) writes.push(makePatchWrite(env, `customerOrders/${orderId}`, { orderStatus: 'RIDER_ASSIGNED', assignedRiderUid: uid, assignedRiderName: riderProf?.name || 'Delivery Partner', updatedAt: nowIso }));
     if (rOrd) writes.push(makePatchWrite(env, `restaurantOrders/${orderId}`, { orderStatus: 'RIDER_ASSIGNED', updatedAt: nowIso }));
     if (aOrd) writes.push(makePatchWrite(env, `adminOrders/${orderId}`, { orderStatus: 'RIDER_ASSIGNED', assignedRiderUid: uid, updatedAt: nowIso }));
     if (cOrd?.customerUid) {
@@ -2577,9 +2617,10 @@ async function handleRiderReject(request, env) {
 
     const writes = [makePatchWrite(env, `riderJobs/${orderId}`, patch, { updateTime: jobDoc.updateTime })];
     if (isReleasing) {
-      if (cOrd) writes.push(makePatchWrite(env, `customerOrders/${orderId}`, { orderStatus: 'READY_FOR_PICKUP', assignedRiderUid: null, updatedAt: nowIso }));
+      if (cOrd) writes.push(makePatchWrite(env, `customerOrders/${orderId}`, { orderStatus: 'READY_FOR_PICKUP', assignedRiderUid: null, assignedRiderName: null, updatedAt: nowIso }));
       if (rOrd) writes.push(makePatchWrite(env, `restaurantOrders/${orderId}`, { orderStatus: 'READY_FOR_PICKUP', updatedAt: nowIso }));
       if (aOrd) writes.push(makePatchWrite(env, `adminOrders/${orderId}`, { orderStatus: 'READY_FOR_PICKUP', assignedRiderUid: null, updatedAt: nowIso }));
+      writes.push(makeDeleteWrite(env, `riderLocations/${orderId}`));
     }
     if (riderProf) {
       writes.push(makePatchWrite(env, `riderProfiles/${uid}`, { rejectedCount: Number(riderProf.rejectedCount || 0) + 1, updatedAt: nowIso }));
@@ -2775,31 +2816,203 @@ async function handleRiderLocation(request, env) {
   const { uid } = await requireAuth(request, env, ['rider']);
   const b = await readJsonBody(request);
   const orderId = assertValidDocId(b.orderId, 'orderId');
-  const lat = Number(b.lat);
-  const lng = Number(b.lng);
-  if (!Number.isFinite(lat) || !Number.isFinite(lng) || lat < -90 || lat > 90 || lng < -180 || lng > 180) {
-    return json({ error: 'Valid GPS coordinates are required.' }, 400, request, env);
+
+  // Allow explicit stop signal when rider disables tracking or ends shift
+  if (b.active === false) {
+    const job = await fsGet(env, `riderJobs/${orderId}`);
+    if (!job || job.assignedRiderUid !== uid) return json({ error: 'Job not assigned to you.' }, 403, request, env);
+    await fsBatchWrite(env, [makeDeleteWrite(env, `riderLocations/${orderId}`)]);
+    return json({ ok: true, stopped: true }, 200, request, env);
   }
 
-  const [job, cOrd] = await Promise.all([
+  const lat = Number(b.lat);
+  const lng = Number(b.lng);
+  if (!isValidGpsCoord(lat, lng)) {
+    return json({ error: 'Valid GPS coordinates are required.' }, 400, request, env);
+  }
+  const accuracyMeters = b.accuracyMeters !== undefined ? Math.round(Number(b.accuracyMeters)) : 15;
+  if (!Number.isFinite(accuracyMeters) || accuracyMeters < 0 || accuracyMeters > 5000) {
+    return json({ error: 'Invalid or excessively poor GPS accuracy.' }, 400, request, env);
+  }
+  const nowMs = Date.now();
+  if (b.clientTimestampMs !== undefined) {
+    const clientTs = Number(b.clientTimestampMs);
+    if (!Number.isFinite(clientTs) || Math.abs(nowMs - clientTs) > 300000) {
+      return json({ error: 'Stale or invalid GPS timestamp.' }, 400, request, env);
+    }
+  }
+
+  const [job, cOrd, riderProf, existingLoc] = await Promise.all([
     fsGet(env, `riderJobs/${orderId}`),
-    fsGet(env, `customerOrders/${orderId}`)
+    fsGet(env, `customerOrders/${orderId}`),
+    fsGet(env, `riderProfiles/${uid}`),
+    fsGet(env, `riderLocations/${orderId}`)
   ]);
+  if (riderProf && (riderProf.suspended === true || riderProf.approvalStatus !== 'approved')) {
+    return json({ error: 'Rider account is suspended or pending approval.' }, 403, request, env);
+  }
   if (!job || job.assignedRiderUid !== uid) return json({ error: 'Job not assigned to you.' }, 403, request, env);
-  if (!['RIDER_ASSIGNED', 'OUT_FOR_DELIVERY'].includes(job.orderStatus)) {
+  if (!['RIDER_ASSIGNED', 'PICKED_UP', 'OUT_FOR_DELIVERY'].includes(job.orderStatus)) {
     return json({ error: 'Location sharing is only active during assigned delivery.' }, 400, request, env);
   }
 
+  // Server-side write throttle: avoid excessive Firestore writes if called more than once every 4s
+  if (existingLoc && existingLoc.timestampMs && (nowMs - Number(existingLoc.timestampMs)) < 4000 && b.force !== true) {
+    return json({ ok: true, throttled: true, location: existingLoc }, 200, request, env);
+  }
+
+  const heading = Number.isFinite(Number(b.heading)) ? Math.round(Number(b.heading)) : null;
+  const speedKmh = Number.isFinite(Number(b.speedKmh)) ? Number(Number(b.speedKmh).toFixed(1)) : null;
+
+  // Overwrite single active tracking document (no unbounded location history stored)
   const doc = {
-    orderId, riderUid: uid, customerUid: cOrd?.customerUid || '',
-    lat, lng, accuracyMeters: Math.max(0, Math.round(Number(b.accuracyMeters || 15))),
-    active: b.active !== false, timestampMs: Date.now()
+    orderId,
+    riderUid: uid,
+    customerUid: cOrd?.customerUid || '',
+    orderStatus: job.orderStatus,
+    lat,
+    lng,
+    accuracyMeters,
+    ...(heading !== null ? { heading } : {}),
+    ...(speedKmh !== null ? { speedKmh } : {}),
+    active: true,
+    timestampMs: nowMs
   };
   await fsBatchWrite(env, [
     makeUpdateWrite(env, `riderLocations/${orderId}`, doc),
-    makePatchWrite(env, `riderProfiles/${uid}`, { lastLat: lat, lastLng: lng, updatedAt: new Date().toISOString() })
+    makePatchWrite(env, `riderProfiles/${uid}`, { lastLat: lat, lastLng: lng, lastGpsAtMs: nowMs, updatedAt: new Date(nowMs).toISOString() })
   ]);
   return json({ ok: true, location: doc }, 200, request, env);
+}
+
+/**
+ * Secure role- & active-order-verified contact lookup for Rider <-> Customer coordination.
+ * - Assigned rider can fetch customer phone ONLY while actively assigned to that order.
+ * - Unassigned riders are strictly rejected (403).
+ * - Customer can fetch assigned rider phone ONLY while order is actively assigned/out for delivery.
+ * - No masked calling relay is configured in this free deployment; direct tel: disclosure is returned transparently.
+ */
+async function handleOrderContact(request, env) {
+  const { uid, role } = await requireAuth(request, env, ['rider', 'customer', 'superadmin']);
+  const b = await readJsonBody(request);
+  const orderId = assertValidDocId(b.orderId, 'orderId');
+
+  const [cOrd, job] = await Promise.all([
+    fsGet(env, `customerOrders/${orderId}`),
+    fsGet(env, `riderJobs/${orderId}`)
+  ]);
+  if (!cOrd && !job) return json({ error: 'Order not found.' }, 404, request, env);
+
+  const activeOrderStatus = job?.orderStatus || cOrd?.orderStatus || '';
+  const activeDeliveryStates = ['RIDER_ASSIGNED', 'PICKED_UP', 'OUT_FOR_DELIVERY'];
+
+  if (role === 'rider') {
+    if (!job || job.assignedRiderUid !== uid) {
+      return json({ error: 'Forbidden: Customer contact is only accessible to the assigned rider.' }, 403, request, env);
+    }
+    if (!activeDeliveryStates.includes(activeOrderStatus)) {
+      return json({ error: 'Customer contact is only available during an active assigned delivery.' }, 403, request, env);
+    }
+    let rawPhone = cOrd?.customerPhone || '';
+    let custName = cOrd?.customerName || job.customerName || 'Customer';
+    if (!rawPhone && cOrd?.customerUid) {
+      const custProf = await fsGet(env, `customerProfiles/${cOrd.customerUid}`);
+      rawPhone = custProf?.phone || '';
+      if (!custName || custName === 'Customer') custName = custProf?.displayName || 'Customer';
+    }
+    const parsed = normalizeOrderPhone(rawPhone);
+    return json({
+      ok: true,
+      orderId,
+      targetRole: 'customer',
+      name: custName,
+      available: parsed.valid,
+      phone: parsed.valid ? parsed.display : null,
+      telHref: parsed.valid ? parsed.telHref : null,
+      masked: false,
+      privacyNotice: 'Direct call action dials the customer number directly for active delivery coordination only.'
+    }, 200, request, env);
+  }
+
+  if (role === 'customer') {
+    if (!cOrd || cOrd.customerUid !== uid) {
+      return json({ error: 'Forbidden: You can only view contact details for your own order.' }, 403, request, env);
+    }
+    const assignedRiderUid = cOrd.assignedRiderUid || job?.assignedRiderUid || null;
+    if (!assignedRiderUid || !activeDeliveryStates.includes(activeOrderStatus)) {
+      return json({ error: 'Rider contact is only available while an assigned rider is delivering your order.' }, 403, request, env);
+    }
+    const riderProf = await fsGet(env, `riderProfiles/${assignedRiderUid}`);
+    const parsed = normalizeOrderPhone(riderProf?.phone || '');
+    return json({
+      ok: true,
+      orderId,
+      targetRole: 'rider',
+      name: riderProf?.name || cOrd.assignedRiderName || 'Delivery Partner',
+      available: parsed.valid,
+      phone: parsed.valid ? parsed.display : null,
+      telHref: parsed.valid ? parsed.telHref : null,
+      masked: false,
+      privacyNotice: 'Direct call connects you with your assigned Swadzy Delivery Partner during active delivery.'
+    }, 200, request, env);
+  }
+
+  // Super Admin support lookup
+  const [custProf, riderProf] = await Promise.all([
+    cOrd?.customerUid ? fsGet(env, `customerProfiles/${cOrd.customerUid}`) : Promise.resolve(null),
+    (cOrd?.assignedRiderUid || job?.assignedRiderUid) ? fsGet(env, `riderProfiles/${cOrd?.assignedRiderUid || job?.assignedRiderUid}`) : Promise.resolve(null)
+  ]);
+  const cPhone = normalizeOrderPhone(cOrd?.customerPhone || custProf?.phone || '');
+  const rPhone = normalizeOrderPhone(riderProf?.phone || '');
+  return json({
+    ok: true,
+    orderId,
+    customer: { name: cOrd?.customerName || custProf?.displayName || 'Customer', available: cPhone.valid, phone: cPhone.valid ? cPhone.display : null, telHref: cPhone.valid ? cPhone.telHref : null },
+    rider: { name: riderProf?.name || 'Unassigned', available: rPhone.valid, phone: rPhone.valid ? rPhone.display : null, telHref: rPhone.valid ? rPhone.telHref : null }
+  }, 200, request, env);
+}
+
+/**
+ * Customer explicit opt-in delivery pin update for an active order.
+ * Only updates confirmed delivery coordinates when the customer explicitly consents.
+ */
+async function handleCustomerOrderLocation(request, env) {
+  const { uid } = await requireAuth(request, env, ['customer']);
+  const b = await readJsonBody(request);
+  const orderId = assertValidDocId(b.orderId, 'orderId');
+  if (b.consent !== true) {
+    return json({ error: 'Explicit customer location consent is required.' }, 400, request, env);
+  }
+  const lat = Number(b.lat);
+  const lng = Number(b.lng);
+  if (!isValidGpsCoord(lat, lng)) {
+    return json({ error: 'Valid GPS coordinates are required.' }, 400, request, env);
+  }
+  const [cOrd, job] = await Promise.all([
+    fsGet(env, `customerOrders/${orderId}`),
+    fsGet(env, `riderJobs/${orderId}`)
+  ]);
+  if (!cOrd) return json({ error: 'Order not found.' }, 404, request, env);
+  if (cOrd.customerUid !== uid) return json({ error: 'Forbidden.' }, 403, request, env);
+  if (TERMINAL_ORDER_STATES.includes(cOrd.orderStatus)) {
+    return json({ error: 'Cannot update delivery pin for a completed or cancelled order.' }, 400, request, env);
+  }
+
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  const updatedSnap = {
+    ...(cOrd.deliveryAddressSnapshot || { line1: 'Customer address' }),
+    lat,
+    lng,
+    locationConsent: true,
+    locationUpdatedAtMs: nowMs
+  };
+  const writes = [makePatchWrite(env, `customerOrders/${orderId}`, { deliveryAddressSnapshot: updatedSnap, updatedAt: nowIso })];
+  if (job) {
+    writes.push(makePatchWrite(env, `riderJobs/${orderId}`, { deliveryAddressSnapshot: updatedSnap, updatedAt: nowIso }));
+  }
+  await fsBatchWrite(env, writes);
+  return json({ ok: true, orderId, deliveryAddressSnapshot: updatedSnap }, 200, request, env);
 }
 
 async function handleCreateReview(request, env) {
@@ -2863,6 +3076,8 @@ export default {
         if (request.method === 'POST' && url.pathname === '/api/notifications/read') return await handleNotificationsRead(request, env);
         if (request.method === 'POST' && url.pathname === '/api/orders/create') return await handleOrderCreate(request, env);
         if (request.method === 'POST' && url.pathname === '/api/orders/cancel') return await handleOrderCancel(request, env);
+        if (request.method === 'POST' && url.pathname === '/api/orders/contact') return await handleOrderContact(request, env);
+        if (request.method === 'POST' && url.pathname === '/api/orders/customer-location') return await handleCustomerOrderLocation(request, env);
         if (request.method === 'POST' && url.pathname === '/api/reviews/create') return await handleCreateReview(request, env);
 
         // Payment gateway endpoints
@@ -2922,6 +3137,36 @@ export default {
         return json({ error: message }, status, request, env);
       }
     }
+    // Clean panel PWA routes (preserving existing .html URLs & zero-cost single workers.dev origin)
+    const cleanPath = url.pathname.replace(/\/+$/, '') || '/';
+    const panelRouteMap = {
+      '/restaurant': '/restaurant.html',
+      '/kitchen': '/kitchen.html',
+      '/rider': '/rider.html',
+      '/admin': '/admin.html'
+    };
+    const mappedHtml = panelRouteMap[cleanPath.toLowerCase()];
+    if (mappedHtml) {
+      const assetUrl = new URL(mappedHtml, url.origin);
+      return env.ASSETS.fetch(new Request(assetUrl.toString(), request));
+    }
+
+    // Serve panel service workers with explicit Service-Worker-Allowed scope & no-cache
+    const swScopeMap = {
+      '/sw.js': '/',
+      '/restaurant/sw.js': '/Restaurant',
+      '/kitchen/sw.js': '/Kitchen',
+      '/rider/sw.js': '/Rider'
+    };
+    const swAllowedScope = swScopeMap[url.pathname.toLowerCase()];
+    if (swAllowedScope) {
+      const res = await env.ASSETS.fetch(request);
+      const headers = new Headers(res.headers);
+      headers.set('Service-Worker-Allowed', swAllowedScope);
+      headers.set('Cache-Control', 'no-cache, no-store, must-revalidate');
+      return new Response(res.body, { status: res.status, statusText: res.statusText, headers });
+    }
+
     return env.ASSETS.fetch(request);
   }
 };

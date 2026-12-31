@@ -3,16 +3,17 @@
   "version": "4.0.3",
   "private": true,
   "type": "module",
-  "description": "Swadzy V4.0 \u2014 Premium Food Delivery Platform (Cloudflare Worker + Firebase PWA)",
+  "description": "Swadzy V4.0.3 \u2014 Food Delivery Platform (Cloudflare Worker + Firebase Multi-PWA + Free Live Maps)",
   "scripts": {
-    "test": "node tests/stage1.test.mjs && node tests/v4.test.mjs && node tests/v4.3.test.mjs",
+    "test": "node tests/stage1.test.mjs && node tests/v4.test.mjs && node tests/v4.3.test.mjs && node tests/v4.0.3-update.test.mjs",
     "test:stage1": "node tests/stage1.test.mjs",
     "test:v4": "node tests/v4.test.mjs",
-    "test:syntax": "node --check src/pricing.js && node --check src/razorpay.js && node --check src/worker.js && node --check public/sw.js && node --check scripts/hash-password.mjs && node --check tests/stage1.test.mjs && node --check tests/v4.test.mjs && node --check tests/v4.3.test.mjs && for f in public/js/*.js; do node --check \"$f\" || exit 1; done",
+    "test:syntax": "node --check src/pricing.js && node --check src/razorpay.js && node --check src/worker.js && node --check public/sw.js && node --check public/Restaurant/sw.js && node --check public/Kitchen/sw.js && node --check public/Rider/sw.js && node --check scripts/hash-password.mjs && node --check tests/stage1.test.mjs && node --check tests/v4.test.mjs && node --check tests/v4.3.test.mjs && node --check tests/v4.0.3-update.test.mjs && for f in public/js/*.js; do node --check \"$f\" || exit 1; done",
     "hash-password": "node scripts/hash-password.mjs",
     "dev": "npx wrangler dev --port 8787",
     "deploy": "npx wrangler deploy",
-    "test:v4.3": "node tests/v4.3.test.mjs"
+    "test:v4.3": "node tests/v4.3.test.mjs",
+    "test:v4.0.3": "node tests/v4.0.3-update.test.mjs"
   },
   "engines": {
     "node": ">=18.17.0"

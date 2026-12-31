@@ -1,13 +1,22 @@
 import { SwadzyAPI, calculateCouponDiscountPaise } from './api-service.js';
 import { workerApi } from './staff-auth.js';
 import { renderEnvBanner, openAuthModal, getCurrentDemoUser, subscribeAuthState, signOutUser } from './auth-ui.js';
-import { ORDER_STEPS, STATUS_LABELS, statusBadgeClass } from './state-machine.js';
-import { computeDistanceAndEta, requestBrowserGps, isLocationStale, haversineKm } from './geo-utils.js';
-import { escapeHtml, formatINR, formatTimeAgo, showToast, confirmDialog, registerServiceWorker } from './ui-utils.js';
+import {
+  CUSTOMER_TRACKING_STAGES,
+  STATUS_LABELS,
+  ACTIVE_RIDER_TRACKING_STATUSES,
+  mapOrderStatusToCustomerStage,
+  canCustomerCancelOrder,
+  getCancelDisabledReason,
+  statusBadgeClass
+} from './state-machine.js';
+import { computeDistanceAndEta, requestBrowserGps, isLocationStale, haversineKm, isValidCoords } from './geo-utils.js';
+import { renderOrUpdateTrackingMap, cleanupDetachedMaps } from './map-tracker.js';
+import { escapeHtml, formatINR, formatTimeAgo, formatClockTime, showToast, confirmDialog, registerServiceWorker } from './ui-utils.js';
 import { openNotificationsModal, triggerLocalBrowserNotification } from './notifications.js';
 import { resolveVariantFinalPricePaise, computeCustomerUnitPricePaise, getDishPriceRangePaise } from './pricing-utils.js';
 
-registerServiceWorker();
+registerServiceWorker('/sw.js', '/');
 renderEnvBanner();
 
 const CART_STORAGE_KEY = 'swadzy_v4_cart';
@@ -70,7 +79,7 @@ async function launchRazorpayCheckout(orderId, customer) {
       key: rzpData.keyId,
       amount: rzpData.amountPaise,
       currency: rzpData.currency || 'INR',
-      name: 'Swadzy – Food Delivery',
+      name: 'Swadzy',
       description: `Order #${orderId}`,
       order_id: rzpData.razorpayOrderId,
       prefill: { name: customer?.displayName || '', email: customer?.email || '' },
@@ -1048,6 +1057,11 @@ function renderCart(root) {
         </div>` : ''}
         <div class="form-group"><label>Delivery Address *</label><input class="input" name="line1" required minlength="3" value="${escapeHtml(deliveryAddress.line1)}" /></div>
         <div class="form-group"><label>Landmark</label><input class="input" name="landmark" value="${escapeHtml(deliveryAddress.landmark || '')}" /></div>
+        <div class="form-group">
+          <label>Mobile Number (for assigned delivery partner only)</label>
+          <input class="input" name="customerPhone" type="tel" inputmode="tel" maxlength="20" placeholder="e.g. 9876543210" value="${escapeHtml(appState.customerProfile?.phone || '')}" />
+          <span style="font-size:0.74rem;color:var(--text-secondary)">Shared securely only with the rider assigned to your active delivery.</span>
+        </div>
         <div class="form-group"><label>Cooking / Delivery Instructions</label><input class="input" name="instructions" maxlength="300" placeholder="e.g. Ring bell once, less spicy" /></div>
         <div class="form-group">
           <label style="display:flex;align-items:center;gap:8px;cursor:pointer">
@@ -1147,6 +1161,7 @@ function renderCart(root) {
         restaurantId: cart[0].restaurantId,
         items: cart.map((c) => ({ itemId: c.itemId, quantity: c.quantity, variantName: c.variantName, addOnNames: c.addOnNames })),
         deliveryAddress,
+        customerPhone: (f.customerPhone?.value || '').trim(),
         customerInstructions: f.instructions.value.trim(),
         couponCode: appliedCoupon?.code || null,
         useWallet,
@@ -1169,57 +1184,183 @@ function renderCart(root) {
   });
 }
 
+function renderProgressStepperHtml(orderStatus, cancellationReason = '') {
+  const mapped = mapOrderStatusToCustomerStage(orderStatus);
+  if (mapped.isTerminalError) {
+    return `
+      <div class="track-status-pill is-error" role="status">${escapeHtml(mapped.headline)}</div>
+      <div class="track-terminal-banner">
+        <strong>${escapeHtml(mapped.headline)}</strong>${cancellationReason ? ` — ${escapeHtml(cancellationReason)}` : ''}
+      </div>
+    `;
+  }
+
+  const fillPct = Math.round((mapped.greenSegments / 3) * 100);
+  const pillClass = mapped.isDelivered
+    ? 'is-delivered'
+    : (mapped.activeIndex === 2 ? 'is-onway' : '');
+
+  return `
+    <div class="track-status-pill ${pillClass}" role="status">${escapeHtml(mapped.headline)}</div>
+    <div class="progress-stepper" role="list" aria-label="Order progress">
+      <div class="progress-stepper-line" aria-hidden="true">
+        <div class="progress-stepper-line-fill" style="width:${fillPct}%"></div>
+      </div>
+      ${CUSTOMER_TRACKING_STAGES.map((st, idx) => {
+        const isCompleted = mapped.completedIndices.includes(idx);
+        const isActive = mapped.activeIndex === idx;
+        const cls = `${isCompleted ? 'completed' : ''} ${isActive ? 'active' : ''}`.trim();
+        const nodeText = isCompleted ? '&#10003;' : String(idx + 1);
+        return `
+          <div class="progress-stage ${cls}" role="listitem" aria-current="${isActive ? 'step' : 'false'}">
+            <div class="progress-node">${nodeText}</div>
+            <div class="progress-label">${escapeHtml(st.label)}</div>
+          </div>`;
+      }).join('')}
+    </div>
+  `;
+}
+
+function renderDeliveryPinCardHtml(deliveryOtp) {
+  const pinStr = String(deliveryOtp || '').trim();
+  if (!pinStr) return '';
+  const digits = pinStr.split('').slice(0, 6);
+  return `
+    <div class="pin-verify-card" aria-label="Delivery Verification PIN">
+      <div class="pin-verify-title">&#128272; Delivery Verification PIN</div>
+      <div class="pin-digit-row">
+        ${digits.map((d) => `<div class="pin-digit-box">${escapeHtml(d)}</div>`).join('')}
+      </div>
+      <p class="pin-verify-hint">Share this 4-digit PIN only with your delivery partner at doorstep.</p>
+    </div>
+  `;
+}
+
 async function renderOrders(root) {
   const seq = ++ordersRenderSeq;
   if (SwadzyAPI.isLive && (!currentUser || currentUser.isGuest || !currentUser.uid)) {
+    cleanupDetachedMaps();
     root.innerHTML = `<div class="empty-state"><h3>Sign In to View Your Orders</h3><p>Sign in to track live deliveries and order history.</p><button class="btn btn-primary" id="btn-ord-signin">Sign In / Create Account</button></div>`;
     root.querySelector('#btn-ord-signin').addEventListener('click', () => openAuthModal((u) => { currentUser = u; syncStaffPortalVisibility(); renderHeaderActions(); render(true); }));
     return;
   }
   const orders = (appState.orders || []).filter((o) => o.customerUid === currentUser.uid || !SwadzyAPI.isLive);
   if (!orders.length) {
+    cleanupDetachedMaps();
     root.innerHTML = `<div class="empty-state"><h3>No orders yet</h3><p>Place your first Swadzy order to track it live here.</p><button class="btn btn-primary" id="btn-go-h">Explore Food</button></div>`;
     root.querySelector('#btn-go-h').addEventListener('click', () => { activeTab = 'home'; syncNav(); render(true); });
     return;
   }
 
+  const mapQueue = [];
+
   const cards = await Promise.all(orders.map(async (o) => {
-    const loc = appState.riderLocations?.[o.orderId];
-    let trackingHtml = '';
-    if (loc && loc.active) {
-      const eta = await computeDistanceAndEta({ lat: loc.lat, lng: loc.lng }, o.deliveryAddressSnapshot);
-      const stale = isLocationStale(loc.timestampMs);
-      trackingHtml = `<div class="card" style="background:var(--info-bg);border-color:var(--info);margin:10px 0">
-        <strong>Live Rider Tracking:</strong> ${escapeHtml(eta.label)}<br/>
-        <span style="font-size:0.8rem">Updated ${formatTimeAgo(loc.timestampMs)} ${stale ? '(Location may be stale)' : '• Active'}</span>
-      </div>`;
+    const isTerminal = ['DELIVERED', 'CANCELLED', 'REJECTED', 'PAYMENT_FAILED'].includes(o.orderStatus);
+    const isTrackingStage = ACTIVE_RIDER_TRACKING_STATUSES.includes(o.orderStatus);
+    const loc = isTrackingStage ? appState.riderLocations?.[o.orderId] : null;
+    const hasRiderCoords = Boolean(loc && loc.active && isValidCoords(loc));
+    const destCoords = isValidCoords(o.deliveryAddressSnapshot)
+      ? { lat: Number(o.deliveryAddressSnapshot.lat), lng: Number(o.deliveryAddressSnapshot.lng) }
+      : null;
+
+    let mapSectionHtml = '';
+    if (isTrackingStage) {
+      let etaInfo = null;
+      if (hasRiderCoords && destCoords) {
+        etaInfo = await computeDistanceAndEta({ lat: Number(loc.lat), lng: Number(loc.lng) }, destCoords);
+      }
+      const stale = hasRiderCoords ? isLocationStale(loc.timestampMs) : false;
+      const mapId = `cust-track-map-${o.orderId}`;
+
+      if (hasRiderCoords || destCoords) {
+        mapQueue.push({
+          mapId,
+          riderCoords: hasRiderCoords ? { lat: Number(loc.lat), lng: Number(loc.lng) } : null,
+          destCoords,
+          routeCoords: etaInfo?.routeCoords || null,
+          riderLabel: o.assignedRiderName ? `${o.assignedRiderName} (Delivery Partner)` : 'Swadzy Delivery Partner',
+          destLabel: o.deliveryAddressSnapshot?.label || 'Your Delivery Location'
+        });
+      }
+
+      const distText = etaInfo
+        ? etaInfo.distanceLabel
+        : (!hasRiderCoords ? 'Location updating...' : 'Destination pin not saved');
+      const etaText = etaInfo ? etaInfo.etaLabel : 'ETA unavailable';
+      const freshnessText = hasRiderCoords
+        ? (stale
+          ? `Last updated ${formatTimeAgo(loc.timestampMs)} — GPS signal may be stale`
+          : `Updated ${formatTimeAgo(loc.timestampMs)} • Live`)
+        : 'Waiting for delivery partner GPS signal...';
+
+      mapSectionHtml = `
+        <div class="live-map-panel" aria-label="Live Delivery Partner Map">
+          <div class="live-map-stats">
+            <div>
+              <strong>${escapeHtml(o.assignedRiderName || 'Delivery Partner')}</strong>
+              <div style="font-size:0.78rem;color:var(--text-secondary)">${escapeHtml(distText)} &middot; <strong>${escapeHtml(etaText)}</strong></div>
+            </div>
+            <button type="button" class="btn btn-sm btn-secondary" data-call-rider="${escapeHtml(o.orderId)}" aria-label="Call assigned delivery partner">&#128222; Call Rider</button>
+          </div>
+          ${(hasRiderCoords || destCoords)
+            ? `<div id="${escapeHtml(mapId)}" class="live-map-canvas" role="region" aria-label="Live tracking map"></div>`
+            : `<div class="map-fallback-box">Live map will appear automatically once GPS location is available.</div>`}
+          <div class="live-map-footer">
+            <span>${escapeHtml(freshnessText)}</span>
+            ${!destCoords ? `<button type="button" class="btn btn-sm btn-outline" data-share-pin="${escapeHtml(o.orderId)}">Share My Pin</button>` : ''}
+          </div>
+        </div>`;
     }
-    const stepIdx = ORDER_STEPS.findIndex((s) => s.key === o.orderStatus);
+
+    const canCancel = canCustomerCancelOrder(o.orderStatus);
+    const cancelReason = getCancelDisabledReason(o.orderStatus);
+    const placedClock = formatClockTime(o.createdAt);
+    const showPin = !isTerminal && Boolean(o.deliveryOtp);
+
     return `
-      <div class="card" style="margin-bottom:14px">
-        <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px">
-          <div><strong>#${escapeHtml(o.orderId)}</strong> • ${escapeHtml(o.restaurantName)} <span style="font-size:0.78rem;color:var(--text-secondary)">(${formatTimeAgo(o.createdAt)})</span></div>
+      <article class="track-order-card ${!isTerminal ? 'is-live' : ''}" aria-label="Order ${escapeHtml(o.orderId)}">
+        <div class="track-header-row">
+          <div>
+            <h3 class="track-order-title">${!isTerminal ? 'Live Order' : 'Order'} #${escapeHtml(o.orderId)}</h3>
+            <div class="track-order-meta">
+              ${formatINR(o.totalPaise)} &middot; ${escapeHtml(o.paymentMethod || 'COD')} &middot; DELIVERY
+            </div>
+          </div>
           <span class="badge ${statusBadgeClass(o.orderStatus)}">${escapeHtml(STATUS_LABELS[o.orderStatus] || o.orderStatus)}</span>
         </div>
-        <div style="font-size:0.85rem;color:var(--text-secondary);margin:6px 0">
-          ${(o.itemSnapshots || []).map((i) => `${i.quantity}x ${escapeHtml(i.title)}${i.variantName ? ` (${escapeHtml(i.variantName)})` : ''}`).join(', ')} • <strong>${formatINR(o.totalPaise)}</strong> (${escapeHtml(o.paymentMethod)} / ${escapeHtml(o.paymentStatus)})
+
+        ${renderProgressStepperHtml(o.orderStatus, o.cancellationReason)}
+
+        <div class="track-time-strip">
+          <span>&#128337; Placed: <strong>${escapeHtml(placedClock || formatTimeAgo(o.createdAt))}</strong></span>
+          <span>${escapeHtml(o.restaurantName || 'Restaurant')}</span>
         </div>
-        ${o.delayNote ? `<div class="badge badge-warning" style="margin:4px 0">Kitchen Update: ${escapeHtml(o.delayNote)}</div>` : ''}
-        ${['RIDER_ASSIGNED','PICKED_UP','OUT_FOR_DELIVERY'].includes(o.orderStatus) ? `<div class="badge badge-warning" style="margin:6px 0">Customer Delivery OTP: <strong>${escapeHtml(o.deliveryOtp)}</strong> (Share only at doorstep)</div>` : ''}
-        ${trackingHtml}
-        <div class="timeline">
-          ${ORDER_STEPS.map((st, i) => `<div class="timeline-step ${i < stepIdx ? 'done' : i === stepIdx ? 'current' : ''}">${i <= stepIdx ? '&#10003;' : '&#9675;'} ${st.label}</div>`).join('')}
+
+        ${o.delayNote && !isTerminal ? `<div class="badge badge-warning" style="margin-bottom:10px">Update: ${escapeHtml(o.delayNote)}</div>` : ''}
+
+        ${mapSectionHtml}
+
+        ${showPin ? renderDeliveryPinCardHtml(o.deliveryOtp) : ''}
+
+        <div class="track-actions-row">
+          ${canCancel
+            ? `<button type="button" class="btn btn-sm btn-danger" data-cancel="${escapeHtml(o.orderId)}">&times; Cancel Order</button>`
+            : (!isTerminal ? `<button type="button" class="btn btn-sm btn-outline" disabled aria-disabled="true">&times; Cancel Unavailable</button>` : '')}
+          ${o.orderStatus === 'DELIVERED' ? `<button type="button" class="btn btn-sm btn-secondary" data-review="${escapeHtml(o.orderId)}">Rate Order</button>` : ''}
+          <button type="button" class="btn btn-sm btn-outline" data-reorder="${escapeHtml(o.orderId)}">&#8635; Reorder</button>
         </div>
-        <div style="display:flex;gap:8px;flex-wrap:wrap">
-          ${['PLACED','ACCEPTED','PAYMENT_PENDING'].includes(o.orderStatus) ? `<button class="btn btn-sm btn-danger" data-cancel="${escapeHtml(o.orderId)}">Cancel Order</button>` : ''}
-          ${o.orderStatus === 'DELIVERED' ? `<button class="btn btn-sm btn-secondary" data-review="${escapeHtml(o.orderId)}">Rate Order</button>` : ''}
-          <button class="btn btn-sm btn-outline" data-reorder="${escapeHtml(o.orderId)}">&#8635; Reorder</button>
-        </div>
-      </div>`;
+        ${!canCancel && !isTerminal && cancelReason ? `<div class="track-cancel-note">${escapeHtml(cancelReason)}</div>` : ''}
+        ${!isTerminal ? `<div class="track-live-dot">Live Auto-Updating</div>` : ''}
+      </article>`;
   }));
 
   if (seq !== ordersRenderSeq || activeTab !== 'orders') return;
   root.innerHTML = `<h2 style="margin-top:0">Your Orders &amp; Live Tracking</h2>${cards.join('')}`;
+  cleanupDetachedMaps();
+  for (const cfg of mapQueue) {
+    renderOrUpdateTrackingMap(cfg.mapId, cfg);
+  }
+
   root.querySelectorAll('[data-cancel]').forEach((b) => b.addEventListener('click', async () => {
     if (!(await confirmDialog('Cancel Order?', 'Are you sure you want to cancel this order?', 'Cancel Order'))) return;
     b.disabled = true;
@@ -1228,6 +1369,53 @@ async function renderOrders(root) {
       showToast('Order cancelled', 'info');
     } catch (err) { showToast(err.message, 'error'); b.disabled = false; }
   }));
+
+  root.querySelectorAll('[data-call-rider]').forEach((b) => b.addEventListener('click', async () => {
+    const id = b.dataset.callRider;
+    const orig = b.innerHTML;
+    b.disabled = true;
+    b.textContent = 'Checking...';
+    try {
+      const contact = await SwadzyAPI.getOrderContact(id);
+      if (!contact?.available || !contact.telHref) {
+        showToast('Rider contact unavailable right now.', 'info');
+      } else {
+        const ok = await confirmDialog(
+          `Call ${contact.name || 'Delivery Partner'}?`,
+          `${contact.privacyNotice || 'This will open your phone dialer to call your assigned delivery partner.'} (${contact.phone})`,
+          'Call Now'
+        );
+        if (ok) window.location.href = contact.telHref;
+      }
+    } catch (err) {
+      showToast(err.message || 'Rider contact unavailable.', 'error');
+    } finally {
+      b.disabled = false;
+      b.innerHTML = orig;
+    }
+  }));
+
+  root.querySelectorAll('[data-share-pin]').forEach((b) => b.addEventListener('click', async () => {
+    const id = b.dataset.sharePin;
+    const ok = await confirmDialog(
+      'Share Your Delivery Pin?',
+      'Sharing your current GPS coordinates helps your assigned Swadzy Delivery Partner find your doorstep accurately. Location is shared only for this active order.',
+      'Share Location'
+    );
+    if (!ok) return;
+    b.disabled = true;
+    b.textContent = 'Locating...';
+    try {
+      const pos = await requestBrowserGps();
+      await SwadzyAPI.updateCustomerOrderLocation(id, { lat: pos.lat, lng: pos.lng, consent: true });
+      showToast('Delivery pin shared with your assigned rider!', 'success');
+    } catch (err) {
+      showToast(err.message || 'Could not capture GPS location.', 'error');
+      b.disabled = false;
+      b.textContent = 'Share My Pin';
+    }
+  }));
+
   root.querySelectorAll('[data-review]').forEach((b) => b.addEventListener('click', () => openReviewModal(b.dataset.review)));
   root.querySelectorAll('[data-reorder]').forEach((b) => b.addEventListener('click', () => {
     const o = orders.find((x) => x.orderId === b.dataset.reorder);
@@ -1247,7 +1435,12 @@ function renderProfile(root) {
         <h3 style="margin-top:0">Account &amp; Swadzy Wallet</h3>
         <p><strong>Name:</strong> ${escapeHtml(currentUser.displayName)}<br/>
         <strong>Email:</strong> ${escapeHtml(currentUser.email)}<br/>
+        <strong>Mobile:</strong> ${appState.customerProfile?.phone ? escapeHtml(appState.customerProfile.phone) : '<span style="color:var(--text-muted)">Not saved</span>'}<br/>
         <strong>Wallet Balance:</strong> <span class="badge badge-success">${formatINR(walletBal)}</span></p>
+        <form id="profile-phone-form" style="display:flex;gap:6px;flex-wrap:wrap;margin:10px 0">
+          <input class="input" name="phone" type="tel" inputmode="tel" maxlength="20" placeholder="Save mobile number" value="${escapeHtml(appState.customerProfile?.phone || '')}" style="max-width:210px;min-height:36px" />
+          <button type="submit" class="btn btn-sm btn-secondary">Save Number</button>
+        </form>
         <div style="display:flex;gap:8px;flex-wrap:wrap">
           <button class="btn btn-secondary btn-sm" id="btn-switch-acc">Switch Account</button>
           <button class="btn btn-outline btn-sm" id="btn-signout-acc">Sign Out</button>
@@ -1288,6 +1481,18 @@ function renderProfile(root) {
   `;
 
   root.querySelector('#btn-switch-acc').addEventListener('click', () => openAuthModal((u) => { currentUser = u; syncStaffPortalVisibility(); renderHeaderActions(); render(true); }));
+  root.querySelector('#profile-phone-form')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const phone = (e.target.phone?.value || '').trim();
+    const digits = phone.replace(/[^0-9]/g, '');
+    if (phone && (digits.length < 7 || digits.length > 15)) {
+      return showToast('Enter a valid mobile number (7 to 15 digits).', 'error');
+    }
+    try {
+      await SwadzyAPI.saveCustomerProfile({ phone });
+      showToast('Mobile number saved!', 'success');
+    } catch (err) { showToast(err.message, 'error'); }
+  });
   root.querySelector('#btn-signout-acc')?.addEventListener('click', () => signOutUser((g) => { currentUser = g; syncStaffPortalVisibility(); renderHeaderActions(); render(true); }));
   root.querySelector('#add-addr-form').addEventListener('submit', async (e) => {
     e.preventDefault(); const f = e.target;

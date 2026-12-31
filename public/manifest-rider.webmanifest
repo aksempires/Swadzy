@@ -1,0 +1,26 @@
+{
+  "id": "/rider-app",
+  "name": "Swadzy Delivery Partner",
+  "short_name": "Swadzy Delivery",
+  "description": "Accept pickup jobs, navigate to customers, share live GPS and track COD earnings.",
+  "start_url": "/Rider",
+  "scope": "/Rider",
+  "display": "standalone",
+  "orientation": "portrait-primary",
+  "theme_color": "#1F8A4C",
+  "background_color": "#FFFBF7",
+  "icons": [
+    {
+      "src": "/assets/logo/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "/assets/logo/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ]
+}

@@ -4,25 +4,29 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta name="theme-color" content="#F25222" />
-  <title>Swadzy – Food Delivery</title>
+  <meta name="application-name" content="Swadzy" />
+  <meta name="apple-mobile-web-app-title" content="Swadzy" />
+  <title>Swadzy</title>
   <link rel="icon" type="image/png" href="/assets/logo/favicon.png" />
+  <link rel="apple-touch-icon" href="/assets/logo/icon-192.png" />
   <link rel="manifest" href="/manifest.webmanifest" />
   <link rel="stylesheet" href="/css/tokens.css" />
   <link rel="stylesheet" href="/css/base.css" />
   <link rel="stylesheet" href="/css/portals.css" />
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" crossorigin="" />
 </head>
 <body class="has-bottom-nav customer-page">
   <div id="splash-screen" class="splash-overlay">
     <div class="splash-logo-wrap"><img src="/assets/logo/swadzy-logo.png" alt="Swadzy Logo" /></div>
-    <div style="font-size:1.25rem;font-weight:800">Swadzy – Food Delivery</div>
+    <div style="font-size:1.25rem;font-weight:800">Swadzy</div>
     <div class="splash-tagline">Fresh local flavors, delivered fast &amp; safely</div>
     <button id="splash-skip-btn" class="splash-skip">Skip &rarr;</button>
   </div>
 
   <header class="top-header">
     <div class="top-header-inner">
-      <a class="brand-link" href="/index.html">
-        <img class="brand-logo-sm" src="/assets/logo/icon-192.png" alt="Swadzy Food Delivery" />
+      <a class="brand-link" href="/">
+        <img class="brand-logo-sm" src="/assets/logo/icon-192.png" alt="Swadzy" />
         <div>
           <div class="brand-title">Swadzy</div>
           <div class="brand-sub">Food Delivery</div>
@@ -40,6 +44,7 @@
     <button data-tab="orders"><span>&#128230;</span>Orders</button>
     <button data-tab="profile"><span>&#128100;</span>Profile</button>
   </nav>
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" crossorigin="" defer></script>
   <script type="module" src="/js/app-customer.js"></script>
 </body>
 </html>

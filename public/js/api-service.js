@@ -75,7 +75,7 @@ export const SwadzyAPI = {
     let pubUnsubs = [];
     let authUnsub = null;
     const state = {
-      platformSettings: { brandName: 'Swadzy – Food Delivery', taxBps: 500, platformFeePaise: 500 },
+      platformSettings: { brandName: 'Swadzy', taxBps: 500, platformFeePaise: 500 },
       banners: [], categories: [], serviceZones: [], coupons: [], restaurants: [], menuItems: [],
       orders: [], riders: [], riderLocations: {}, reviews: [], supportTickets: [], auditLogs: [],
       customerProfile: null, walletLedger: [], notifications: []
@@ -182,7 +182,7 @@ export const SwadzyAPI = {
             }, () => {}
           ));
           dataUnsubs.push(fsMod.onSnapshot(
-            fsMod.query(fsMod.collection(db, 'riderLocations'), fsMod.where('customerUid', '==', user.uid)),
+            fsMod.query(fsMod.collection(db, 'riderLocations'), fsMod.where('customerUid', '==', user.uid), fsMod.where('active', '==', true)),
             (snap) => {
               const locMap = {};
               snap.docs.forEach((d) => { locMap[d.id] = d.data(); });
@@ -265,6 +265,25 @@ export const SwadzyAPI = {
       o.orderStatus = 'CANCELLED'; o.cancellationReason = reason; saveDemoState(st); return { ok: true };
     }
     return await workerApi('/api/orders/cancel', { orderId, reason });
+  },
+
+  async getOrderContact(orderId) {
+    if (!IS_LIVE_FIREBASE) {
+      return { ok: true, orderId, targetRole: 'rider', name: 'Demo Rider', available: false, phone: null, telHref: null };
+    }
+    return await workerApi('/api/orders/contact', { orderId });
+  },
+
+  async updateCustomerOrderLocation(orderId, { lat, lng, consent }) {
+    if (!IS_LIVE_FIREBASE) {
+      const st = loadDemoState(), o = st.orders.find((x) => x.orderId === orderId);
+      if (o) {
+        o.deliveryAddressSnapshot = { ...(o.deliveryAddressSnapshot || {}), lat, lng, locationConsent: Boolean(consent), locationUpdatedAtMs: Date.now() };
+        saveDemoState(st);
+      }
+      return { ok: true };
+    }
+    return await workerApi('/api/orders/customer-location', { orderId, lat, lng, consent: Boolean(consent) });
   },
 
   async createReview(orderId, rating, comment) {
