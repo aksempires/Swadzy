@@ -3158,7 +3158,7 @@ async function handleOrderStatus(request, env, ctx = null) {
         title: `Order #${orderId} ${effectiveStatus.replace(/_/g, ' ')}`,
         body: restoreResult.walletRefundPaise > 0
           ? `Order rejected by restaurant. ₹${(restoreResult.walletRefundPaise / 100).toFixed(2)} returned to your Swadzy Wallet.`
-          : (autoRider ? `Your food is ready and ${autoRider.name} has been assigned!` : `Status updated to ${effectiveStatus.replace(/_/g, ' ')}.`),
+          : (verifiedAutoRider ? `Your food is ready and ${verifiedAutoRider.name} has been assigned!` : `Status updated to ${effectiveStatus.replace(/_/g, ' ')}.`),
         orderId, type: 'order'
       }));
     }
@@ -3175,7 +3175,7 @@ async function handleOrderStatus(request, env, ctx = null) {
     if (cOrd?.customerUid) {
       statusPushTasks.push(dispatchFcmPushToUids(env, [cOrd.customerUid], {
         title: `Order #${orderId} ${effectiveStatus.replace(/_/g, ' ')}`,
-        body: autoRider ? `Your food is ready and ${autoRider.name} is on the way!` : `Status updated to ${effectiveStatus.replace(/_/g, ' ')}.`,
+        body: verifiedAutoRider ? `Your food is ready and ${verifiedAutoRider.name} is on the way!` : `Status updated to ${effectiveStatus.replace(/_/g, ' ')}.`,
         url: '/index.html',
         tag: `order-${orderId}`,
         data: { type: 'order', orderId, status: effectiveStatus }

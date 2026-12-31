@@ -1495,7 +1495,7 @@ function renderCart(root) {
   });
   const runCheckoutGpsCapture = async (btn) => {
     const orig = btn.textContent;
-    btn.disabled = true; btn.textContent = 'Locating Mobile GPS...';
+    btn.disabled = true; btn.textContent = 'Getting Mobile GPS...';
     try {
       const p = await requestBrowserGps();
       const acc = evaluateGpsAccuracy(p.accuracyMeters);
