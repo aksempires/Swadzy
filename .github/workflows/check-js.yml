@@ -1,0 +1,35 @@
+name: Check JS Syntax
+
+on:
+  push:
+    branches:
+      - main
+      - master
+    paths:
+      - '**.js'
+
+jobs:
+  syntax-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Install esbuild
+        run: npm install -g esbuild
+
+      - name: Verify all JS files
+        run: |
+          FAILED=0
+          while IFS= read -r -d '' file; do
+            if ! esbuild "$file" --loader=js > /dev/null; then
+              echo "Syntax error in: $file"
+              FAILED=1
+            fi
+          done < <(find . -type f -name "*.js" -not -path "./.git/*" -not -path "./node_modules/*" -print0)
+          exit $FAILED
+concurrency:
+  
