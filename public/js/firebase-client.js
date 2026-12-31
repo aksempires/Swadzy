@@ -16,8 +16,15 @@ export async function getFirebaseServices() {
     ]);
     const app = initializeApp(FIREBASE_CONFIG);
     const auth = authMod.getAuth(app);
-    const db = fsMod.getFirestore(app);
-    if (new URLSearchParams(window.location.search).get('emulator') === '1') {
+    // BUG-01 FIX: Enable experimentalAutoDetectLongPolling so Android Chrome / mobile carrier networks
+    // never silently stall real-time Firestore onSnapshot streams.
+    let db;
+    try {
+      db = fsMod.initializeFirestore(app, { experimentalAutoDetectLongPolling: true });
+    } catch (_) {
+      db = fsMod.getFirestore(app);
+    }
+    if (typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('emulator') === '1') {
       authMod.connectAuthEmulator(auth, 'http://127.0.0.1:9099', { disableWarnings: true });
       fsMod.connectFirestoreEmulator(db, '127.0.0.1', 8080);
     }

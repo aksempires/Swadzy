@@ -1,4 +1,4 @@
-const CACHE_NAME = 'swadzy-rider-v4.1.0';
+const CACHE_NAME = 'swadzy-rider-v4.1.2';
 const PRECACHE_ASSETS = [
   '/offline.html',
   '/rider.html',
@@ -14,7 +14,7 @@ self.addEventListener('install', (e) => {
 self.addEventListener('activate', (e) => {
   e.waitUntil(
     caches.keys()
-      .then((ks) => Promise.all(ks.filter((k) => k !== CACHE_NAME && k.startsWith('swadzy-')).map((k) => caches.delete(k))))
+      .then((ks) => Promise.all(ks.filter((k) => k !== CACHE_NAME && k.startsWith('swadzy-rider-')).map((k) => caches.delete(k))))
       .then(() => self.clients.claim())
   );
 });

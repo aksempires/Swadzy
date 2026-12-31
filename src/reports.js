@@ -20,7 +20,14 @@ export function formatIstDateString(dateInput = new Date()) {
 
 export function normalizeReportDateIst(input, nowDate = new Date()) {
   const raw = String(input || '').trim();
-  if (/^\d{4}-\d{2}-\d{2}$/.test(raw)) return raw;
+  const m = raw.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (m) {
+    const y = Number(m[1]), mo = Number(m[2]), d = Number(m[3]);
+    const probe = new Date(Date.UTC(y, mo - 1, d));
+    if (probe.getUTCFullYear() === y && (probe.getUTCMonth() + 1) === mo && probe.getUTCDate() === d) {
+      return raw;
+    }
+  }
   return formatIstDateString(nowDate);
 }
 
@@ -53,6 +60,8 @@ export function buildDailyReport({
     dateIst: targetDate,
     totalOrders: dayOrders.length,
     deliveredOrders: deliveredOrders.length,
+    refundedOrders: dayOrders.filter((o) => o.paymentStatus === 'REFUNDED').length,
+    refundedAmountPaise: dayOrders.filter((o) => o.paymentStatus === 'REFUNDED').reduce((s, o) => s + Math.max(0, Math.round(Number(o.grossTotalPaise ?? o.totalPaise ?? 0))), 0),
     pendingOrders: pendingOrders.length,
     cancelledOrders: cancelledOrders.length,
     grossSalesPaise: 0,

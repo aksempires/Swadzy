@@ -8,6 +8,8 @@ service cloud.firestore {
 
     function validStaffSession(expectedRole) {
       return isSignedIn()
+        && ('role' in request.auth.token)
+        && ('sessionVersion' in request.auth.token)
         && request.auth.token.role == expectedRole
         && exists(/databases/$(database)/documents/staff_sessions/$(request.auth.uid))
         && get(/databases/$(database)/documents/staff_sessions/$(request.auth.uid)).data.disabled != true
@@ -20,7 +22,10 @@ service cloud.firestore {
 
     function isRestaurantOwner(restId) {
       return (validStaffSession('restaurant') || validStaffSession('kitchen'))
-        && request.auth.token.restaurantId == restId;
+        && ('restaurantId' in request.auth.token)
+        && request.auth.token.restaurantId == restId
+        && exists(/databases/$(database)/documents/restaurants/$(restId))
+        && get(/databases/$(database)/documents/restaurants/$(restId)).data.get('suspended', false) != true;
     }
 
     function isRider() {
@@ -73,66 +78,67 @@ service cloud.firestore {
     }
 
     // Customer profiles, wallet ledger, notifications, payments, refunds
+    // Customer uid check runs FIRST before isSuperAdmin() to avoid unnecessary staff_sessions reads
     match /customerProfiles/{uid} {
-      allow read: if isSuperAdmin() || (isSignedIn() && request.auth.uid == uid);
+      allow read: if (isSignedIn() && request.auth.uid == uid) || isSuperAdmin();
       allow write: if false;
     }
     match /walletLedger/{entryId} {
-      allow read: if isSuperAdmin() || (isSignedIn() && resource.data.customerUid == request.auth.uid);
+      allow read: if (isSignedIn() && resource.data.customerUid == request.auth.uid) || isSuperAdmin();
       allow write: if false;
     }
     match /notifications/{notifId} {
-      allow read: if isSuperAdmin() || (isSignedIn() && resource.data.targetUid == request.auth.uid);
+      allow read: if (isSignedIn() && resource.data.targetUid == request.auth.uid) || isSuperAdmin();
       allow write: if false;
     }
     match /payments/{paymentId} {
-      allow read: if isSuperAdmin() || (isSignedIn() && resource.data.customerUid == request.auth.uid);
+      allow read: if (isSignedIn() && resource.data.customerUid == request.auth.uid) || isSuperAdmin();
       allow write: if false;
     }
     match /refunds/{refundId} {
-      allow read: if isSuperAdmin() || (isSignedIn() && resource.data.customerUid == request.auth.uid);
+      allow read: if (isSignedIn() && resource.data.customerUid == request.auth.uid) || isSuperAdmin();
       allow write: if false;
     }
 
     // Restaurant private menu, staff, settlements & orders
     match /restaurantMenuItems/{itemId} {
-      allow read: if isSuperAdmin() || isRestaurantOwner(resource.data.restaurantId);
+      allow read: if isRestaurantOwner(resource.data.restaurantId) || isSuperAdmin();
       allow write: if false;
     }
     match /restaurantStaff/{staffUid} {
-      allow read: if isSuperAdmin() || isRestaurantOwner(resource.data.restaurantId);
+      allow read: if isRestaurantOwner(resource.data.restaurantId) || isSuperAdmin();
       allow write: if false;
     }
     match /settlements/{settlementId} {
-      allow read: if isSuperAdmin() || isRestaurantOwner(resource.data.restaurantId);
+      allow read: if isRestaurantOwner(resource.data.restaurantId) || isSuperAdmin();
       allow write: if false;
     }
 
     // Role-partitioned orders & rider tracking
     match /customerOrders/{orderId} {
-      allow read: if isSignedIn() && (resource.data.customerUid == request.auth.uid || isSuperAdmin());
+      allow read: if (isSignedIn() && resource.data.customerUid == request.auth.uid) || isSuperAdmin();
       allow write: if false;
     }
     match /restaurantOrders/{orderId} {
-      allow read: if isSuperAdmin() || isRestaurantOwner(resource.data.restaurantId);
+      allow read: if isRestaurantOwner(resource.data.restaurantId) || isSuperAdmin();
       allow write: if false;
     }
     match /riderJobs/{orderId} {
-      allow read: if isSuperAdmin() || (isRider() && (resource.data.assignedRiderUid == null || resource.data.assignedRiderUid == request.auth.uid));
+      allow read: if (isRider() && (resource.data.assignedRiderUid == null || resource.data.assignedRiderUid == request.auth.uid)) || isSuperAdmin();
       allow write: if false;
     }
     match /riderLocations/{orderId} {
-      allow read: if isSuperAdmin()
-        || (isSignedIn() && resource.data.customerUid == request.auth.uid)
-        || (isRider() && resource.data.riderUid == request.auth.uid);
+      allow read: if (isSignedIn() && resource.data.customerUid == request.auth.uid)
+        || (isRider() && resource.data.riderUid == request.auth.uid)
+        || isSuperAdmin();
       allow write: if false;
     }
     match /riderProfiles/{riderUid} {
-      allow read: if isSuperAdmin() || (isRider() && request.auth.uid == riderUid);
+      allow read: if (isRider() && request.auth.uid == riderUid) || isSuperAdmin();
       allow write: if false;
     }
     match /codLedger/{entryId} {
-      allow read: if isSuperAdmin() || (isRider() && resource.data.riderUid == request.auth.uid);
+      allow read: if (isRider() && resource.data.riderUid == request.auth.uid) || isSuperAdmin();
       allow write: if false;
     }
 
@@ -150,7 +156,7 @@ service cloud.firestore {
       allow write: if false;
     }
     match /supportTickets/{docId} {
-      allow read: if isSuperAdmin() || (isSignedIn() && resource.data.userUid == request.auth.uid);
+      allow read: if (isSignedIn() && resource.data.userUid == request.auth.uid) || isSuperAdmin();
       allow create: if isSignedIn()
         && request.resource.data.userUid == request.auth.uid
         && request.resource.data.status == 'open'

@@ -47,17 +47,65 @@ export async function computeDistanceAndEta(from, to) {
   return { distanceKm: km, etaMins: mins, isApproximate: true, label: `${km} km (straight-line) • Approx. ${mins} min ETA` };
 }
 
+export const GPS_ACCURACY_WARN_METERS = 200;
+
+export function evaluateGpsAccuracy(accuracyMeters, thresholdMeters = GPS_ACCURACY_WARN_METERS) {
+  const acc = Math.max(0, Math.round(Number(accuracyMeters || 0)));
+  const isLowAccuracy = acc > thresholdMeters;
+  return {
+    accuracyMeters: acc,
+    thresholdMeters,
+    isLowAccuracy,
+    warningMessage: isLowAccuracy
+      ? `Aapka GPS location abhi approximate hai (±${acc}m). Sahi location ke liye khuli jagah par jaakar "Retry GPS" dabayein.`
+      : ''
+  };
+}
+
 export function isLocationStale(ts, limitMs = 90000) { return !ts || (Date.now() - Number(ts) > limitMs); }
 
-export function requestBrowserGps() {
+function getPositionOnce(options) {
   return new Promise((resolve, reject) => {
-    if (typeof navigator === 'undefined' || !('geolocation' in navigator)) {
-      return reject(new Error('GPS not supported in this browser.'));
-    }
     navigator.geolocation.getCurrentPosition(
-      (p) => resolve({ lat: p.coords.latitude, lng: p.coords.longitude, accuracyMeters: Math.round(p.coords.accuracy || 0), timestampMs: Date.now() }),
-      (e) => reject(new Error(e.code === 1 ? 'Location permission denied.' : 'GPS unavailable or timed out.')),
-      { enableHighAccuracy: true, timeout: 10000, maximumAge: 15000 }
+      (p) => resolve({
+        lat: p.coords.latitude,
+        lng: p.coords.longitude,
+        accuracyMeters: Math.round(p.coords.accuracy || 0),
+        timestampMs: Date.now()
+      }),
+      (e) => reject(e),
+      options
     );
   });
+}
+
+/**
+ * BUG-02 FIX: Two-stage real mobile GPS capture.
+ * Stage 1: High-accuracy GPS satellite fix (8s timeout).
+ * Stage 2: On indoor timeout or unavailable satellite (code 2 or 3), automatically fall back
+ *          to network/Wi-Fi/cell location (enableHighAccuracy: false, 12s timeout).
+ * Never fakes coordinates and never swallows explicit permission denial (code 1).
+ */
+export async function requestBrowserGps() {
+  if (typeof navigator === 'undefined' || !('geolocation' in navigator)) {
+    throw new Error('Is browser me GPS supported nahi hai.');
+  }
+  if (typeof window !== 'undefined' && window.isSecureContext === false) {
+    throw new Error('Mobile GPS ke liye HTTPS connection zaroori hai.');
+  }
+  try {
+    return await getPositionOnce({ enableHighAccuracy: true, timeout: 8000, maximumAge: 15000 });
+  } catch (err) {
+    if (err && err.code === 1) {
+      throw new Error('Location permission denied. Browser Settings me Location Allow karein.');
+    }
+    try {
+      return await getPositionOnce({ enableHighAccuracy: false, timeout: 12000, maximumAge: 60000 });
+    } catch (err2) {
+      if (err2 && err2.code === 1) {
+        throw new Error('Location permission denied. Browser Settings me Location Allow karein.');
+      }
+      throw new Error('Mobile GPS signal nahi mila. Phone ka Location (GPS) ON karke dobara try karein.');
+    }
+  }
 }

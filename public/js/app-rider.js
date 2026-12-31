@@ -36,8 +36,8 @@ function stopGpsWatch() {
   gpsActiveOrderId = null;
 }
 
-function startRealGpsForOrder(orderId) {
-  if (!('geolocation' in navigator)) {
+function startRealGpsForOrder(orderId, highAccuracy = true) {
+  if (typeof navigator === 'undefined' || !('geolocation' in navigator)) {
     showToast('GPS is not supported by this browser.', 'error');
     return;
   }
@@ -61,13 +61,18 @@ function startRealGpsForOrder(orderId) {
       } catch (_) {}
     },
     (err) => {
-      showToast(err.code === 1 ? 'GPS permission denied. Location sharing stopped.' : 'GPS signal unavailable.', 'error');
+      if (err && err.code !== 1 && highAccuracy) {
+        // Fallback to network/cell location if indoor high-accuracy GPS times out
+        startRealGpsForOrder(orderId, false);
+        return;
+      }
+      showToast(err?.code === 1 ? 'GPS permission denied. Location sharing stopped.' : 'GPS signal unavailable.', 'error');
       stopGpsWatch();
       scheduleRender(true);
     },
-    { enableHighAccuracy: true, timeout: 12000, maximumAge: 10000 }
+    { enableHighAccuracy: highAccuracy, timeout: highAccuracy ? 10000 : 20000, maximumAge: highAccuracy ? 10000 : 30000 }
   );
-  showToast('Live GPS sharing enabled (real device location).', 'success');
+  if (highAccuracy) showToast('Live GPS sharing enabled (real device location).', 'success');
   scheduleRender(true);
 }
 

@@ -1,8 +1,8 @@
-import { SwadzyAPI, calculateCouponDiscountPaise } from './api-service.js';
+import { SwadzyAPI, calculateCouponDiscountPaise, shouldPollMyOrders } from './api-service.js';
 import { workerApi } from './staff-auth.js';
 import { renderEnvBanner, openAuthModal, getCurrentDemoUser, subscribeAuthState, signOutUser } from './auth-ui.js';
 import { ORDER_STEPS, STATUS_LABELS, statusBadgeClass } from './state-machine.js';
-import { computeDistanceAndEta, requestBrowserGps, isLocationStale, haversineKm, parseOptionalCoord } from './geo-utils.js';
+import { computeDistanceAndEta, requestBrowserGps, isLocationStale, haversineKm, parseOptionalCoord, evaluateGpsAccuracy, GPS_ACCURACY_WARN_METERS } from './geo-utils.js';
 import { escapeHtml, formatINR, formatTimeAgo, showToast, confirmDialog, registerServiceWorker } from './ui-utils.js';
 import { openNotificationsModal, triggerLocalBrowserNotification, enableFcmPushNotifications, unregisterFcmPushToken } from './notifications.js';
 import { resolveVariantFinalPricePaise, computeCustomerUnitPricePaise, getDishPriceRangePaise } from './pricing-utils.js';
@@ -57,14 +57,105 @@ function sanitizeSavedAddress(raw) {
 let localAddresses = (loadJsonLS(ADDR_STORAGE_KEY, []) || []).map(sanitizeSavedAddress).filter(Boolean);
 let selectedAddressId = localAddresses[0]?.id || '';
 let deliveryAddress = localAddresses[0]
-  ? { ...localAddresses[0], locationConsent: false }
-  : { id: '', label: 'Home', line1: '', landmark: '', city: '', lat: null, lng: null, locationConsent: false };
+  ? { ...localAddresses[0], accuracyMeters: null, locationConsent: false }
+  : { id: '', label: 'Home', line1: '', landmark: '', city: '', lat: null, lng: null, accuracyMeters: null, locationConsent: false };
 let localFavorites = loadJsonLS(FAV_STORAGE_KEY, []);
 let checkoutIdempotencyKey = null;
 let ordersRenderSeq = 0;
 let pendingBackgroundRender = false;
 let lastNotifIdSeen = null;
 let syncedProfileAddressUid = null;
+// Tracks which saved address line1 the current coords belong to (null = freshly captured mobile GPS for current draft)
+let gpsAnchorLine1 = localAddresses[0]?.lat != null ? (localAddresses[0]?.line1 || '') : null;
+let ordersSyncTimer = null;
+let ordersRefreshing = false;
+
+function persistActiveGpsDraft() {
+  try {
+    sessionStorage.setItem('swadzy_gps_draft_v1', JSON.stringify({
+      line1: deliveryAddress.line1 || '',
+      landmark: deliveryAddress.landmark || '',
+      phone: deliveryAddress.phone || '',
+      lat: parseOptionalCoord(deliveryAddress.lat, -90, 90),
+      lng: parseOptionalCoord(deliveryAddress.lng, -180, 180),
+      accuracyMeters: Number.isFinite(Number(deliveryAddress.accuracyMeters)) ? Number(deliveryAddress.accuracyMeters) : null,
+      locationConsent: Boolean(deliveryAddress.locationConsent),
+      gpsAnchorLine1
+    }));
+  } catch (_) {}
+}
+
+// Restore captured GPS draft across reloads in same session
+(function restoreGpsDraft() {
+  try {
+    const raw = sessionStorage.getItem('swadzy_gps_draft_v1');
+    if (!raw) return;
+    const d = JSON.parse(raw);
+    const lat = parseOptionalCoord(d?.lat, -90, 90);
+    const lng = parseOptionalCoord(d?.lng, -180, 180);
+    if (lat !== null && lng !== null) {
+      if (!deliveryAddress.line1 && d.line1) deliveryAddress.line1 = d.line1;
+      if (!deliveryAddress.landmark && d.landmark) deliveryAddress.landmark = d.landmark;
+      if (!deliveryAddress.phone && d.phone) deliveryAddress.phone = d.phone;
+      deliveryAddress.lat = lat;
+      deliveryAddress.lng = lng;
+      deliveryAddress.accuracyMeters = Number.isFinite(Number(d.accuracyMeters)) ? Number(d.accuracyMeters) : null;
+      deliveryAddress.locationConsent = true;
+      gpsAnchorLine1 = d.gpsAnchorLine1 ?? null;
+    }
+  } catch (_) {}
+})();
+
+async function syncOrdersLiveFromServer(silent = true) {
+  if (!SwadzyAPI.isLive || !currentUser || currentUser.isGuest || !currentUser.uid || ordersRefreshing) return;
+  if (currentUser.role && !['customer', 'superadmin'].includes(currentUser.role)) return;
+  ordersRefreshing = true;
+  try {
+    const fresh = await SwadzyAPI.fetchMyOrders();
+    if (!appState) return;
+    let changed = false;
+    if (Array.isArray(fresh.orders)) {
+      const prevSig = JSON.stringify((appState.orders || []).map((o) => `${o.orderId}:${o.orderStatus}:${o.paymentStatus}:${o.assignedRiderUid || ''}:${o.updatedAt || ''}`));
+      const nextSig = JSON.stringify(fresh.orders.map((o) => `${o.orderId}:${o.orderStatus}:${o.paymentStatus}:${o.assignedRiderUid || ''}:${o.updatedAt || ''}`));
+      if (prevSig !== nextSig) {
+        appState = { ...appState, orders: fresh.orders, ordersLastSyncMs: Date.now() };
+        changed = true;
+      }
+    }
+    if (fresh.riderLocations && typeof fresh.riderLocations === 'object') {
+      const prevLoc = JSON.stringify(appState.riderLocations || {});
+      const nextLoc = JSON.stringify(fresh.riderLocations);
+      if (prevLoc !== nextLoc) {
+        appState = { ...appState, riderLocations: fresh.riderLocations };
+        changed = true;
+      }
+    }
+    if (changed && activeTab === 'orders') render(true);
+    if (!silent) showToast('Order status refreshed!', 'info');
+  } catch (err) {
+    if (!silent) showToast(err.message || 'Could not refresh orders', 'error');
+  } finally {
+    ordersRefreshing = false;
+  }
+}
+
+function syncOrdersPollingLoop() {
+  const shouldPoll = shouldPollMyOrders({
+    isLive: SwadzyAPI.isLive,
+    activeTab,
+    currentUser,
+    ordersError: appState?.ordersError || ''
+  });
+  if (shouldPoll && !ordersSyncTimer) {
+    ordersSyncTimer = setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return;
+      syncOrdersLiveFromServer(true);
+    }, 10000);
+  } else if (!shouldPoll && ordersSyncTimer) {
+    clearInterval(ordersSyncTimer);
+    ordersSyncTimer = null;
+  }
+}
 
 function loadRazorpaySdk() {
   return new Promise((resolve, reject) => {
@@ -784,11 +875,17 @@ function renderHome(root) {
     <section class="hero-banner">
       <div>
         <h1>Craving something delicious?</h1>
-        <p>${deliveryAddress.line1 ? `Delivering to <strong>${escapeHtml(deliveryAddress.line1)}</strong>` : 'Apna delivery address aur GPS checkout ya Profile me set karein'}</p>
+        <p>${deliveryAddress.line1 ? `Delivering to <strong>${escapeHtml(deliveryAddress.line1)}</strong>` : (parseOptionalCoord(deliveryAddress.lat, -90, 90) !== null ? '<strong>Mobile GPS Captured &#10003;</strong> — Checkout par apna house/mohalla address likhein' : 'Apna delivery address aur Mobile GPS set karein')}</p>
         <div class="search-bar-wrap">
           <input id="home-search" type="search" placeholder="Search dishes (e.g. Shahi Paneer) or restaurants..." value="${escapeHtml(searchQuery)}" />
           <button class="btn btn-primary btn-sm" id="btn-gps-home">Use GPS</button>
         </div>
+        ${(parseOptionalCoord(deliveryAddress.lat, -90, 90) !== null && evaluateGpsAccuracy(deliveryAddress.accuracyMeters).isLowAccuracy)
+          ? `<div class="badge badge-warning" style="margin-top:8px;width:100%;justify-content:space-between;flex-wrap:wrap;gap:6px;padding:8px 10px;border-radius:10px">
+               <span>${escapeHtml(evaluateGpsAccuracy(deliveryAddress.accuracyMeters).warningMessage)}</span>
+               <button type="button" class="btn btn-sm btn-outline" id="btn-retry-gps-home" style="min-height:28px;padding:2px 10px;background:#FFF">Retry GPS</button>
+             </div>`
+          : ''}
       </div>
       <div style="text-align:center">
         <img src="/assets/logo/swadzy-logo.png" alt="Swadzy" loading="lazy" style="width:120px;margin:0 auto;background:#FFF;padding:10px;border-radius:22px" />
@@ -863,14 +960,32 @@ function renderHome(root) {
   root.querySelector('#flt-price').addEventListener('change', (e) => { maxPriceFilter = Number(e.target.value); render(true); });
   root.querySelector('#btn-load-more')?.addEventListener('click', () => { homePageLimit += 12; render(true); });
   root.querySelector('#btn-open-orders').addEventListener('click', () => { activeTab = 'orders'; syncNav(); render(true); });
-  root.querySelector('#btn-gps-home').addEventListener('click', async () => {
+  const runHomeGpsCapture = async (btn) => {
+    const orig = btn.textContent;
+    btn.disabled = true; btn.textContent = 'Locating...';
     try {
       const pos = await requestBrowserGps();
-      deliveryAddress.lat = pos.lat; deliveryAddress.lng = pos.lng; deliveryAddress.locationConsent = true;
-      showToast(`GPS captured (±${pos.accuracyMeters}m)`, 'success');
+      const acc = evaluateGpsAccuracy(pos.accuracyMeters);
+      deliveryAddress.lat = pos.lat;
+      deliveryAddress.lng = pos.lng;
+      deliveryAddress.accuracyMeters = acc.accuracyMeters;
+      deliveryAddress.locationConsent = true;
+      gpsAnchorLine1 = null;
+      persistActiveGpsDraft();
+      if (acc.isLowAccuracy) {
+        showToast(acc.warningMessage, 'error');
+      } else {
+        showToast(`Mobile GPS captured (±${acc.accuracyMeters}m)`, 'success');
+      }
+      render(true);
       if (searchQuery.trim()) updateHomeSearchResults();
-    } catch (err) { showToast(err.message, 'error'); }
-  });
+    } catch (err) {
+      showToast(err.message, 'error');
+      btn.disabled = false; btn.textContent = orig;
+    }
+  };
+  root.querySelector('#btn-gps-home').addEventListener('click', (e) => runHomeGpsCapture(e.currentTarget));
+  root.querySelector('#btn-retry-gps-home')?.addEventListener('click', (e) => runHomeGpsCapture(e.currentTarget));
   root.querySelectorAll('[data-cuisine]').forEach((el) => el.addEventListener('click', () => { selectedCuisine = el.dataset.cuisine; render(true); }));
   bindRestaurantCardClicks(root);
 }
@@ -1068,13 +1183,26 @@ function renderCart(root) {
             <input type="checkbox" id="gps-consent-chk" ${deliveryAddress.locationConsent ? 'checked' : ''} />
             Share my GPS location with assigned rider
           </label>
-          <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:6px">
-            <button type="button" class="btn btn-sm btn-outline" id="btn-cap-gps">Capture Current GPS</button>
-            <span id="gps-status-badge" class="badge ${(parseOptionalCoord(deliveryAddress.lat, -90, 90) !== null && parseOptionalCoord(deliveryAddress.lng, -180, 180) !== null) ? 'badge-success' : 'badge-warning'}">${(parseOptionalCoord(deliveryAddress.lat, -90, 90) !== null && parseOptionalCoord(deliveryAddress.lng, -180, 180) !== null) ? 'GPS Captured' : 'GPS Not Captured'}</span>
-          </div>
-          ${(Number(safeRest.deliveryRadiusKm || 0) > 0 && parseOptionalCoord(safeRest.lat, -90, 90) !== null && (parseOptionalCoord(deliveryAddress.lat, -90, 90) === null || parseOptionalCoord(deliveryAddress.lng, -180, 180) === null))
-            ? `<span id="gps-required-note" style="font-size:0.78rem;color:var(--danger);margin-top:4px">${escapeHtml(safeRest.name || 'Restaurant')} ka ${escapeHtml(safeRest.deliveryRadiusKm)} km delivery radius check karne ke liye GPS capture karna zaroori hai.</span>`
-            : `<span id="gps-required-note" style="font-size:0.78rem;color:var(--text-secondary);margin-top:4px">Address text badalne par purana GPS clear ho jata hai; naye address ke liye GPS dobara capture karein.</span>`}
+          ${(() => {
+            const hasGps = parseOptionalCoord(deliveryAddress.lat, -90, 90) !== null && parseOptionalCoord(deliveryAddress.lng, -180, 180) !== null;
+            const acc = hasGps && deliveryAddress.accuracyMeters !== null && deliveryAddress.accuracyMeters !== undefined
+              ? evaluateGpsAccuracy(deliveryAddress.accuracyMeters)
+              : { isLowAccuracy: false, accuracyMeters: 0, warningMessage: '' };
+            const badgeCls = !hasGps ? 'badge-warning' : (acc.isLowAccuracy ? 'badge-warning' : 'badge-success');
+            const badgeTxt = !hasGps
+              ? 'GPS Not Captured'
+              : (acc.isLowAccuracy ? `GPS Weak (±${acc.accuracyMeters}m)` : (acc.accuracyMeters ? `GPS Captured (±${acc.accuracyMeters}m)` : 'GPS Captured'));
+            return `
+              <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:6px">
+                <button type="button" class="btn btn-sm btn-outline" id="btn-cap-gps">Capture Current GPS</button>
+                <span id="gps-status-badge" class="badge ${badgeCls}">${badgeTxt}</span>
+                ${acc.isLowAccuracy ? '<button type="button" class="btn btn-sm btn-secondary" id="btn-retry-gps">Retry GPS</button>' : ''}
+              </div>
+              <div id="gps-low-acc-warn" style="display:${acc.isLowAccuracy ? 'block' : 'none'};margin-top:6px;padding:8px 10px;border-radius:8px;background:var(--warning-bg);color:var(--warning);font-size:0.8rem;font-weight:600">${escapeHtml(acc.warningMessage)}</div>
+              ${(Number(safeRest.deliveryRadiusKm || 0) > 0 && parseOptionalCoord(safeRest.lat, -90, 90) !== null && !hasGps)
+                ? `<span id="gps-required-note" style="font-size:0.78rem;color:var(--danger);margin-top:4px">${escapeHtml(safeRest.name || 'Restaurant')} ka ${escapeHtml(safeRest.deliveryRadiusKm)} km delivery radius check karne ke liye GPS capture karna zaroori hai.</span>`
+                : `<span id="gps-required-note" style="font-size:0.78rem;color:var(--text-secondary);margin-top:4px">Address text badalne par purana GPS clear ho jata hai; naye address ke liye GPS dobara capture karein.</span>`}`;
+          })()}
         </div>
         <div class="form-group">
           <label>Payment Method</label>
@@ -1090,14 +1218,18 @@ function renderCart(root) {
   `;
 
   const clearCoordsOnManualAddressEdit = () => {
+    const nextLine1Val = (root.querySelector('#chk-line1')?.value || '').trim();
     const hadCoords = parseOptionalCoord(deliveryAddress.lat, -90, 90) !== null || parseOptionalCoord(deliveryAddress.lng, -180, 180) !== null;
-    deliveryAddress.line1 = (root.querySelector('#chk-line1')?.value || '').trim();
-    deliveryAddress.landmark = (root.querySelector('#chk-landmark')?.value || '').trim();
+    deliveryAddress.line1 = nextLine1Val;
     selectedAddressId = '';
-    if (hadCoords) {
+    // BUG-02 FIX: Only clear coordinates if they came from a DIFFERENT saved address (gpsAnchorLine1).
+    // Never wipe freshly captured mobile GPS when the user is typing their current house/mohalla address!
+    if (hadCoords && gpsAnchorLine1 && nextLine1Val !== gpsAnchorLine1) {
       deliveryAddress.lat = null;
       deliveryAddress.lng = null;
+      deliveryAddress.accuracyMeters = null;
       deliveryAddress.locationConsent = false;
+      gpsAnchorLine1 = null;
       const chk = root.querySelector('#gps-consent-chk');
       if (chk) chk.checked = false;
       const badge = root.querySelector('#gps-status-badge');
@@ -1109,9 +1241,13 @@ function renderCart(root) {
       }
       resetCheckoutIdempotencyKey();
     }
+    persistActiveGpsDraft();
   };
   root.querySelector('#chk-line1')?.addEventListener('input', clearCoordsOnManualAddressEdit);
-  root.querySelector('#chk-landmark')?.addEventListener('input', clearCoordsOnManualAddressEdit);
+  root.querySelector('#chk-landmark')?.addEventListener('input', () => {
+    deliveryAddress.landmark = (root.querySelector('#chk-landmark')?.value || '').trim();
+    persistActiveGpsDraft();
+  });
 
   root.querySelector('#saved-addr-select')?.addEventListener('change', (e) => {
     const found = savedAddrs.find((a) => a.id === e.target.value);
@@ -1123,8 +1259,11 @@ function renderCart(root) {
         ...found,
         lat: cleanLat,
         lng: cleanLng,
+        accuracyMeters: null,
         locationConsent: cleanLat !== null && cleanLng !== null
       };
+      gpsAnchorLine1 = (cleanLat !== null && cleanLng !== null) ? (found.line1 || '').trim() : null;
+      persistActiveGpsDraft();
       resetCheckoutIdempotencyKey();
       render(true);
     }
@@ -1169,19 +1308,31 @@ function renderCart(root) {
       render(true);
     } catch (err) { appliedCoupon = null; showToast(err.message, 'error'); render(true); }
   });
-  root.querySelector('#btn-cap-gps').addEventListener('click', async () => {
+  const runCheckoutGpsCapture = async (btn) => {
+    const orig = btn.textContent;
+    btn.disabled = true; btn.textContent = 'Locating Mobile GPS...';
     try {
       const p = await requestBrowserGps();
-      deliveryAddress.lat = p.lat; deliveryAddress.lng = p.lng; deliveryAddress.locationConsent = true;
-      const chk = root.querySelector('#gps-consent-chk');
-      if (chk) chk.checked = true;
-      const badge = root.querySelector('#gps-status-badge');
-      if (badge) { badge.className = 'badge badge-success'; badge.textContent = `GPS Captured (±${p.accuracyMeters}m)`; }
-      const note = root.querySelector('#gps-required-note');
-      if (note) { note.style.color = 'var(--success)'; note.textContent = 'GPS verified for current address.'; }
-      showToast(`GPS saved (±${p.accuracyMeters}m)`, 'success');
-    } catch (err) { showToast(err.message, 'error'); }
-  });
+      const acc = evaluateGpsAccuracy(p.accuracyMeters);
+      deliveryAddress.lat = p.lat;
+      deliveryAddress.lng = p.lng;
+      deliveryAddress.accuracyMeters = acc.accuracyMeters;
+      deliveryAddress.locationConsent = true;
+      gpsAnchorLine1 = null;
+      persistActiveGpsDraft();
+      if (acc.isLowAccuracy) {
+        showToast(acc.warningMessage, 'error');
+      } else {
+        showToast(`Mobile GPS saved (±${acc.accuracyMeters}m)`, 'success');
+      }
+      render(true);
+    } catch (err) {
+      showToast(err.message, 'error');
+      btn.disabled = false; btn.textContent = orig;
+    }
+  };
+  root.querySelector('#btn-cap-gps').addEventListener('click', (e) => runCheckoutGpsCapture(e.currentTarget));
+  root.querySelector('#btn-retry-gps')?.addEventListener('click', (e) => runCheckoutGpsCapture(e.currentTarget));
   root.querySelector('#checkout-form').addEventListener('submit', async (e) => {
     e.preventDefault();
     if (SwadzyAPI.isLive && (!currentUser || currentUser.isGuest || !currentUser.uid)) {
@@ -1200,25 +1351,52 @@ function renderCart(root) {
 
     const nextLine1 = f.line1.value.trim();
     const nextLandmark = f.landmark.value.trim();
-    if (nextLine1 !== (deliveryAddress.line1 || '').trim() || nextLandmark !== (deliveryAddress.landmark || '').trim()) {
+    if (gpsAnchorLine1 && nextLine1 !== gpsAnchorLine1) {
       deliveryAddress.lat = null;
       deliveryAddress.lng = null;
+      deliveryAddress.accuracyMeters = null;
       deliveryAddress.locationConsent = false;
+      gpsAnchorLine1 = null;
     }
     deliveryAddress.line1 = nextLine1;
     deliveryAddress.landmark = nextLandmark;
     deliveryAddress.phone = (f.phone?.value || '').trim();
     deliveryAddress.lat = parseOptionalCoord(deliveryAddress.lat, -90, 90);
     deliveryAddress.lng = parseOptionalCoord(deliveryAddress.lng, -180, 180);
-    deliveryAddress.locationConsent = Boolean(root.querySelector('#gps-consent-chk')?.checked && deliveryAddress.lat !== null && deliveryAddress.lng !== null);
-
-    // Option B: require GPS capture when restaurant has deliveryRadiusKm configured
-    if (Number(safeRest.deliveryRadiusKm || 0) > 0 && parseOptionalCoord(safeRest.lat, -90, 90) !== null && (deliveryAddress.lat === null || deliveryAddress.lng === null)) {
-      showToast(`GPS location zaroori hai: ${safeRest.name || 'restaurant'} ka ${safeRest.deliveryRadiusKm} km radius verify karne ke liye "Capture Current GPS" dabayein.`, 'error');
-      return;
-    }
 
     const origText = submitBtn.textContent;
+    const needsGps = Number(safeRest.deliveryRadiusKm || 0) > 0 && parseOptionalCoord(safeRest.lat, -90, 90) !== null;
+    if (needsGps && (deliveryAddress.lat === null || deliveryAddress.lng === null)) {
+      // Automatically request mobile GPS when user taps Place Order
+      submitBtn.disabled = true;
+      submitBtn.textContent = 'Getting Mobile GPS...';
+      try {
+        const pos = await requestBrowserGps();
+        const acc = evaluateGpsAccuracy(pos.accuracyMeters);
+        deliveryAddress.lat = pos.lat;
+        deliveryAddress.lng = pos.lng;
+        deliveryAddress.accuracyMeters = acc.accuracyMeters;
+        deliveryAddress.locationConsent = true;
+        gpsAnchorLine1 = null;
+        persistActiveGpsDraft();
+        if (acc.isLowAccuracy) {
+          showToast(acc.warningMessage, 'error');
+          render(true);
+          return;
+        }
+        const chk = root.querySelector('#gps-consent-chk');
+        if (chk) chk.checked = true;
+        const badge = root.querySelector('#gps-status-badge');
+        if (badge) { badge.className = 'badge badge-success'; badge.textContent = `GPS Captured (±${acc.accuracyMeters}m)`; }
+      } catch (gpsErr) {
+        showToast(gpsErr.message || `GPS location zaroori hai: ${safeRest.name || 'restaurant'} ka ${safeRest.deliveryRadiusKm} km radius verify karne ke liye "Capture Current GPS" dabayein.`, 'error');
+        submitBtn.disabled = false;
+        submitBtn.textContent = origText;
+        return;
+      }
+    }
+
+    deliveryAddress.locationConsent = Boolean(root.querySelector('#gps-consent-chk')?.checked && deliveryAddress.lat !== null && deliveryAddress.lng !== null);
     submitBtn.disabled = true; submitBtn.textContent = 'Placing Order...';
     try {
       const payload = {
@@ -1255,10 +1433,26 @@ async function renderOrders(root) {
     root.querySelector('#btn-ord-signin').addEventListener('click', () => openAuthModal((u) => { currentUser = u; syncStaffPortalVisibility(); renderHeaderActions(); render(true); }));
     return;
   }
-  const orders = (appState.orders || []).filter((o) => o.customerUid === currentUser.uid || !SwadzyAPI.isLive);
+  const isStaffSessionOnCustomerPage = Boolean(SwadzyAPI.isLive && currentUser?.role && !['customer', 'superadmin', 'guest'].includes(currentUser.role));
+  const staffNoticeHtml = isStaffSessionOnCustomerPage
+    ? `<div class="card" style="background:var(--warning-bg);border-color:var(--warning);margin-bottom:14px">
+         <strong>Staff Account Active (${escapeHtml(currentUser.role)}):</strong> Aap isi browser me ${escapeHtml(currentUser.role)} portal par signed in hain. Customer ke live order updates dekhne ke liye Customer account se Sign In karein (ya alag browser/incognito use karein).
+       </div>`
+    : '';
+  const syncErrHtml = appState.ordersError
+    ? `<div class="card" style="background:var(--danger-bg);color:var(--danger);margin-bottom:12px;display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+         <span><strong>Live Sync Warning:</strong> ${escapeHtml(appState.ordersError)}</span>
+         <button type="button" class="btn btn-sm btn-outline" id="btn-retry-ord-sync">Refresh Now</button>
+       </div>`
+    : '';
+
+  const orders = (appState.orders || []).filter((o) => o.customerUid === currentUser.uid || currentUser.role === 'superadmin' || !SwadzyAPI.isLive);
+  syncOrdersPollingLoop();
   if (!orders.length) {
-    root.innerHTML = `<div class="empty-state"><h3>No orders yet</h3><p>Place your first Swadzy order to track it live here.</p><button class="btn btn-primary" id="btn-go-h">Explore Food</button></div>`;
+    root.innerHTML = `${staffNoticeHtml}${syncErrHtml}<div class="empty-state"><h3>No orders yet</h3><p>Place your first Swadzy order to track it live here.</p><div style="display:flex;gap:8px;justify-content:center;flex-wrap:wrap"><button class="btn btn-primary" id="btn-go-h">Explore Food</button>${SwadzyAPI.isLive ? '<button class="btn btn-outline" id="btn-refresh-empty-ord">Refresh Orders</button>' : ''}</div></div>`;
     root.querySelector('#btn-go-h').addEventListener('click', () => { activeTab = 'home'; syncNav(); render(true); });
+    root.querySelector('#btn-refresh-empty-ord')?.addEventListener('click', () => syncOrdersLiveFromServer(false));
+    root.querySelector('#btn-retry-ord-sync')?.addEventListener('click', () => syncOrdersLiveFromServer(false));
     return;
   }
 
@@ -1333,7 +1527,23 @@ async function renderOrders(root) {
   }));
 
   if (seq !== ordersRenderSeq || activeTab !== 'orders') return;
-  root.innerHTML = `<h2 style="margin-top:0">Your Orders &amp; Live Tracking</h2>${cards.join('')}`;
+  root.innerHTML = `
+    ${staffNoticeHtml}
+    ${syncErrHtml}
+    <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:12px">
+      <h2 style="margin:0">Your Orders &amp; Live Tracking</h2>
+      <div style="display:flex;align-items:center;gap:8px">
+        <span class="badge badge-success">&#9679; Live</span>
+        ${SwadzyAPI.isLive ? '<button type="button" class="btn btn-sm btn-outline" id="btn-refresh-orders">&#8635; Refresh Status</button>' : ''}
+      </div>
+    </div>
+    ${cards.join('')}`;
+  root.querySelector('#btn-refresh-orders')?.addEventListener('click', async (e) => {
+    const b = e.currentTarget; b.disabled = true; b.textContent = 'Refreshing...';
+    await syncOrdersLiveFromServer(false);
+    b.disabled = false; b.textContent = '↻ Refresh Status';
+  });
+  root.querySelector('#btn-retry-ord-sync')?.addEventListener('click', () => syncOrdersLiveFromServer(false));
   cleanupStaleMaps();
   mapRenderTasks.forEach((t) => renderOrderTrackingMap(t.mapId, t));
   root.querySelectorAll('[data-cancel]').forEach((b) => b.addEventListener('click', async () => {
@@ -1418,16 +1628,40 @@ function renderProfile(root) {
       if (profGpsStatus) profGpsStatus.textContent = 'Address changed — recapture GPS if needed';
     }
   });
-  root.querySelector('#btn-prof-cap-gps')?.addEventListener('click', async () => {
+  root.querySelector('#btn-prof-cap-gps')?.addEventListener('click', async (e) => {
+    const btn = e.currentTarget;
+    btn.disabled = true; btn.textContent = 'Locating...';
     try {
       const p = await requestBrowserGps();
+      const acc = evaluateGpsAccuracy(p.accuracyMeters);
       profNewAddrCoords = { lat: p.lat, lng: p.lng };
-      if (profGpsStatus) profGpsStatus.textContent = `GPS captured (±${p.accuracyMeters}m)`;
-      showToast(`GPS captured (±${p.accuracyMeters}m)`, 'success');
-    } catch (err) { showToast(err.message, 'error'); }
+      if (acc.isLowAccuracy) {
+        if (profGpsStatus) {
+          profGpsStatus.style.color = 'var(--warning)';
+          profGpsStatus.textContent = acc.warningMessage;
+        }
+        btn.textContent = 'Retry GPS';
+        showToast(acc.warningMessage, 'error');
+      } else {
+        if (profGpsStatus) {
+          profGpsStatus.style.color = 'var(--success)';
+          profGpsStatus.textContent = `GPS captured (±${acc.accuracyMeters}m)`;
+        }
+        btn.textContent = 'Capture GPS (Optional)';
+        showToast(`GPS captured (±${acc.accuracyMeters}m)`, 'success');
+      }
+    } catch (err) {
+      btn.textContent = 'Retry GPS';
+      showToast(err.message, 'error');
+    } finally {
+      btn.disabled = false;
+    }
   });
   profForm.addEventListener('submit', async (e) => {
     e.preventDefault(); const f = e.target;
+    const subBtn = f.querySelector('button[type="submit"]');
+    if (subBtn?.disabled) return;
+    if (subBtn) subBtn.disabled = true;
     const newAddr = {
       id: 'addr_' + Date.now().toString(36),
       label: f.label.value.trim(),
@@ -1463,10 +1697,14 @@ function renderProfile(root) {
       openAuthModal((u) => { currentUser = u; syncStaffPortalVisibility(); renderHeaderActions(); render(true); });
       return;
     }
+    const subBtn = e.target.querySelector('button[type="submit"]');
+    if (subBtn?.disabled) return;
+    if (subBtn) { subBtn.disabled = true; subBtn.textContent = 'Submitting...'; }
     try {
       await SwadzyAPI.createSupportTicket({ userUid: currentUser.uid, subject: e.target.subject.value, message: e.target.message.value });
       e.target.reset(); showToast('Support ticket submitted!', 'success');
     } catch (err) { showToast(err.message || 'Failed to submit ticket', 'error'); }
+    finally { if (subBtn) { subBtn.disabled = false; subBtn.textContent = 'Submit Ticket'; } }
   });
 }
 
@@ -1496,8 +1734,24 @@ document.getElementById('customer-root')?.addEventListener('focusout', () => {
   setTimeout(() => { if (pendingBackgroundRender && !isUserTypingInRoot()) render(false); }, 150);
 });
 document.querySelectorAll('.mobile-bottom-nav button').forEach((btn) => {
-  btn.addEventListener('click', () => { activeTab = btn.dataset.tab; syncNav(); render(true); });
+  btn.addEventListener('click', () => {
+    activeTab = btn.dataset.tab;
+    syncNav();
+    syncOrdersPollingLoop();
+    render(true);
+    if (activeTab === 'orders' && appState?.ordersError) syncOrdersLiveFromServer(true);
+  });
 });
+if (typeof document !== 'undefined') {
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden && activeTab === 'orders') syncOrdersLiveFromServer(true);
+  });
+}
+if (typeof window !== 'undefined') {
+  window.addEventListener('online', () => {
+    if (activeTab === 'orders' && appState?.ordersError) syncOrdersLiveFromServer(true);
+  });
+}
 
 SwadzyAPI.getPaymentConfig().then((cfg) => { paymentConfig = cfg; });
 render(true);
@@ -1517,9 +1771,10 @@ SwadzyAPI.subscribeAll((st) => {
   if (st.customerProfile?.uid && syncedProfileAddressUid !== st.customerProfile.uid && Array.isArray(st.customerProfile.savedAddresses) && st.customerProfile.savedAddresses.length) {
     syncedProfileAddressUid = st.customerProfile.uid;
     const firstSaved = sanitizeSavedAddress(st.customerProfile.savedAddresses[0]);
-    if (firstSaved) {
+    if (firstSaved && !deliveryAddress.line1 && parseOptionalCoord(deliveryAddress.lat, -90, 90) === null) {
       selectedAddressId = firstSaved.id;
       deliveryAddress = { ...firstSaved, locationConsent: firstSaved.lat !== null && firstSaved.lng !== null };
+      gpsAnchorLine1 = (firstSaved.lat !== null && firstSaved.lng !== null) ? (firstSaved.line1 || '').trim() : null;
     }
   }
   const newest = (st.notifications || [])[0];
@@ -1527,6 +1782,7 @@ SwadzyAPI.subscribeAll((st) => {
     if (lastNotifIdSeen !== null) triggerLocalBrowserNotification(newest.title, newest.body);
     lastNotifIdSeen = newest.notifId;
   }
+  syncOrdersPollingLoop();
   renderHeaderActions();
   if (!_custRQ) {
     _custRQ = true;

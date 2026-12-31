@@ -1,3 +1,56 @@
+# Swadzy V4.1.2 — Targeted Audit Bug Fixes (5 Fixes Only)
+
+## Fixed Issues
+1. **BUG 1 & BUG 2 (CRITICAL) — `GET /api/orders/my` Scalable `runQuery` + Error-Only Polling (`src/worker.js`, `public/js/api-service.js`, `public/js/app-customer.js`):**
+   - Added `fsRunQuery()` in `src/worker.js` and rewrote `handleCustomerOrdersMy` to query `customerOrders` (`where customerUid == uid`, `orderBy createdAt DESC`, `limit: 100`) and `riderLocations` (`where customerUid == uid`, `limit: 50`) using Firestore `:runQuery` instead of full-collection `fsList`. Uses the existing `(customerUid ASC, createdAt DESC)` composite index in `firestore.indexes.json`.
+   - Customer orders past the 4000-doc `fsList` limit are now returned accurately with reads proportional to the customer's own data.
+   - Updated `shouldPollMyOrders()` and `syncOrdersPollingLoop()` so fallback polling runs **only while the live Firestore listener is failing** (`ordersError` is truthy) and stops automatically as soon as the live listener recovers. Manual Refresh button preserved.
+2. **BUG 3 (CRITICAL) — Full Restaurant Staff Suspension & Reactivation (`src/worker.js`, `firestore.rules`):**
+   - `handleAdminToggleRestaurant` now queries all `restaurantStaff` via `fsRunQuery` and disables/revokes `staff_credentials` + `staff_sessions` for the owner AND every kitchen/manager staff member on suspension.
+   - On reactivation, any staff member disabled earlier by the owner (`restaurantStaff/{uid}.disabled === true`) stays disabled.
+   - Added restaurant-suspension enforcement in `handleLogin`, `requireAuth`, `handleRestaurantStaffCreate` (blocks creating staff while suspended even by superadmin), `handleRestaurantStaffToggle`, and `firestore.rules` (`isRestaurantOwner` verifies `restaurants/{restId}.suspended != true`).
+3. **BUG 4 (HIGH) — Delivered COD Cash Preserved After Wallet Refund (`src/reports.js`, `tests/v4.1.1-audit-fixes.test.mjs`):**
+   - Fixed `isCodCollected` in `buildDailyReport` so delivered COD orders subsequently refunded to wallet keep their collected rider cash in `totalRiderCodCollectedPaise` and `codCollectedTodayPaise`, while reporting `refundedOrders` and `refundedAmountPaise` separately. Corrected the wrong Audit 4 test assertion from `0` to `13500`.
+4. **BUG 5 (MEDIUM) — Low-Accuracy GPS (>200m) Hinglish Warning & Retry (`public/js/geo-utils.js`, `public/js/app-customer.js`):**
+   - Added `GPS_ACCURACY_WARN_METERS = 200` and `evaluateGpsAccuracy()` in `public/js/geo-utils.js`.
+   - When mobile GPS accuracy exceeds `200m` (e.g., `900m`), customer portals (Home, Checkout, Profile) show a clear Hinglish warning banner + toast and offer a **Retry GPS** button without faking coordinates or bypassing the delivery radius check.
+
+---
+
+# Swadzy V4.1.1 — Deep Security & Live-Testing Bug Audit Fixes
+
+## Fixed Confirmed Bugs (12 Total)
+1. **BUG-01 (CRITICAL — Live Customer Real-Time Order Status Fix):**
+   - `firestore.rules`: Added `'role' in request.auth.token`, `'sessionVersion' in request.auth.token`, and `'restaurantId' in request.auth.token` guards so regular customers without custom claims never hit Firestore Rules evaluation errors (`Property role is undefined`), and moved customer `request.auth.uid` checks before `isSuperAdmin()`.
+   - `public/js/firebase-client.js`: Switched to `initializeFirestore(app, { experimentalAutoDetectLongPolling: true })` so Android Chrome / mobile carrier networks never silently stall real-time `onSnapshot` updates.
+   - `public/js/api-service.js` + `src/worker.js` + `public/js/app-customer.js`: Surfaced listener errors instead of silent `() => {}`, added authenticated `GET /api/orders/my` fallback endpoint, added visibility/online/10s active-order fallback sync + manual Refresh button + clear warning if signed in as a staff role in the same browser.
+2. **BUG-02 (CRITICAL — Live Mobile GPS Fix):**
+   - `public/js/geo-utils.js`: Upgraded `requestBrowserGps()` to 2-stage real mobile GPS capture (8s high-accuracy satellite -> automatic 12s network/cell fallback on indoor timeout/unavailable; never fakes coords).
+   - `public/js/app-customer.js`: Fixed `clearCoordsOnManualAddressEdit` so typing address/landmark after tapping "Use GPS" / "Capture Current GPS" no longer wipes freshly captured mobile GPS (only clears stale coords when changing `line1` away from a *saved* address); added `Locating...` button states, session persistence, and automatic mobile GPS request on Checkout submit when required.
+   - `public/js/app-rider.js`: Added automatic fallback from high-accuracy to standard `watchPosition` on indoor GPS timeout.
+3. **BUG-03 (CRITICAL — Suspended Rider & Restaurant Re-Login Bypass):**
+   - `src/worker.js`: `handleAdminUpdateRider` and `handleAdminToggleRestaurant` now disable/reactivate BOTH `staff_credentials/{emailKey}` (bumping `sessionVersion`) AND `staff_sessions/{uid}`, blocking suspended accounts from re-logging in.
+4. **BUG-04 (CRITICAL — Double Settlement & Duplicate Mark-Paid Race):**
+   - `src/worker.js`: Converted `handleAdminGenerateSettlement` and `handleAdminMarkSettlementPaid` to Firestore transactions, stamping `settlementId` atomically onto each settled `adminOrders/{id}` with `updateTime` preconditions and rejecting duplicate `PAID` marks (`409`).
+5. **BUG-05 (HIGH — Kitchen Role Escalation):**
+   - `src/worker.js`: Restricted `role === 'kitchen'` in `handleOrderStatus` to `PREPARING` and `READY_FOR_PICKUP` only (`403` on `ACCEPTED`/`REJECTED`).
+6. **BUG-06 (HIGH — Non-Transactional Manual Rider Assignment & Legacy Job Coords):**
+   - `src/worker.js`: Converted `handleAdminAssignRider` to a Firestore transaction blocking assignment on terminal/in-flight orders; passed restaurant coords/phone to `buildRiderJobDoc` on `READY_FOR_PICKUP` and `handleAdminSyncRiderJobs`.
+7. **BUG-07 (HIGH — Map Popup XSS):**
+   - `public/js/map-view.js`: Escaped `pt.label` with `escapeHtml()` before Leaflet `bindPopup()`.
+8. **BUG-08 (HIGH — Concurrent Cron/Admin Duplicate SLA Alerts):**
+   - `src/worker.js`: Locked each overdue order transactionally with `{ updateTime }` in `checkUnacceptedOrdersAndAlert`.
+9. **BUG-09 (MEDIUM — Cross-Portal SW Cache Deletion):**
+   - `public/sw*.js`: Scoped each Service Worker's cache cleanup strictly to its own portal prefix (`swadzy-customer-`, `swadzy-restaurant-`, `swadzy-kitchen-`, `swadzy-rider-`) and bumped cache version to `v4.1.1`.
+10. **BUG-10 (MEDIUM — Kitchen KDS FCM Logout Leak):**
+    - `public/js/app-kitchen.js`: Wired `enableFcmPushNotifications` and `unregisterFcmPushToken()` on logout.
+11. **BUG-11 (MEDIUM — Daily Report Invalid Calendar Dates & Refunded Delivered Orders):**
+    - `src/reports.js`: Validated real calendar dates in `normalizeReportDateIst()` (rejects `2026-02-31`), tracked `refundedOrders`/`refundedAmountPaise`, and excluded refunded orders from net COD cash collected.
+12. **BUG-12 (MEDIUM — Double-Tap Protection):**
+    - `public/js/app-admin.js` & `public/js/app-customer.js`: Added button disable locks on async admin actions and customer address/support forms.
+
+---
+
 # Swadzy V4.1.0 — Phase 2 Upgrades Changelog
 
 ## Phase 2 Implemented Upgrades (100% Free Tier — Zero Paid Services, Zero New Dependencies)

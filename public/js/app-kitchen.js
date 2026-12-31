@@ -1,7 +1,7 @@
 import { getFirebaseServices } from './firebase-client.js';
 import { getVerifiedStaffSession, renderStaffLoginCard, workerApi, staffLogout } from './staff-auth.js';
 import { escapeHtml, formatTimeAgo, showToast, playOrderAlertTone, registerServiceWorker } from './ui-utils.js';
-import { triggerLocalBrowserNotification } from './notifications.js';
+import { triggerLocalBrowserNotification, enableFcmPushNotifications, unregisterFcmPushToken } from './notifications.js';
 
 registerServiceWorker('/sw-kitchen.js');
 
@@ -54,7 +54,8 @@ function render(mismatchInfo = null) {
     hdr.innerHTML = `
       ${session.role === 'restaurant' ? '<a class="btn btn-sm btn-secondary" href="/restaurant.html">&larr; Panel</a>' : ''}
       <button class="btn btn-sm btn-outline" id="btn-kds-logout">Logout</button>`;
-    hdr.querySelector('#btn-kds-logout').addEventListener('click', () => {
+    hdr.querySelector('#btn-kds-logout').addEventListener('click', async () => {
+      await unregisterFcmPushToken();
       if (unsub) { unsub(); unsub = null; }
       if (timerHandle) { clearInterval(timerHandle); timerHandle = null; }
       staffLogout(() => { session = null; orders = []; render(); });
@@ -143,6 +144,9 @@ async function startSession(sess) {
   render();
   const restId = session.claims?.restaurantId;
   if (!restId) { listenError = 'Missing restaurantId claim.'; render(); return; }
+  if (typeof Notification !== 'undefined' && Notification.permission === 'granted') {
+    enableFcmPushNotifications({ swPath: '/sw-kitchen.js', silent: true }).catch(() => {});
+  }
   const fb = await getFirebaseServices();
   unsub = fb.fsMod.onSnapshot(
     fb.fsMod.query(fb.fsMod.collection(fb.db, 'restaurantOrders'), fb.fsMod.where('restaurantId', '==', restId)),

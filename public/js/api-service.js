@@ -53,8 +53,42 @@ export function calculateCouponDiscountPaise(coupon, subtotalPaise) {
   return Math.min(cp.discountValue, cp.maxDiscountPaise ?? subtotalPaise, subtotalPaise);
 }
 
+/**
+ * BUG 1 FIX: Poll GET /api/orders/my ONLY while the real-time Firestore listener is failing.
+ * Stops polling automatically as soon as the live listener recovers (ordersError === '').
+ */
+export function shouldPollMyOrders({ isLive, activeTab, currentUser, ordersError }) {
+  return Boolean(
+    isLive &&
+    activeTab === 'orders' &&
+    currentUser &&
+    !currentUser.isGuest &&
+    currentUser.uid &&
+    (!currentUser.role || ['customer', 'superadmin'].includes(currentUser.role)) &&
+    Boolean(ordersError)
+  );
+}
+
 export const SwadzyAPI = {
   isLive: IS_LIVE_FIREBASE,
+
+  async fetchMyOrders() {
+    if (!IS_LIVE_FIREBASE) {
+      const st = loadDemoState();
+      return { ok: true, orders: st.orders || [], riderLocations: st.riderLocations || {} };
+    }
+    const fb = await getFb();
+    const user = fb.auth.currentUser;
+    if (!user) return { ok: true, orders: [], riderLocations: {} };
+    const idToken = await user.getIdToken();
+    const res = await fetch('/api/orders/my', {
+      method: 'GET',
+      headers: { Authorization: `Bearer ${idToken}` }
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || `Failed to refresh orders (${res.status})`);
+    return data;
+  },
 
   async getPaymentConfig() {
     if (!IS_LIVE_FIREBASE) return { codEnabled: true, razorpayEnabled: false, razorpayKeyId: null };
@@ -78,7 +112,7 @@ export const SwadzyAPI = {
       platformSettings: { brandName: 'Swadzy – Food Delivery', taxBps: 500, platformFeePaise: 500 },
       banners: [], categories: [], serviceZones: [], coupons: [], restaurants: [], menuItems: [],
       orders: [], riders: [], riderLocations: {}, reviews: [], supportTickets: [], auditLogs: [],
-      customerProfile: null, walletLedger: [], notifications: []
+      customerProfile: null, walletLedger: [], notifications: [], ordersError: '', ordersLastSyncMs: 0
     };
     const emit = () => active && callback({ ...state });
 
@@ -173,13 +207,37 @@ export const SwadzyAPI = {
               emit();
             }, () => {}
           ));
+          const fallbackPull = async () => {
+            try {
+              const fresh = await SwadzyAPI.fetchMyOrders();
+              if (!active) return;
+              if (Array.isArray(fresh.orders)) {
+                state.orders = fresh.orders;
+                state.ordersLastSyncMs = Date.now();
+                state.ordersError = '';
+              }
+              if (fresh.riderLocations && typeof fresh.riderLocations === 'object') {
+                state.riderLocations = fresh.riderLocations;
+              }
+              emit();
+            } catch (_) {}
+          };
+
           dataUnsubs.push(fsMod.onSnapshot(
             fsMod.query(fsMod.collection(db, 'customerOrders'), fsMod.where('customerUid', '==', user.uid)),
             (snap) => {
               state.orders = snap.docs.map((d) => ({ orderId: d.id, ...d.data() }))
                 .sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
+              state.ordersError = '';
+              state.ordersLastSyncMs = Date.now();
               emit();
-            }, () => {}
+            },
+            (err) => {
+              console.error('[Swadzy] customerOrders live listener error:', err);
+              state.ordersError = err?.message || err?.code || 'Live order sync interrupted';
+              emit();
+              fallbackPull();
+            }
           ));
           dataUnsubs.push(fsMod.onSnapshot(
             fsMod.query(fsMod.collection(db, 'riderLocations'), fsMod.where('customerUid', '==', user.uid)),
@@ -188,7 +246,8 @@ export const SwadzyAPI = {
               snap.docs.forEach((d) => { locMap[d.id] = d.data(); });
               state.riderLocations = locMap;
               emit();
-            }, () => {}
+            },
+            (err) => { console.error('[Swadzy] riderLocations listener error:', err); }
           ));
         }
       });

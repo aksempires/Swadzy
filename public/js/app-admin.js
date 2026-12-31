@@ -382,14 +382,17 @@ function render(mismatchInfo = null) {
       } catch (err) { showToast(err.message, 'error'); b.disabled = false; }
     }));
     root.querySelectorAll('[data-rfeat]').forEach((b) => b.addEventListener('click', async () => {
+      if (b.disabled) return; b.disabled = true;
       try { await workerApi('/api/admin/restaurant/update', { restaurantId: b.dataset.rfeat, featured: b.dataset.f === '1' }); showToast('Featured updated', 'success'); scheduleRender(true); }
-      catch (err) { showToast(err.message, 'error'); }
+      catch (err) { showToast(err.message, 'error'); b.disabled = false; }
     }));
     root.querySelectorAll('[data-rsus]').forEach((b) => b.addEventListener('click', async () => {
+      if (b.disabled) return;
       const sus = b.dataset.s === '1';
       if (!(await confirmDialog(sus ? 'Suspend Restaurant?' : 'Reactivate Restaurant?', 'Confirm this status change.', sus ? 'Suspend' : 'Reactivate'))) return;
+      b.disabled = true;
       try { await workerApi('/api/admin/restaurant/update', { restaurantId: b.dataset.rsus, suspended: sus, approvalStatus: sus ? 'suspended' : 'approved' }); showToast('Status updated', 'info'); scheduleRender(true); }
-      catch (err) { showToast(err.message, 'error'); }
+      catch (err) { showToast(err.message, 'error'); b.disabled = false; }
     }));
   } else if (activeTab === 'riders') {
     root.innerHTML = `
@@ -430,20 +433,27 @@ function render(mismatchInfo = null) {
       finally { btn.disabled = false; btn.textContent = '+ Create Rider'; }
     });
     root.querySelectorAll('[data-codrec]').forEach((b) => b.addEventListener('click', async () => {
+      if (b.disabled) return;
       if (!(await confirmDialog('Reconcile Rider COD?', `Confirm rider deposited ${formatINR(Number(b.dataset.amt))} cash?`, 'Mark Settled'))) return;
+      b.disabled = true;
       try { await workerApi('/api/admin/rider/cod-reconcile', { riderUid: b.dataset.codrec, amountPaise: Number(b.dataset.amt) }); showToast('COD reconciled!', 'success'); }
-      catch (err) { showToast(err.message, 'error'); }
+      catch (err) { showToast(err.message, 'error'); b.disabled = false; }
     }));
     root.querySelectorAll('[data-inc]').forEach((b) => b.addEventListener('click', async () => {
+      if (b.disabled) return;
       if (!(await confirmDialog('Credit Rider Incentive?', 'Credit ₹50 performance incentive to this rider?', 'Credit ₹50'))) return;
+      b.disabled = true;
       try { await workerApi('/api/admin/rider/incentive', { riderUid: b.dataset.inc, amountPaise: 5000, reason: 'Admin performance bonus' }); showToast('Incentive credited!', 'success'); }
       catch (err) { showToast(err.message, 'error'); }
+      finally { b.disabled = false; }
     }));
     root.querySelectorAll('[data-ridsus]').forEach((b) => b.addEventListener('click', async () => {
+      if (b.disabled) return;
       const sus = b.dataset.s === '1';
       if (!(await confirmDialog(sus ? 'Suspend Rider?' : 'Reactivate Rider?', 'Confirm rider access change.', sus ? 'Suspend' : 'Reactivate'))) return;
+      b.disabled = true;
       try { await workerApi('/api/admin/rider/update', { riderUid: b.dataset.ridsus, suspended: sus, approvalStatus: sus ? 'suspended' : 'approved' }); showToast('Rider updated', 'info'); }
-      catch (err) { showToast(err.message, 'error'); }
+      catch (err) { showToast(err.message, 'error'); b.disabled = false; }
     }));
   } else if (activeTab === 'customers') {
     root.innerHTML = `
@@ -505,20 +515,26 @@ function render(mismatchInfo = null) {
         adminOrders.map((o) => [o.orderId, o.restaurantName, o.orderStatus, o.paymentStatus, ((o.grossTotalPaise ?? o.totalPaise ?? 0) / 100).toFixed(2), ((o.marginPaise || 0) / 100).toFixed(2), o.createdAt]));
     });
     root.querySelectorAll('[data-assign]').forEach((b) => b.addEventListener('click', async () => {
+      if (b.disabled) return;
       const sel = document.getElementById(`assign-${b.dataset.assign}`);
       if (!sel) return;
+      b.disabled = true;
       try { await workerApi('/api/admin/rider/assign', { orderId: b.dataset.assign, riderUid: sel.value }); showToast('Rider assigned!', 'success'); }
-      catch (err) { showToast(err.message, 'error'); }
+      catch (err) { showToast(err.message, 'error'); b.disabled = false; }
     }));
     root.querySelectorAll('[data-acancel]').forEach((b) => b.addEventListener('click', async () => {
+      if (b.disabled) return;
       if (!(await confirmDialog('Cancel Order?', `Force-cancel order #${b.dataset.acancel}?`, 'Cancel Order'))) return;
+      b.disabled = true;
       try { await workerApi('/api/orders/cancel', { orderId: b.dataset.acancel, reason: 'Cancelled by Super Admin' }); showToast('Order cancelled', 'info'); }
-      catch (err) { showToast(err.message, 'error'); }
+      catch (err) { showToast(err.message, 'error'); b.disabled = false; }
     }));
     root.querySelectorAll('[data-refund]').forEach((b) => b.addEventListener('click', async () => {
+      if (b.disabled) return;
       if (!(await confirmDialog('Issue Wallet Refund?', `Refund full order amount for #${b.dataset.refund} to customer wallet?`, 'Issue Refund'))) return;
+      b.disabled = true;
       try { await workerApi('/api/admin/refunds/create', { orderId: b.dataset.refund, mode: 'WALLET', reason: 'Admin refund' }); showToast('Refund credited to customer wallet!', 'success'); }
-      catch (err) { showToast(err.message, 'error'); }
+      catch (err) { showToast(err.message, 'error'); b.disabled = false; }
     }));
   } else if (activeTab === 'finance') {
     const now = Date.now();
@@ -619,13 +635,19 @@ function render(mismatchInfo = null) {
     });
     root.querySelector('#adm-settle-form').addEventListener('submit', async (e) => {
       e.preventDefault();
+      const btn = e.target.querySelector('button[type="submit"]');
+      if (btn?.disabled) return;
+      if (btn) { btn.disabled = true; btn.textContent = 'Generating...'; }
       try { await workerApi('/api/admin/settlements/generate', { restaurantId: e.target.restaurantId.value }); showToast('Settlement generated!', 'success'); }
       catch (err) { showToast(err.message, 'error'); }
+      finally { if (btn) { btn.disabled = false; btn.textContent = 'Generate Settlement Statement'; } }
     });
     root.querySelectorAll('[data-spaid]').forEach((b) => b.addEventListener('click', async () => {
+      if (b.disabled) return;
       if (!(await confirmDialog('Mark Settlement Paid?', `Confirm bank/UPI transfer completed for ${b.dataset.spaid}?`, 'Mark Paid'))) return;
+      b.disabled = true;
       try { await workerApi('/api/admin/settlements/mark-paid', { settlementId: b.dataset.spaid, referenceNo: 'MANUAL_BANK_TRANSFER' }); showToast('Marked as PAID!', 'success'); }
-      catch (err) { showToast(err.message, 'error'); }
+      catch (err) { showToast(err.message, 'error'); b.disabled = false; }
     }));
   } else if (activeTab === 'content') {
     root.innerHTML = `

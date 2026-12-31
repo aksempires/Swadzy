@@ -3,6 +3,7 @@
  * Zero paid API keys, zero npm packages, Node-safe (no top-level window access).
  */
 import { parseOptionalCoord } from './geo-utils.js';
+import { escapeHtml } from './ui-utils.js';
 
 const LEAFLET_CSS = 'https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.css';
 const LEAFLET_JS = 'https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.js';
@@ -123,7 +124,7 @@ export async function renderOrderTrackingMap(containerId, { restaurant = null, r
       iconSize: [34, 34],
       iconAnchor: [17, 17]
     });
-    L.marker([pt.lat, pt.lng], { icon: divIcon }).addTo(map).bindPopup(`<strong>${pt.label}</strong>`);
+    L.marker([pt.lat, pt.lng], { icon: divIcon }).addTo(map).bindPopup(`<strong>${escapeHtml(pt.label)}</strong>`);
     latLngs.push([pt.lat, pt.lng]);
   }
 
