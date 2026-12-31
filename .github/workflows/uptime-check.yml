@@ -9,36 +9,12 @@ jobs:
   check-uptime:
     runs-on: ubuntu-latest
     steps:
-      - name: Check live website status
+      - name: Check Swadzy Live Status
         run: |
-          URLS=(
-            "https://swadzy.empiresaks.workers.dev"
-          )
-
-          FAILED=0
-
-          for URL in "${URLS[@]}"; do
-            RESULT=$(curl -sS -L -o /dev/null -w "%{http_code} %{time_total}" --max-time 15 --retry 2 --retry-delay 5 "$URL" 2>/dev/null) || true
-            HTTP_CODE=$(echo "$RESULT" | awk '{print $1}')
-            TIME_TOTAL=$(echo "$RESULT" | awk '{print $2}')
-
-            if ! [[ "$HTTP_CODE" =~ ^[0-9]+$ ]]; then
-              HTTP_CODE=000
-              TIME_TOTAL="N/A"
-            fi
-
-            echo "URL: $URL | Status: $HTTP_CODE | Time: ${TIME_TOTAL}s"
-
-            if [ "$HTTP_CODE" -lt 200 ] || [ "$HTTP_CODE" -ge 400 ]; then
-              echo "ALERT: $URL down hai (HTTP Status: $HTTP_CODE)"
-              FAILED=1
-            fi
-          done
-
-          if [ "$FAILED" -ne 0 ]; then
+          STATUS=$(curl -sL --max-time 15 -o /dev/null -w "%{http_code}" https://swadzy.empiresaks.workers.dev)
+          echo "HTTP Status: $STATUS"
+          if [ "$STATUS" -ne 200 ]; then
+            echo "Website down! Status code: $STATUS"
             exit 1
           fi
-
-          echo "Website bilkul theek chal rahi hai."
-concurrency:
-  
+          echo "Website is UP!"
