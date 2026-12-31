@@ -28,9 +28,25 @@ export function assertValidDocId(id, label = 'ID') {
   return clean;
 }
 
+/**
+ * Strictly parses an optional latitude/longitude coordinate.
+ * Treats null, undefined, empty/whitespace strings, booleans, NaN, and out-of-range
+ * values as null ("no location") instead of coercing to 0 (Null Island ~9127 km bug).
+ */
+export function parseOptionalCoord(val, min = -180, max = 180) {
+  if (val === null || val === undefined || typeof val === 'boolean') return null;
+  if (typeof val === 'string' && val.trim() === '') return null;
+  const num = Number(val);
+  if (!Number.isFinite(num) || num < min || num > max) return null;
+  return num;
+}
+
 export function haversineKm(lat1, lng1, lat2, lng2) {
-  const a1 = Number(lat1), o1 = Number(lng1), a2 = Number(lat2), o2 = Number(lng2);
-  if (![a1, o1, a2, o2].every(Number.isFinite)) return null;
+  const a1 = parseOptionalCoord(lat1, -90, 90);
+  const o1 = parseOptionalCoord(lng1, -180, 180);
+  const a2 = parseOptionalCoord(lat2, -90, 90);
+  const o2 = parseOptionalCoord(lng2, -180, 180);
+  if (a1 === null || o1 === null || a2 === null || o2 === null) return null;
   const rad = (d) => (d * Math.PI) / 180;
   const dLat = rad(a2 - a1);
   const dLng = rad(o2 - o1);
@@ -247,15 +263,22 @@ export function computeDeliveryFeePaise({ rest, customerAddress = null, platform
   const freeKm = Math.max(0, Number(platformSettings?.deliveryBaseKm ?? 3));
   const maxRadiusKm = Number(rest?.deliveryRadiusKm ?? platformSettings?.defaultDeliveryRadiusKm ?? 0);
 
+  const cLat = parseOptionalCoord(customerAddress?.lat, -90, 90);
+  const cLng = parseOptionalCoord(customerAddress?.lng, -180, 180);
+  const rLat = parseOptionalCoord(rest?.lat, -90, 90);
+  const rLng = parseOptionalCoord(rest?.lng, -180, 180);
+
   let distanceKm = null;
-  if (
-    customerAddress &&
-    Number.isFinite(Number(customerAddress.lat)) &&
-    Number.isFinite(Number(customerAddress.lng)) &&
-    Number.isFinite(Number(rest?.lat)) &&
-    Number.isFinite(Number(rest?.lng))
-  ) {
-    distanceKm = haversineKm(rest.lat, rest.lng, customerAddress.lat, customerAddress.lng);
+  if (cLat !== null && cLng !== null && rLat !== null && rLng !== null) {
+    distanceKm = haversineKm(rLat, rLng, cLat, cLng);
+  }
+
+  // Option B: GPS is mandatory whenever restaurant has a delivery radius configured
+  if (maxRadiusKm > 0 && rLat !== null && rLng !== null && distanceKm === null) {
+    throw Object.assign(
+      new Error(`GPS location zaroori hai: ${rest?.name || 'restaurant'} ka ${maxRadiusKm} km delivery radius verify karne ke liye "Capture Current GPS" dabayein.`),
+      { status: 400 }
+    );
   }
 
   if (distanceKm !== null && maxRadiusKm > 0 && distanceKm > maxRadiusKm) {

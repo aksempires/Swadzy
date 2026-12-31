@@ -357,16 +357,31 @@ await test('V4 Integration 3: Restaurant Staff RBAC (Kitchen staff can update KD
   assert.equal((await api('/api/restaurant/staff/toggle', { staffUid: cr.data.staffUid, disabled: true }, restTok)).status, 200);
 });
 
-await test('V4 Integration 4: Payment config, webhook verification, banners, categories, zones, refund & broadcast', async () => {
+await test('V4 Integration 4: Payment config (disabled by default), webhook gated by ENABLE_ONLINE_PAYMENT, banners, categories, zones & broadcast', async () => {
   const pCfg = await api('/api/payments/config', null, null, 'GET');
   assert.equal(pCfg.status, 200);
   assert.equal(pCfg.data.razorpayEnabled, false);
+  assert.equal(pCfg.data.onlinePaymentLabel, 'Abhi available nahi');
 
-  // Valid webhook signature accepted, invalid rejected
+  // Webhook blocked while online payment setting is OFF (even if webhook secret exists)
   const whBody = JSON.stringify({ event: 'payment.captured', payload: { payment: { entity: { id: 'pay_1', notes: {} } } } });
   const goodSig = await hmacSha256Hex('wh_secret_v4', whBody);
-  assert.equal((await api('/api/payments/razorpay/webhook', whBody, null, 'POST', { 'X-Razorpay-Signature': 'bad' })).status, 401);
-  assert.equal((await api('/api/payments/razorpay/webhook', whBody, null, 'POST', { 'X-Razorpay-Signature': goodSig })).status, 200);
+  const blockedWh = await api('/api/payments/razorpay/webhook', whBody, null, 'POST', { 'X-Razorpay-Signature': goodSig });
+  assert.equal(blockedWh.status, 503);
+  assert.match(blockedWh.data.error, /Abhi available nahi/i);
+
+  // When server setting ENABLE_ONLINE_PAYMENT is turned ON with valid keys, webhook signature check runs
+  env.ENABLE_ONLINE_PAYMENT = 'true';
+  env.RAZORPAY_KEY_ID = 'rzp_test_123456';
+  env.RAZORPAY_KEY_SECRET = 'rzp_secret_123456';
+  try {
+    assert.equal((await api('/api/payments/razorpay/webhook', whBody, null, 'POST', { 'X-Razorpay-Signature': 'bad' })).status, 401);
+    assert.equal((await api('/api/payments/razorpay/webhook', whBody, null, 'POST', { 'X-Razorpay-Signature': goodSig })).status, 200);
+  } finally {
+    delete env.ENABLE_ONLINE_PAYMENT;
+    delete env.RAZORPAY_KEY_ID;
+    delete env.RAZORPAY_KEY_SECRET;
+  }
 
   // Content management
   assert.equal((await api('/api/admin/banners/save', { title: 'V4 Launch Offer', subtitle: 'Free delivery!' }, admTok)).status, 200);

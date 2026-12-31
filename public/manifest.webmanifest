@@ -1,9 +1,9 @@
 {
-  "id": "/customer-app",
-  "name": "Swadzy",
+  "id": "/?app=customer",
+  "name": "Swadzy \u2013 Food Delivery",
   "short_name": "Swadzy",
   "description": "Order fresh food from your favorite local restaurants with live tracking.",
-  "start_url": "/",
+  "start_url": "/index.html",
   "scope": "/",
   "display": "standalone",
   "orientation": "portrait-primary",

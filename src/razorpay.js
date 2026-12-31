@@ -1,8 +1,13 @@
 /**
- * SWADZY V4.0 — RAZORPAY PAYMENT GATEWAY MODULE
+ * SWADZY V4.0.4 — RAZORPAY PAYMENT GATEWAY MODULE
  * Server-side order creation, HMAC-SHA256 payment & webhook signature verification, and refunds.
- * NOTE: Remains cleanly disabled unless RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET are configured.
+ * HARD RULE: Online payment is OFF by default and controlled by one server-side setting:
+ *   ENABLE_ONLINE_PAYMENT="true" (plus valid RAZORPAY_KEY_ID & RAZORPAY_KEY_SECRET).
+ * Even if Razorpay keys exist in env, online payment stays disabled until ENABLE_ONLINE_PAYMENT="true".
  */
+
+export const ONLINE_PAYMENT_DISABLED_LABEL = 'Abhi available nahi';
+export const ONLINE_PAYMENT_DISABLED_MESSAGE = 'Online Payment abhi available nahi hai. Kripya Cash on Delivery (COD) chunein.';
 
 function hexFromBuffer(buf) {
   return Array.from(new Uint8Array(buf)).map((b) => b.toString(16).padStart(2, '0')).join('');
@@ -23,6 +28,11 @@ export function isRazorpayConfigured(env) {
   if (!id || !secret) return false;
   if (/YOUR_|REPLACE_|PLACEHOLDER/i.test(id) || /YOUR_|REPLACE_|PLACEHOLDER/i.test(secret)) return false;
   return /^rzp_(test|live)_/.test(id);
+}
+
+export function isOnlinePaymentEnabled(env) {
+  const flag = String(env?.ENABLE_ONLINE_PAYMENT ?? '').trim().toLowerCase();
+  return (flag === 'true' || flag === '1') && isRazorpayConfigured(env);
 }
 
 export async function hmacSha256Hex(secret, message) {
@@ -51,8 +61,8 @@ export async function verifyRazorpayWebhookSignature({ rawBody, signature, webho
 }
 
 export async function createRazorpayOrder(env, { amountPaise, currency = 'INR', receipt, notes = {} }) {
-  if (!isRazorpayConfigured(env)) {
-    throw Object.assign(new Error('Razorpay payment gateway is not configured on this server.'), { status: 503 });
+  if (!isOnlinePaymentEnabled(env)) {
+    throw Object.assign(new Error(ONLINE_PAYMENT_DISABLED_MESSAGE), { status: 503 });
   }
   const amount = Math.round(Number(amountPaise || 0));
   if (amount < 100) {
@@ -75,8 +85,8 @@ export async function createRazorpayOrder(env, { amountPaise, currency = 'INR', 
 }
 
 export async function createRazorpayRefund(env, { paymentId, amountPaise, notes = {} }) {
-  if (!isRazorpayConfigured(env)) {
-    throw Object.assign(new Error('Razorpay payment gateway is not configured on this server.'), { status: 503 });
+  if (!isOnlinePaymentEnabled(env)) {
+    throw Object.assign(new Error(ONLINE_PAYMENT_DISABLED_MESSAGE), { status: 503 });
   }
   const auth = btoa(`${env.RAZORPAY_KEY_ID}:${env.RAZORPAY_KEY_SECRET}`);
   const res = await fetch(`https://api.razorpay.com/v1/payments/${encodeURIComponent(paymentId)}/refund`, {

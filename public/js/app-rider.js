@@ -1,20 +1,12 @@
 import { getFirebaseServices } from './firebase-client.js';
 import { getVerifiedStaffSession, renderStaffLoginCard, workerApi, staffLogout } from './staff-auth.js';
 import { STATUS_LABELS, statusBadgeClass } from './state-machine.js';
-import {
-  requestBrowserGps,
-  computeDistanceAndEta,
-  geocodeAddressSafe,
-  haversineMeters,
-  isValidCoords,
-  isLocationStale,
-  buildExternalNavUrl
-} from './geo-utils.js';
-import { renderOrUpdateTrackingMap, cleanupDetachedMaps } from './map-tracker.js';
-import { escapeHtml, formatINR, formatTimeAgo, showToast, confirmDialog, playOrderAlertTone, registerServiceWorker } from './ui-utils.js';
+import { requestBrowserGps } from './geo-utils.js';
+import { escapeHtml, formatINR, formatTimeAgo, showToast, playOrderAlertTone, registerServiceWorker } from './ui-utils.js';
 import { openNotificationsModal, triggerLocalBrowserNotification } from './notifications.js';
+import { renderOrderTrackingMap, cleanupStaleMaps, buildNavigationUrl, sanitizeTelHref } from './map-view.js';
 
-registerServiceWorker('/Rider/sw.js', '/Rider');
+registerServiceWorker('/sw-rider.js');
 
 let session = null;
 let riderProfile = null;
@@ -27,131 +19,56 @@ let unsubs = [];
 let listenError = '';
 let lastAvailCount = 0;
 let pendingRender = false;
-let renderSeq = 0;
-
-// Live GPS state
 let gpsWatchId = null;
 let gpsActiveOrderId = null;
-let gpsLastCoords = null;
-let gpsLastSentMs = 0;
-let gpsLastSentCoords = null;
-let gpsStatusText = 'GPS paused — enable when starting delivery.';
-let gpsErrorState = '';
-let pendingGpsSyncPayload = null;
-
-// Cache geocoded addresses per orderId (only when order lacks saved coordinates)
-const orderDestCoordsCache = new Map();
+let lastRiderGps = null;
 
 function clearUnsubs() {
   unsubs.forEach((u) => { try { u && u(); } catch (_) {} });
   unsubs = [];
 }
 
-async function stopGpsWatch({ notifyServer = false } = {}) {
-  const prevOrderId = gpsActiveOrderId;
+function stopGpsWatch() {
   if (gpsWatchId !== null && 'geolocation' in navigator) {
     try { navigator.geolocation.clearWatch(gpsWatchId); } catch (_) {}
   }
   gpsWatchId = null;
   gpsActiveOrderId = null;
-  pendingGpsSyncPayload = null;
-  gpsStatusText = 'GPS sharing stopped.';
-  if (notifyServer && prevOrderId && session) {
-    try { await workerApi('/api/rider/location', { orderId: prevOrderId, active: false }); } catch (_) {}
-  }
-}
-
-async function pushLocationToBackend(payload) {
-  try {
-    await workerApi('/api/rider/location', payload);
-    gpsLastSentMs = Date.now();
-    gpsLastSentCoords = { lat: payload.lat, lng: payload.lng };
-    pendingGpsSyncPayload = null;
-    gpsErrorState = '';
-    gpsStatusText = `Live GPS active (±${payload.accuracyMeters}m)`;
-  } catch (err) {
-    pendingGpsSyncPayload = payload;
-    gpsErrorState = err.message || 'Network unavailable — will retry automatically.';
-  }
 }
 
 function startRealGpsForOrder(orderId) {
   if (!('geolocation' in navigator)) {
-    gpsErrorState = 'GPS is not supported by this browser.';
-    showToast(gpsErrorState, 'error');
-    scheduleRender(true);
+    showToast('GPS is not supported by this browser.', 'error');
     return;
   }
   stopGpsWatch();
   gpsActiveOrderId = orderId;
-  gpsErrorState = '';
-  gpsStatusText = 'Acquiring GPS lock...';
-
+  let lastSent = 0;
   gpsWatchId = navigator.geolocation.watchPosition(
     async (pos) => {
-      const lat = pos.coords.latitude;
-      const lng = pos.coords.longitude;
-      const accuracyMeters = Math.round(pos.coords.accuracy || 15);
       const now = Date.now();
-      gpsLastCoords = { lat, lng, accuracyMeters, timestampMs: now };
-
-      if (accuracyMeters > 1500) {
-        gpsErrorState = `Poor GPS accuracy (±${accuracyMeters}m). Move outdoors for a clearer signal.`;
-        scheduleRender();
-        return;
-      }
-
-      const elapsedMs = now - gpsLastSentMs;
-      const movedM = gpsLastSentCoords
-        ? haversineMeters(gpsLastSentCoords.lat, gpsLastSentCoords.lng, lat, lng)
-        : Infinity;
-
-      // Smart battery & Firestore write throttling: send only if moved >= 15m or >= 10s elapsed
-      if (elapsedMs >= 10000 || movedM >= 15) {
-        const speedKmh = Number.isFinite(pos.coords.speed) && pos.coords.speed >= 0
-          ? Number((pos.coords.speed * 3.6).toFixed(1))
-          : null;
-        const heading = Number.isFinite(pos.coords.heading) && pos.coords.heading >= 0
-          ? Math.round(pos.coords.heading)
-          : null;
-        await pushLocationToBackend({
+      if (now - lastSent < 8000) return; // throttle updates to once per 8s
+      lastSent = now;
+      try {
+        lastRiderGps = { lat: pos.coords.latitude, lng: pos.coords.longitude, label: 'You (Live)' };
+        await workerApi('/api/rider/location', {
           orderId,
-          lat,
-          lng,
-          accuracyMeters,
-          heading,
-          speedKmh,
-          clientTimestampMs: now,
+          lat: pos.coords.latitude,
+          lng: pos.coords.longitude,
+          accuracyMeters: Math.round(pos.coords.accuracy || 15),
           active: true
         });
-        scheduleRender();
-      }
+      } catch (_) {}
     },
     (err) => {
-      if (err.code === 1) {
-        gpsErrorState = 'GPS permission denied. Enable location access in browser settings to share live tracking.';
-        stopGpsWatch();
-      } else if (err.code === 2) {
-        gpsErrorState = 'GPS disabled or signal unavailable. Please turn on device location.';
-      } else {
-        gpsErrorState = 'GPS timed out — retrying automatically...';
-      }
-      showToast(gpsErrorState, 'error');
+      showToast(err.code === 1 ? 'GPS permission denied. Location sharing stopped.' : 'GPS signal unavailable.', 'error');
+      stopGpsWatch();
       scheduleRender(true);
     },
-    { enableHighAccuracy: true, timeout: 15000, maximumAge: 8000 }
+    { enableHighAccuracy: true, timeout: 12000, maximumAge: 10000 }
   );
-  showToast('Live GPS sharing enabled for active delivery.', 'success');
+  showToast('Live GPS sharing enabled (real device location).', 'success');
   scheduleRender(true);
-}
-
-// Recover safely when mobile network returns
-if (typeof window !== 'undefined') {
-  window.addEventListener('online', () => {
-    if (pendingGpsSyncPayload && gpsActiveOrderId && session) {
-      pushLocationToBackend({ ...pendingGpsSyncPayload, clientTimestampMs: Date.now() }).then(() => scheduleRender());
-    }
-  });
 }
 
 function isTypingOtp() {
@@ -166,38 +83,18 @@ function scheduleRender(force = false) {
   render();
 }
 
-async function resolveOrderDestinationCoords(job) {
-  const snap = job.deliveryAddressSnapshot;
-  if (isValidCoords(snap)) {
-    return { lat: Number(snap.lat), lng: Number(snap.lng), source: 'ORDER_PIN' };
-  }
-  if (orderDestCoordsCache.has(job.orderId)) {
-    return orderDestCoordsCache.get(job.orderId);
-  }
-  const addressQuery = [snap?.line1, snap?.landmark, snap?.city].filter(Boolean).join(', ');
-  if (addressQuery.length >= 6) {
-    const geocoded = await geocodeAddressSafe(addressQuery);
-    orderDestCoordsCache.set(job.orderId, geocoded);
-    return geocoded;
-  }
-  orderDestCoordsCache.set(job.orderId, null);
-  return null;
-}
-
-async function render(mismatchInfo = null) {
-  const seq = ++renderSeq;
+function render(mismatchInfo = null) {
   const root = document.getElementById('rider-root');
   const hdr = document.getElementById('header-actions');
   if (!session) {
-    cleanupDetachedMaps();
     if (hdr) hdr.innerHTML = '';
     renderStaffLoginCard(
       root,
-      'Swadzy Delivery Partner Login',
-      'Sign in with your delivery partner email & password created by Swadzy Admin.',
+      'Rider Login V4.0',
+      'Sign in with your rider email & password created by Swadzy Admin.',
       (newSess) => {
         if (newSess.role !== 'rider') {
-          showToast(`This account is "${newSess.role}". Use a Delivery Partner account here.`, 'error');
+          showToast(`This account is "${newSess.role}". Use a Rider account here.`, 'error');
           render({ mismatchRole: newSess.role, mismatchEmail: newSess.email });
           return;
         }
@@ -213,7 +110,7 @@ async function render(mismatchInfo = null) {
   if (hdr) {
     hdr.innerHTML = `
       <button class="btn btn-sm ${isOnline ? 'btn-success' : 'btn-outline'}" id="btn-rider-online">${isOnline ? 'Online' : 'Offline'}</button>
-      <button class="btn btn-sm btn-secondary notif-btn" id="btn-rider-notifs" aria-label="Notifications">&#128276;${unread ? `<span class="notif-dot">${unread}</span>` : ''}</button>
+      <button class="btn btn-sm btn-secondary notif-btn" id="btn-rider-notifs">&#128276;${unread ? `<span class="notif-dot">${unread}</span>` : ''}</button>
       <button class="btn btn-sm btn-outline" id="btn-rider-logout">Logout</button>`;
     hdr.querySelector('#btn-rider-online').addEventListener('click', async (e) => {
       e.currentTarget.disabled = true;
@@ -221,31 +118,21 @@ async function render(mismatchInfo = null) {
         let coords = {};
         if (!isOnline) {
           try { const g = await requestBrowserGps(); coords = { lat: g.lat, lng: g.lng }; } catch (_) {}
-        } else {
-          // Stop live GPS sharing when rider goes offline
-          await stopGpsWatch({ notifyServer: true });
         }
         await workerApi('/api/rider/availability', { availability: !isOnline, ...coords });
         showToast(!isOnline ? 'You are now ONLINE for deliveries.' : 'You are now OFFLINE.', 'info');
       } catch (err) { showToast(err.message, 'error'); e.currentTarget.disabled = false; }
     });
     hdr.querySelector('#btn-rider-notifs').addEventListener('click', () => openNotificationsModal(notifications));
-    hdr.querySelector('#btn-rider-logout').addEventListener('click', async () => {
-      await stopGpsWatch({ notifyServer: true });
+    hdr.querySelector('#btn-rider-logout').addEventListener('click', () => {
+      stopGpsWatch();
       clearUnsubs();
-      cleanupDetachedMaps();
       staffLogout(() => { session = null; riderProfile = null; openJobs = []; myJobs = []; render(); });
     });
   }
 
   const myActive = myJobs.filter((j) => j.orderStatus !== 'DELIVERED' && j.orderStatus !== 'CANCELLED');
   const myHistory = myJobs.filter((j) => j.orderStatus === 'DELIVERED' || j.orderStatus === 'CANCELLED');
-
-  // Safety guard: automatically stop GPS if active job ended (delivered or cancelled)
-  if (gpsActiveOrderId && !myActive.some((j) => j.orderId === gpsActiveOrderId)) {
-    stopGpsWatch();
-  }
-
   const available = openJobs.filter((j) =>
     j.orderStatus === 'READY_FOR_PICKUP' &&
     !(Array.isArray(j.rejectedByUids) && j.rejectedByUids.includes(session.uid))
@@ -264,110 +151,57 @@ async function render(mismatchInfo = null) {
     </div>`;
 
   if (activeTab === 'jobs') {
-    const mapQueue = [];
-    const activeCards = await Promise.all(myActive.map(async (j) => {
-      const gpsOn = gpsActiveOrderId === j.orderId;
-      const destCoords = await resolveOrderDestinationCoords(j);
-      const pickupCoords = isValidCoords({ lat: j.restaurantLat, lng: j.restaurantLng })
-        ? { lat: Number(j.restaurantLat), lng: Number(j.restaurantLng) }
-        : null;
-      const currentRiderCoords = isValidCoords(gpsLastCoords)
-        ? { lat: gpsLastCoords.lat, lng: gpsLastCoords.lng }
-        : (isValidCoords({ lat: riderProfile?.lastLat, lng: riderProfile?.lastLng })
-          ? { lat: Number(riderProfile.lastLat), lng: Number(riderProfile.lastLng) }
-          : null);
+    root.innerHTML = `
+      ${listenError ? `<div class="card" style="background:var(--danger-bg);color:var(--danger);margin-bottom:14px"><strong>Sync Error:</strong> ${escapeHtml(listenError)}</div>` : ''}
+      <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:10px">
+        <h2 style="margin:0">Rider Delivery Desk</h2>
+        <span class="badge ${isOnline ? 'badge-success' : 'badge-danger'}">${isOnline ? 'Available for Dispatch' : 'Offline Mode'}</span>
+      </div>
+      ${tabsHtml}
 
-      const navTarget = (j.orderStatus === 'RIDER_ASSIGNED' && pickupCoords) ? pickupCoords : destCoords;
-      const etaInfo = (currentRiderCoords && navTarget)
-        ? await computeDistanceAndEta(currentRiderCoords, navTarget)
-        : null;
-
-      const mapId = `rider-job-map-${j.orderId}`;
-      if (currentRiderCoords || destCoords || pickupCoords) {
-        mapQueue.push({
-          mapId,
-          riderCoords: currentRiderCoords,
-          destCoords,
-          pickupCoords,
-          routeCoords: etaInfo?.routeCoords || null,
-          riderLabel: 'Your Location',
-          destLabel: j.deliveryAddressSnapshot?.label || 'Customer Delivery Drop',
-          pickupLabel: j.restaurantName || 'Restaurant Pickup'
-        });
-      }
-
-      const addressFull = [j.deliveryAddressSnapshot?.line1, j.deliveryAddressSnapshot?.landmark].filter(Boolean).join(', ');
-      const navUrl = buildExternalNavUrl(navTarget || destCoords, currentRiderCoords, addressFull);
-      const gpsStale = gpsLastCoords ? isLocationStale(gpsLastCoords.timestampMs) : false;
-
-      return `
+      ${myActive.length ? `<h3>My Active Jobs (${myActive.length})</h3>` + myActive.map((j) => {
+        const gpsOn = gpsActiveOrderId === j.orderId;
+        const custTel = sanitizeTelHref(j.customerPhone || j.deliveryAddressSnapshot?.phone);
+        const restTel = sanitizeTelHref(j.restaurantPhone);
+        const targetCoord = j.orderStatus === 'RIDER_ASSIGNED'
+          ? { lat: j.restaurantLat, lng: j.restaurantLng }
+          : { lat: j.deliveryAddressSnapshot?.lat, lng: j.deliveryAddressSnapshot?.lng };
+        const navUrl = buildNavigationUrl(lastRiderGps || (riderProfile ? { lat: riderProfile.lastLat, lng: riderProfile.lastLng } : null), targetCoord);
+        return `
         <div class="card" style="border:2px solid var(--brand-orange);margin-bottom:14px">
           <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:6px">
             <strong>#${escapeHtml(j.orderId)} — ${escapeHtml(j.restaurantName)}</strong>
             <span class="badge ${statusBadgeClass(j.orderStatus)}">${escapeHtml(STATUS_LABELS[j.orderStatus] || j.orderStatus)}</span>
           </div>
-
-          <p style="margin:8px 0;font-size:0.9rem;line-height:1.45">
-            <strong>Customer Drop:</strong> ${escapeHtml(j.deliveryAddressSnapshot?.line1 || 'Customer address')}${j.deliveryAddressSnapshot?.landmark ? ` (${escapeHtml(j.deliveryAddressSnapshot.landmark)})` : ''}<br/>
-            ${j.customerInstructions ? `<strong>Delivery Instructions:</strong> ${escapeHtml(j.customerInstructions)}<br/>` : ''}
-            <strong>Est. Payout:</strong> ${formatINR(j.riderPayPaise || 2500)} &middot;
-            <strong>Collect:</strong> ${j.amountToCollectPaise > 0 ? `<strong style="color:var(--danger)">COD ${formatINR(j.amountToCollectPaise)}</strong>` : 'Prepaid'}
+          <p style="margin:8px 0;font-size:0.9rem">
+            <strong>Drop:</strong> ${escapeHtml(j.deliveryAddressSnapshot?.line1 || 'Customer address')}${j.deliveryAddressSnapshot?.landmark ? ` (${escapeHtml(j.deliveryAddressSnapshot.landmark)})` : ''}<br/>
+            <strong>Distance:</strong> ${j.distanceKm ? `${j.distanceKm} km` : 'Standard'} • <strong>Est. Payout:</strong> ${formatINR(j.riderPayPaise || 2500)}<br/>
+            <strong>Collect:</strong> ${j.amountToCollectPaise > 0 ? `COD ${formatINR(j.amountToCollectPaise)}` : 'Prepaid'}
           </p>
-
-          <div class="live-map-panel" aria-label="Delivery Navigation Map">
-            <div class="live-map-stats">
-              <div>
-                <strong>${j.orderStatus === 'RIDER_ASSIGNED' ? 'Route to Pickup / Drop' : 'Route to Customer'}</strong>
-                <div style="font-size:0.78rem;color:var(--text-secondary)">
-                  ${etaInfo
-                    ? `${escapeHtml(etaInfo.distanceLabel)} &middot; <strong>${escapeHtml(etaInfo.etaLabel)}</strong>`
-                    : (destCoords ? 'Turn on Live GPS to calculate route &amp; ETA' : 'Customer GPS pin unavailable — follow saved text address')}
-                </div>
-              </div>
-              <div style="display:flex;gap:6px;flex-wrap:wrap">
-                ${navUrl ? `<a class="btn btn-sm btn-outline" href="${escapeHtml(navUrl)}" target="_blank" rel="noopener noreferrer" aria-label="Open external navigation">&#128506; Navigate</a>` : ''}
-                <button type="button" class="btn btn-sm btn-secondary" data-call-cust="${escapeHtml(j.orderId)}" aria-label="Call Customer">&#128222; Call Customer</button>
-              </div>
-            </div>
-            ${(currentRiderCoords || destCoords || pickupCoords)
-              ? `<div id="${escapeHtml(mapId)}" class="live-map-canvas" role="region" aria-label="Rider route map"></div>`
-              : `<div class="map-fallback-box">Enable Live GPS to see your position &amp; route on the map.</div>`}
-            <div class="live-map-footer">
-              <span>${gpsErrorState ? escapeHtml(gpsErrorState) : (gpsOn ? `${escapeHtml(gpsStatusText)}${gpsStale ? ' (Stale)' : ''}` : 'GPS sharing off — enable during delivery')}</span>
-              ${destCoords?.geocoded ? '<span class="badge badge-info">Geocoded address</span>' : ''}
-            </div>
+          <div class="call-action-row">
+            ${custTel ? `<a class="btn btn-sm btn-success" href="${escapeHtml(custTel)}">&#128222; Call Customer</a>` : ''}
+            ${restTel ? `<a class="btn btn-sm btn-outline" href="${escapeHtml(restTel)}">&#128222; Call Restaurant</a>` : ''}
+            ${navUrl ? `<a class="btn btn-sm btn-secondary" href="${escapeHtml(navUrl)}" target="_blank" rel="noopener">&#129517; Navigate</a>` : ''}
           </div>
-
+          <div class="tracking-map-box" id="rider-map-${escapeHtml(j.orderId)}" aria-label="Delivery route map"><div class="map-fallback-note">Loading delivery map...</div></div>
           <div style="margin:10px 0;display:flex;gap:8px;flex-wrap:wrap;align-items:center">
-            <button type="button" class="btn btn-sm ${gpsOn ? 'btn-danger' : 'btn-success'}" data-gps="${escapeHtml(j.orderId)}">${gpsOn ? 'Stop Live GPS Sharing' : 'Start Live GPS Sharing'}</button>
-            ${gpsOn ? '<span class="badge badge-success">Sharing Live GPS</span>' : '<span style="font-size:0.78rem;color:var(--text-secondary)">Location is shared only with this order&apos;s customer while active.</span>'}
+            <button class="btn btn-sm ${gpsOn ? 'btn-danger' : 'btn-secondary'}" data-gps="${escapeHtml(j.orderId)}">${gpsOn ? 'Stop Live GPS Sharing' : 'Share Live GPS (Opt-In)'}</button>
+            ${gpsOn ? '<span class="badge badge-info">GPS Active</span>' : '<span style="font-size:0.78rem;color:var(--text-secondary)">Privacy: GPS only shares while active.</span>'}
           </div>
-
           ${j.orderStatus === 'RIDER_ASSIGNED' ? `
             <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:10px">
               <input class="input" id="pick-otp-${escapeHtml(j.orderId)}" inputmode="numeric" maxlength="6" placeholder="Pickup OTP" style="max-width:140px;min-height:38px" />
-              <button type="button" class="btn btn-primary btn-sm" data-pickup="${escapeHtml(j.orderId)}">Confirm Pickup</button>
-              <button type="button" class="btn btn-danger btn-sm" data-reject="${escapeHtml(j.orderId)}">Release Job</button>
+              <button class="btn btn-primary btn-sm" data-pickup="${escapeHtml(j.orderId)}">Confirm Pickup</button>
+              <button class="btn btn-danger btn-sm" data-reject="${escapeHtml(j.orderId)}">Release Job</button>
             </div>` : ''}
           ${j.orderStatus === 'OUT_FOR_DELIVERY' ? `
             <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:10px">
-              <input class="input" id="del-otp-${escapeHtml(j.orderId)}" inputmode="numeric" maxlength="6" placeholder="Customer 4-digit PIN" style="max-width:170px;min-height:38px" />
+              <input class="input" id="del-otp-${escapeHtml(j.orderId)}" inputmode="numeric" maxlength="6" placeholder="Delivery OTP" style="max-width:140px;min-height:38px" />
               ${j.amountToCollectPaise > 0 ? `<label style="font-size:0.85rem;display:flex;align-items:center;gap:4px"><input type="checkbox" id="cod-${escapeHtml(j.orderId)}" /> COD Received</label>` : ''}
-              <button type="button" class="btn btn-success btn-sm" data-deliver="${escapeHtml(j.orderId)}" data-cod="${j.amountToCollectPaise > 0 ? '1' : '0'}">Complete Delivery</button>
+              <button class="btn btn-success btn-sm" data-deliver="${escapeHtml(j.orderId)}" data-cod="${j.amountToCollectPaise > 0 ? '1' : '0'}">Complete Delivery</button>
             </div>` : ''}
         </div>`;
-    }));
-
-    if (seq !== renderSeq || activeTab !== 'jobs') return;
-    root.innerHTML = `
-      ${listenError ? `<div class="card" style="background:var(--danger-bg);color:var(--danger);margin-bottom:14px"><strong>Sync Error:</strong> ${escapeHtml(listenError)}</div>` : ''}
-      <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:10px">
-        <h2 style="margin:0">Swadzy Delivery Partner</h2>
-        <span class="badge ${isOnline ? 'badge-success' : 'badge-danger'}">${isOnline ? 'Online for Dispatch' : 'Offline Mode'}</span>
-      </div>
-      ${tabsHtml}
-
-      ${myActive.length ? `<h3>My Active Deliveries (${myActive.length})</h3>${activeCards.join('')}` : ''}
+      }).join('') : ''}
 
       <h3>Available Pickup Jobs (${available.length})</h3>
       <div class="grid-2">
@@ -379,23 +213,17 @@ async function render(mismatchInfo = null) {
             </div>
             <p style="font-size:0.86rem;color:var(--text-secondary);margin:8px 0">
               <strong>Drop:</strong> ${escapeHtml(j.deliveryAddressSnapshot?.line1 || '-')}<br/>
-              <strong>Distance:</strong> ${j.distanceKm ? `${j.distanceKm} km` : 'Standard'} &middot; <strong>Payout:</strong> ${formatINR(j.riderPayPaise || 2500)}<br/>
+              <strong>Distance:</strong> ${j.distanceKm ? `${j.distanceKm} km` : 'Standard'} • <strong>Payout:</strong> ${formatINR(j.riderPayPaise || 2500)}<br/>
               <strong>Collect:</strong> ${j.amountToCollectPaise > 0 ? `COD ${formatINR(j.amountToCollectPaise)}` : 'Prepaid'}
             </p>
             <div style="display:flex;gap:8px;flex-wrap:wrap">
-              <button type="button" class="btn btn-success btn-sm" data-claim="${escapeHtml(j.orderId)}">Accept Job</button>
-              <button type="button" class="btn btn-danger btn-sm" data-reject="${escapeHtml(j.orderId)}">Reject</button>
+              <button class="btn btn-success btn-sm" data-claim="${escapeHtml(j.orderId)}">Accept Job</button>
+              <button class="btn btn-danger btn-sm" data-reject="${escapeHtml(j.orderId)}">Reject</button>
             </div>
           </div>`).join('') : '<div class="empty-state">No jobs waiting for pickup right now.</div>'}
       </div>
     `;
-
-    cleanupDetachedMaps();
-    for (const cfg of mapQueue) {
-      renderOrUpdateTrackingMap(cfg.mapId, cfg);
-    }
   } else if (activeTab === 'earnings') {
-    cleanupDetachedMaps();
     const completed = Number(riderProfile?.completedDeliveries || myHistory.filter((j) => j.orderStatus === 'DELIVERED').length);
     const rejected = Number(riderProfile?.rejectedCount || 0);
     const acceptRate = (completed + rejected) > 0 ? Math.round((completed / (completed + rejected)) * 100) : 100;
@@ -417,7 +245,6 @@ async function render(mismatchInfo = null) {
         </tr>`).join('') : '<tr><td colspan="5">No COD ledger entries yet.</td></tr>'}
       </tbody></table></div>`;
   } else {
-    cleanupDetachedMaps();
     root.innerHTML = `
       <h2 style="margin:0 0 10px">Delivery History (${myHistory.length})</h2>
       ${tabsHtml}
@@ -432,50 +259,31 @@ async function render(mismatchInfo = null) {
       </tbody></table></div>`;
   }
 
+  if (activeTab === 'jobs') {
+    cleanupStaleMaps();
+    myActive.forEach((j) => {
+      renderOrderTrackingMap(`rider-map-${j.orderId}`, {
+        restaurant: { name: j.restaurantName || 'Restaurant', lat: j.restaurantLat, lng: j.restaurantLng },
+        rider: lastRiderGps || (riderProfile ? { lat: riderProfile.lastLat, lng: riderProfile.lastLng, label: 'You' } : null),
+        customer: { label: j.deliveryAddressSnapshot?.line1 || 'Customer Drop', lat: j.deliveryAddressSnapshot?.lat, lng: j.deliveryAddressSnapshot?.lng }
+      });
+    });
+  }
   root.querySelectorAll('[data-rt]').forEach((b) => b.addEventListener('click', () => { activeTab = b.dataset.rt; render(); }));
-  root.querySelectorAll('[data-gps]').forEach((b) => b.addEventListener('click', async () => {
+  root.querySelectorAll('[data-gps]').forEach((b) => b.addEventListener('click', () => {
     const id = b.dataset.gps;
-    if (gpsActiveOrderId === id) {
-      await stopGpsWatch({ notifyServer: true });
-      showToast('Live GPS sharing stopped.', 'info');
-      render();
-    } else {
-      startRealGpsForOrder(id);
-    }
-  }));
-  root.querySelectorAll('[data-call-cust]').forEach((b) => b.addEventListener('click', async () => {
-    const id = b.dataset.callCust;
-    const orig = b.innerHTML;
-    b.disabled = true;
-    b.textContent = 'Checking...';
-    try {
-      const contact = await workerApi('/api/orders/contact', { orderId: id });
-      if (!contact?.available || !contact.telHref) {
-        showToast('Customer contact unavailable', 'info');
-      } else {
-        const ok = await confirmDialog(
-          `Call ${contact.name || 'Customer'}?`,
-          `${contact.privacyNotice || 'This opens your phone dialer directly for active delivery coordination.'} (${contact.phone})`,
-          'Call Customer'
-        );
-        if (ok) window.location.href = contact.telHref;
-      }
-    } catch (err) {
-      showToast(err.message || 'Customer contact unavailable', 'error');
-    } finally {
-      b.disabled = false;
-      b.innerHTML = orig;
-    }
+    if (gpsActiveOrderId === id) { stopGpsWatch(); showToast('Live GPS sharing stopped.', 'info'); render(); }
+    else startRealGpsForOrder(id);
   }));
   root.querySelectorAll('[data-claim]').forEach((b) => b.addEventListener('click', async () => {
     const orig = b.textContent; b.disabled = true; b.textContent = 'Accepting...';
-    try { await workerApi('/api/rider/claim', { orderId: b.dataset.claim }); showToast('Job accepted! Start Live GPS to navigate.', 'success'); }
+    try { await workerApi('/api/rider/claim', { orderId: b.dataset.claim }); showToast('Job accepted!', 'success'); }
     catch (err) { showToast(err.message, 'error'); b.disabled = false; b.textContent = orig; }
   }));
   root.querySelectorAll('[data-reject]').forEach((b) => b.addEventListener('click', async () => {
     const orig = b.textContent; b.disabled = true; b.textContent = 'Updating...';
     try {
-      if (gpsActiveOrderId === b.dataset.reject) await stopGpsWatch({ notifyServer: true });
+      if (gpsActiveOrderId === b.dataset.reject) stopGpsWatch();
       await workerApi('/api/rider/reject', { orderId: b.dataset.reject });
       showToast('Job skipped/released.', 'info');
     } catch (err) { showToast(err.message, 'error'); b.disabled = false; b.textContent = orig; }
@@ -485,22 +293,19 @@ async function render(mismatchInfo = null) {
     const otp = (document.getElementById(`pick-otp-${id}`)?.value || '').trim();
     if (!otp) return showToast('Enter the Pickup OTP from the restaurant.', 'error');
     const orig = b.textContent; b.disabled = true; b.textContent = 'Verifying...';
-    try {
-      await workerApi('/api/rider/pickup', { orderId: id, pickupOtp: otp });
-      showToast('Pickup confirmed! Out for delivery.', 'success');
-      if (gpsActiveOrderId !== id) startRealGpsForOrder(id);
-    } catch (err) { showToast(err.message, 'error'); b.disabled = false; b.textContent = orig; }
+    try { await workerApi('/api/rider/pickup', { orderId: id, pickupOtp: otp }); showToast('Pickup confirmed! Out for delivery.', 'success'); }
+    catch (err) { showToast(err.message, 'error'); b.disabled = false; b.textContent = orig; }
   }));
   root.querySelectorAll('[data-deliver]').forEach((b) => b.addEventListener('click', async () => {
     const id = b.dataset.deliver;
     const otp = (document.getElementById(`del-otp-${id}`)?.value || '').trim();
-    if (!otp) return showToast('Enter the Customer 4-digit Delivery PIN.', 'error');
+    if (!otp) return showToast('Enter the Customer Delivery OTP.', 'error');
     const needsCod = b.dataset.cod === '1';
     const codCollected = needsCod ? Boolean(document.getElementById(`cod-${id}`)?.checked) : true;
     const orig = b.textContent; b.disabled = true; b.textContent = 'Completing...';
     try {
       await workerApi('/api/rider/deliver', { orderId: id, deliveryOtp: otp, codCollected });
-      if (gpsActiveOrderId === id) await stopGpsWatch({ notifyServer: false });
+      if (gpsActiveOrderId === id) stopGpsWatch();
       showToast('Delivery completed & payout credited!', 'success');
     } catch (err) { showToast(err.message, 'error'); b.disabled = false; b.textContent = orig; }
   }));

@@ -1,13 +1,13 @@
 {
-  "id": "/restaurant-app",
-  "name": "Swadzy Restaurant Partner",
-  "short_name": "Swadzy Restaurant",
-  "description": "Manage live orders, menu, stock, staff and settlements for your Swadzy restaurant.",
-  "start_url": "/Restaurant",
-  "scope": "/Restaurant",
+  "id": "/restaurant.html",
+  "name": "Swadzy Partner \u2013 Restaurant",
+  "short_name": "Swadzy Partner",
+  "description": "Manage incoming orders, menu, stock, staff, and settlements for your restaurant.",
+  "start_url": "/restaurant.html",
+  "scope": "/",
   "display": "standalone",
   "orientation": "portrait-primary",
-  "theme_color": "#340808",
+  "theme_color": "#F25222",
   "background_color": "#FFFBF7",
   "icons": [
     {

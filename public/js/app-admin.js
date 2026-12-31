@@ -4,7 +4,7 @@ import { normalizeCoupon } from './api-service.js';
 import { STATUS_LABELS, statusBadgeClass } from './state-machine.js';
 import { escapeHtml, formatINR, formatTimeAgo, showToast, confirmDialog, exportRowsToCsv, registerServiceWorker } from './ui-utils.js';
 
-registerServiceWorker('/sw.js', '/');
+registerServiceWorker();
 
 let session = null;
 let restaurants = [];
@@ -18,7 +18,7 @@ let zones = [];
 let settlements = [];
 let refunds = [];
 let platformSettings = {
-  brandName: 'Swadzy', taxBps: 500, platformFeePaise: 500,
+  brandName: 'Swadzy – Food Delivery', taxBps: 500, platformFeePaise: 500,
   defaultCommissionBps: 1500, baseDeliveryFeePaise: 2500, deliveryBaseKm: 3, deliveryPerKmPaise: 0,
   peakHourEnabled: false, peakHourChargePaise: 0, autoAssignRider: false,
   riderBasePayPaise: 2000, riderPerKmPayPaise: 500, markupRoundingMode: 'NEAREST_PRICE_POINT', markupPriceStepPaise: 1000, supportPhone: '', supportEmail: ''

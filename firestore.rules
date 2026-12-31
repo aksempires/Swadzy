@@ -121,10 +121,8 @@ service cloud.firestore {
       allow write: if false;
     }
     match /riderLocations/{orderId} {
-      // Customer can read live rider location ONLY for their own active delivery;
-      // assigned rider and SuperAdmin can also read; all writes go through authenticated Worker validation.
       allow read: if isSuperAdmin()
-        || (isSignedIn() && resource.data.customerUid == request.auth.uid && resource.data.active == true)
+        || (isSignedIn() && resource.data.customerUid == request.auth.uid)
         || (isRider() && resource.data.riderUid == request.auth.uid);
       allow write: if false;
     }

@@ -1,11 +1,11 @@
 import { computeCustomerUnitPricePaise } from './pricing-utils.js';
 const KEY = 'swadzy_demo_sandbox_v1';
-const ch = typeof BroadcastChannel !== 'undefined' ? new BroadcastChannel('swadzy_demo_sync') : null;
+const ch = (typeof window !== 'undefined' && typeof BroadcastChannel !== 'undefined') ? new BroadcastChannel('swadzy_demo_sync') : null;
 const subs = new Set();
 
 function seed() {
   return {
-    platformSettings: { brandName: 'Swadzy', tagline: 'Fresh Local Flavors, Delivered Fast', taxBps: 500, platformFeePaise: 500, commissionBps: 1500, supportPhone: '+91-98765-43210', supportEmail: 'support@swadzy.demo', serviceZones: ['Central Zone', 'Market Road', 'College Square', 'Station Road'] },
+    platformSettings: { brandName: 'Swadzy – Food Delivery', tagline: 'Fresh Local Flavors, Delivered Fast', taxBps: 500, platformFeePaise: 500, commissionBps: 1500, supportPhone: '+91-98765-43210', supportEmail: 'support@swadzy.demo', serviceZones: ['Central Zone', 'Market Road', 'College Square', 'Station Road'] },
     banners: [
       { bannerId: 'ban_1', title: 'Flat 20% OFF on Orders Above ₹199', subtitle: 'Use code SWADZY20 at checkout', target: 'SWADZY20', active: true },
       { bannerId: 'ban_2', title: 'Flat ₹50 OFF Weekend Feast', subtitle: 'Use code FLAT50 on orders above ₹249', target: 'FLAT50', active: true }
@@ -46,7 +46,9 @@ export function saveDemoState(st, bc = true) {
 }
 export function subscribeDemoState(fn) { subs.add(fn); fn(loadDemoState()); return () => subs.delete(fn); }
 if (ch) ch.onmessage = () => { const s = loadDemoState(); subs.forEach((fn) => fn(s)); };
-window.addEventListener('storage', (e) => { if (e.key === KEY) { const s = loadDemoState(); subs.forEach((fn) => fn(s)); } });
+if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+  window.addEventListener('storage', (e) => { if (e.key === KEY) { const s = loadDemoState(); subs.forEach((fn) => fn(s)); } });
+}
 
 const TR = { PLACED: ['ACCEPTED','REJECTED','CANCELLED'], ACCEPTED: ['PREPARING','CANCELLED'], PREPARING: ['READY_FOR_PICKUP','CANCELLED'], READY_FOR_PICKUP: ['RIDER_ASSIGNED','CANCELLED'], RIDER_ASSIGNED: ['PICKED_UP','READY_FOR_PICKUP','CANCELLED'], PICKED_UP: ['OUT_FOR_DELIVERY','DELIVERED','CANCELLED'], OUT_FOR_DELIVERY: ['DELIVERED','CANCELLED'], DELIVERED: [], REJECTED: [], CANCELLED: [] };
 export function assertDemoTransition(c, n) { if (!TR[c] || !TR[c].includes(n)) throw new Error(`Invalid transition ${c} -> ${n}`); }

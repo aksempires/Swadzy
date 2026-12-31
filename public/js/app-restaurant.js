@@ -3,7 +3,7 @@ import { getVerifiedStaffSession, renderStaffLoginCard, workerApi, staffLogout }
 import { STATUS_LABELS, statusBadgeClass } from './state-machine.js';
 import { escapeHtml, formatINR, formatTimeAgo, showToast, confirmDialog, playOrderAlertTone, exportRowsToCsv, registerServiceWorker } from './ui-utils.js';
 
-registerServiceWorker('/Restaurant/sw.js', '/Restaurant');
+registerServiceWorker('/sw-restaurant.js');
 
 let session = null;
 let restaurantDoc = null;
@@ -36,7 +36,7 @@ function renderHeader() {
   if (!hdr) return;
   if (!session) { hdr.innerHTML = ''; return; }
   hdr.innerHTML = `
-    <a class="btn btn-sm btn-secondary" href="/Kitchen">Swadzy Dining</a>
+    <a class="btn btn-sm btn-secondary" href="/kitchen.html">Kitchen KDS</a>
     <button class="btn btn-sm btn-outline" id="btn-rest-logout">Logout</button>`;
   hdr.querySelector('#btn-rest-logout').addEventListener('click', () => {
     clearUnsubs();
@@ -97,7 +97,7 @@ function render(mismatchInfo = null) {
     if (sidebar) sidebar.style.display = 'none';
     renderStaffLoginCard(
       root,
-      'Swadzy Restaurant Partner Login',
+      'Restaurant Partner Login',
       'Sign in with your restaurant email & password provided by Swadzy Admin.',
       (newSess) => {
         if (newSess.role !== 'restaurant') {
