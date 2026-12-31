@@ -96,8 +96,8 @@ await test('Audit 2 (BUG-02): geo-utils 2-stage mobile GPS fallback & app-custom
   assert.ok(geo.includes('enableHighAccuracy: true') && geo.includes('enableHighAccuracy: false'));
   const cust = readRel('public/js/app-customer.js');
   assert.ok(cust.includes('gpsAnchorLine1'), 'Only clears coords when changing away from a saved address');
-  assert.ok(cust.includes('Getting Mobile GPS...'), 'Auto-triggers mobile GPS on checkout if needed');
-});
+  assert.ok(cust.includes('let autoGpsCaptured = false;') && cust.includes('await requestBrowserGps()'), 'Auto-triggers mobile GPS on checkout if needed');
+  
 
 await test('Audit 3 (BUG-07, BUG-09, BUG-10): Map XSS escaped, SW caches isolated by portal prefix, Kitchen KDS unregisters FCM', () => {
   const mv = readRel('public/js/map-view.js');
