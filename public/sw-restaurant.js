@@ -1,4 +1,4 @@
-const CACHE_NAME = 'swadzy-restaurant-v4.0.4';
+const CACHE_NAME = 'swadzy-restaurant-v4.1.0';
 const PRECACHE_ASSETS = [
   '/offline.html',
   '/restaurant.html',
@@ -16,6 +16,45 @@ self.addEventListener('activate', (e) => {
     caches.keys()
       .then((ks) => Promise.all(ks.filter((k) => k !== CACHE_NAME && k.startsWith('swadzy-')).map((k) => caches.delete(k))))
       .then(() => self.clients.claim())
+  );
+});
+
+self.addEventListener('push', (e) => {
+  let payload = {};
+  try {
+    payload = e.data ? e.data.json() : {};
+  } catch (_) {
+    payload = { notification: { title: 'Swadzy Update', body: e.data ? e.data.text() : '' } };
+  }
+  const notif = payload.notification || {};
+  const data = payload.data || {};
+  const title = notif.title || data.title || 'Swadzy – Food Delivery';
+  const body = notif.body || data.body || 'You have a new order update.';
+  const targetUrl = data.url || (payload.fcmOptions && payload.fcmOptions.link) || '/restaurant.html';
+  const tag = notif.tag || data.tag || 'swadzy-push';
+
+  e.waitUntil(
+    self.registration.showNotification(title, {
+      body,
+      icon: notif.icon || '/assets/logo/icon-192.png',
+      badge: '/assets/logo/favicon.png',
+      tag,
+      renotify: true,
+      data: { url: targetUrl, orderId: data.orderId || null, type: data.type || 'order' }
+    })
+  );
+});
+
+self.addEventListener('notificationclick', (e) => {
+  e.notification.close();
+  const targetUrl = (e.notification.data && e.notification.data.url) || '/restaurant.html';
+  e.waitUntil(
+    self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((clientList) => {
+      for (const client of clientList) {
+        if (client.url.includes(targetUrl) && 'focus' in client) return client.focus();
+      }
+      if (self.clients.openWindow) return self.clients.openWindow(targetUrl);
+    })
   );
 });
 

@@ -2,6 +2,7 @@ import { getFirebaseServices } from './firebase-client.js';
 import { getVerifiedStaffSession, renderStaffLoginCard, workerApi, staffLogout } from './staff-auth.js';
 import { STATUS_LABELS, statusBadgeClass } from './state-machine.js';
 import { escapeHtml, formatINR, formatTimeAgo, showToast, confirmDialog, playOrderAlertTone, exportRowsToCsv, registerServiceWorker } from './ui-utils.js';
+import { openNotificationsModal, enableFcmPushNotifications, unregisterFcmPushToken } from './notifications.js';
 
 registerServiceWorker('/sw-restaurant.js');
 
@@ -11,6 +12,7 @@ let menuItems = [];
 let orders = [];
 let settlements = [];
 let staffList = [];
+let notifications = [];
 let activeTab = 'orders'; // orders | menu | reports | staff | profile
 let orderFilter = 'active'; // active | history
 let editingItemId = null;
@@ -35,12 +37,18 @@ function renderHeader() {
   const hdr = document.getElementById('header-actions');
   if (!hdr) return;
   if (!session) { hdr.innerHTML = ''; return; }
+  const unread = notifications.filter((n) => !n.read).length;
   hdr.innerHTML = `
+    <button class="btn btn-sm btn-secondary notif-btn" id="btn-rest-notifs" aria-label="Notifications">&#128276;${unread ? `<span class="notif-dot">${unread}</span>` : ''}</button>
     <a class="btn btn-sm btn-secondary" href="/kitchen.html">Kitchen KDS</a>
     <button class="btn btn-sm btn-outline" id="btn-rest-logout">Logout</button>`;
-  hdr.querySelector('#btn-rest-logout').addEventListener('click', () => {
+  hdr.querySelector('#btn-rest-notifs').addEventListener('click', () => {
+    openNotificationsModal(notifications, () => renderHeader(), { swPath: '/sw-restaurant.js' });
+  });
+  hdr.querySelector('#btn-rest-logout').addEventListener('click', async () => {
+    await unregisterFcmPushToken();
     clearUnsubs();
-    staffLogout(() => { session = null; restaurantDoc = null; menuItems = []; orders = []; settlements = []; staffList = []; renderHeader(); render(); });
+    staffLogout(() => { session = null; restaurantDoc = null; menuItems = []; orders = []; settlements = []; staffList = []; notifications = []; renderHeader(); render(); });
   });
 }
 
@@ -429,8 +437,15 @@ async function startSession(sess) {
     fsMod.onSnapshot(fsMod.query(fsMod.collection(db, 'restaurantStaff'), fsMod.where('restaurantId', '==', restId)), (snap) => {
       staffList = snap.docs.map((d) => ({ staffUid: d.id, ...d.data() }));
       scheduleRender();
+    }, () => {}),
+    fsMod.onSnapshot(fsMod.query(fsMod.collection(db, 'notifications'), fsMod.where('targetUid', '==', session.uid)), (snap) => {
+      notifications = snap.docs.map((d) => ({ notifId: d.id, ...d.data() })).sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
+      renderHeader();
     }, () => {})
   );
+  if (typeof Notification !== 'undefined' && Notification.permission === 'granted') {
+    enableFcmPushNotifications({ swPath: '/sw-restaurant.js', silent: true }).catch(() => {});
+  }
 }
 
 document.querySelectorAll('[data-rtab]').forEach((b) => b.addEventListener('click', () => {

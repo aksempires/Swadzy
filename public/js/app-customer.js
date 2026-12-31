@@ -4,7 +4,7 @@ import { renderEnvBanner, openAuthModal, getCurrentDemoUser, subscribeAuthState,
 import { ORDER_STEPS, STATUS_LABELS, statusBadgeClass } from './state-machine.js';
 import { computeDistanceAndEta, requestBrowserGps, isLocationStale, haversineKm, parseOptionalCoord } from './geo-utils.js';
 import { escapeHtml, formatINR, formatTimeAgo, showToast, confirmDialog, registerServiceWorker } from './ui-utils.js';
-import { openNotificationsModal, triggerLocalBrowserNotification } from './notifications.js';
+import { openNotificationsModal, triggerLocalBrowserNotification, enableFcmPushNotifications, unregisterFcmPushToken } from './notifications.js';
 import { resolveVariantFinalPricePaise, computeCustomerUnitPricePaise, getDishPriceRangePaise } from './pricing-utils.js';
 import { renderOrderTrackingMap, cleanupStaleMaps, sanitizeTelHref } from './map-view.js';
 
@@ -189,7 +189,7 @@ function renderHeaderActions() {
     openAuthModal((u) => { currentUser = u; syncStaffPortalVisibility(); renderHeaderActions(); render(true); });
   });
   slot.querySelector('#btn-notifs')?.addEventListener('click', () => {
-    openNotificationsModal(appState?.notifications || [], () => renderHeaderActions());
+    openNotificationsModal(appState?.notifications || [], () => renderHeaderActions(), { swPath: '/sw.js' });
   });
 }
 
@@ -1408,7 +1408,7 @@ function renderProfile(root) {
   `;
 
   root.querySelector('#btn-switch-acc').addEventListener('click', () => openAuthModal((u) => { currentUser = u; syncStaffPortalVisibility(); renderHeaderActions(); render(true); }));
-  root.querySelector('#btn-signout-acc')?.addEventListener('click', () => signOutUser((g) => { currentUser = g; syncStaffPortalVisibility(); renderHeaderActions(); render(true); }));
+  root.querySelector('#btn-signout-acc')?.addEventListener('click', async () => { await unregisterFcmPushToken(); signOutUser((g) => { currentUser = g; syncStaffPortalVisibility(); renderHeaderActions(); render(true); }); });
   let profNewAddrCoords = { lat: null, lng: null };
   const profForm = root.querySelector('#add-addr-form');
   const profGpsStatus = root.querySelector('#prof-gps-status');
@@ -1507,6 +1507,9 @@ subscribeAuthState((u) => {
   syncStaffPortalVisibility();
   renderHeaderActions();
   render(true);
+  if (u && !u.isGuest && typeof Notification !== 'undefined' && Notification.permission === 'granted') {
+    enableFcmPushNotifications({ swPath: '/sw.js', silent: true }).catch(() => {});
+  }
 });
 let _custRQ = false;
 SwadzyAPI.subscribeAll((st) => {

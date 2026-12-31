@@ -31,6 +31,7 @@ service cloud.firestore {
     match /staff_credentials/{docId} { allow read, write: if false; }
     match /login_rate_limits/{docId} { allow read, write: if false; }
     match /order_idempotency/{docId} { allow read, write: if false; }
+    match /push_tokens/{uid} { allow read, write: if false; }
 
     match /staff_sessions/{uid} {
       allow read: if isSignedIn() && request.auth.uid == uid;

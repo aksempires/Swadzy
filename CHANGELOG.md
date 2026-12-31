@@ -1,3 +1,25 @@
+# Swadzy V4.1.0 — Phase 2 Upgrades Changelog
+
+## Phase 2 Implemented Upgrades (100% Free Tier — Zero Paid Services, Zero New Dependencies)
+1. **Free FCM Push Notifications for Customer, Restaurant, Rider & Super Admin:**
+   - Added `src/fcm.js` using FCM HTTP v1 API with the existing Firebase Service Account OAuth2 token (expanded OAuth scope to include `https://www.googleapis.com/auth/firebase.messaging` — 100% free on Spark Plan).
+   - Added `GET /api/push/config`, `POST /api/push/register`, `POST /api/push/unregister` storing device tokens in Worker-only `push_tokens/{uid}` (locked in `firestore.rules`) with automatic pruning of unregistered/dead tokens.
+   - Added `push` and `notificationclick` listeners to all 4 Service Workers (`sw.js`, `sw-restaurant.js`, `sw-kitchen.js`, `sw-rider.js`).
+   - Upgraded `public/js/notifications.js`, `app-customer.js`, `app-restaurant.js`, `app-rider.js`, and `app-admin.js` with FCM opt-in registration, foreground message handling, and token cleanup on logout.
+   - Wired server push triggers across order creation (customer + restaurant/staff), status updates (customer + online/assigned riders), manual rider assignment, pickup, delivery, cancellation, kitchen delay, and admin broadcasts.
+2. **Unaccepted Order Admin Alert (SLA Watchdog):**
+   - Added configurable `restaurantAcceptTimeoutMins` (default `5` min, range `1–60`) in Super Admin -> Automation & Settings.
+   - Added `checkUnacceptedOrdersAndAlert()` in `src/worker.js` invoked automatically every 2 minutes via free Cloudflare Worker Cron Trigger (`wrangler.toml`: `crons = ["*/2 * * * *"]`) AND on-demand via `POST /api/admin/alerts/check-unaccepted`.
+   - Alerts Super Admin **once per overdue order** (`adminTimeoutAlerted: true`) via Firestore notification, audit log, FCM push, and a live red SLA Alert Banner on the Admin Overview with 1-tap `Call Restaurant`.
+3. **Admin Daily Financial Report (IST):**
+   - Added `src/reports.js` (`buildDailyReport`) computing exact integer-paise IST daily totals: Delivered Sales (GMV), Commission, Hidden Markup Margin, Platform Revenue, Rider COD Collected / Deposited / Outstanding Cash Holding, Rider Earnings, and Per-Restaurant Net Payouts (Settled vs Unsettled).
+   - Added `POST /api/admin/reports/daily` and full interactive Daily Report UI in Super Admin -> Finance & Settlements with Date Picker and CSV Export.
+4. **All Phase 1 Fixes & Hard Rules Preserved:**
+   - Online Payment remains visible but disabled (`Abhi available nahi`), COD default, Razorpay server-gated via `ENABLE_ONLINE_PAYMENT` (OFF by default).
+   - Atomic `handleOrderCreate`, `null`-safe GPS + Option B mandatory radius check, cancel/reject single-restore, anti-lockout login rate limiting, 4 installable PWAs, Live Maps, and Call buttons all remain intact.
+
+---
+
 ## V4.0.4 Complete Phase 1 Fixes (Addressed All Missing Items & `npm test` Hang)
 - **Fixed `npm test` Hang (`public/js/demo-store.js`):** Guarded `new BroadcastChannel(...)` with `typeof window !== 'undefined'` so Node.js test processes exit immediately after passing without hanging.
 - **Restored Live Rider Tracking Map & Rider App Delivery Map (`public/js/map-view.js`, `public/js/app-customer.js`, `public/js/app-rider.js`, `public/css/portals.css`):** Free open-source OpenStreetMap + Leaflet live maps showing Restaurant, Live Rider GPS, and Customer Drop pins + route polyline + 1-tap OSM Navigate link (zero paid API keys, zero npm packages).

@@ -2,7 +2,9 @@ import { getFirebaseServices } from './firebase-client.js';
 import { getVerifiedStaffSession, renderStaffLoginCard, workerApi, staffLogout } from './staff-auth.js';
 import { normalizeCoupon } from './api-service.js';
 import { STATUS_LABELS, statusBadgeClass } from './state-machine.js';
-import { escapeHtml, formatINR, formatTimeAgo, showToast, confirmDialog, exportRowsToCsv, registerServiceWorker } from './ui-utils.js';
+import { escapeHtml, formatINR, formatTimeAgo, showToast, confirmDialog, exportRowsToCsv, playOrderAlertTone, registerServiceWorker } from './ui-utils.js';
+import { openNotificationsModal, enableFcmPushNotifications, unregisterFcmPushToken, triggerLocalBrowserNotification } from './notifications.js';
+import { sanitizeTelHref } from './map-view.js';
 
 registerServiceWorker();
 
@@ -21,7 +23,7 @@ let platformSettings = {
   brandName: 'Swadzy – Food Delivery', taxBps: 500, platformFeePaise: 500,
   defaultCommissionBps: 1500, baseDeliveryFeePaise: 2500, deliveryBaseKm: 3, deliveryPerKmPaise: 0,
   peakHourEnabled: false, peakHourChargePaise: 0, autoAssignRider: false,
-  riderBasePayPaise: 2000, riderPerKmPayPaise: 500, markupRoundingMode: 'NEAREST_PRICE_POINT', markupPriceStepPaise: 1000, supportPhone: '', supportEmail: ''
+  riderBasePayPaise: 2000, riderPerKmPayPaise: 500, markupRoundingMode: 'NEAREST_PRICE_POINT', markupPriceStepPaise: 1000, restaurantAcceptTimeoutMins: 5, supportPhone: '', supportEmail: ''
 };
 let auditLogs = [];
 let loginHistory = [];
@@ -32,6 +34,16 @@ let adminOrderSearch = '';
 let unsubs = [];
 let renderQueued = false;
 let listenError = '';
+let adminNotifications = [];
+let lastAdminNotifId = null;
+let slaPollTimer = null;
+function todayIstStr() {
+  const ist = new Date(Date.now() + 330 * 60 * 1000);
+  return `${ist.getUTCFullYear()}-${String(ist.getUTCMonth() + 1).padStart(2, '0')}-${String(ist.getUTCDate()).padStart(2, '0')}`;
+}
+let dailyReportDate = todayIstStr();
+let dailyReportData = null;
+let dailyReportLoading = false;
 
 function scheduleRender(force = false) {
   if (!force && document.activeElement?.closest('form')) return;
@@ -51,10 +63,18 @@ function renderHeader() {
   if (sidebar) sidebar.style.display = session ? '' : 'none';
   if (!hdr) return;
   if (!session) { hdr.innerHTML = ''; return; }
-  hdr.innerHTML = `<button class="btn btn-sm btn-outline" id="btn-adm-logout">Logout</button>`;
-  hdr.querySelector('#btn-adm-logout').addEventListener('click', () => {
+  const unread = adminNotifications.filter((n) => !n.read).length;
+  hdr.innerHTML = `
+    <button class="btn btn-sm btn-secondary notif-btn" id="btn-adm-notifs" aria-label="Admin Alerts">&#128276;${unread ? `<span class="notif-dot">${unread}</span>` : ''}</button>
+    <button class="btn btn-sm btn-outline" id="btn-adm-logout">Logout</button>`;
+  hdr.querySelector('#btn-adm-notifs').addEventListener('click', () => {
+    openNotificationsModal(adminNotifications, () => renderHeader(), { swPath: '/sw.js' });
+  });
+  hdr.querySelector('#btn-adm-logout').addEventListener('click', async () => {
+    if (slaPollTimer) { clearInterval(slaPollTimer); slaPollTimer = null; }
+    await unregisterFcmPushToken();
     clearUnsubs();
-    staffLogout(() => { session = null; restaurants = []; riders = []; customers = []; adminOrders = []; renderHeader(); render(); });
+    staffLogout(() => { session = null; restaurants = []; riders = []; customers = []; adminOrders = []; adminNotifications = []; dailyReportData = null; renderHeader(); render(); });
   });
 }
 
@@ -135,6 +155,61 @@ function openRestaurantBrandingModal(rest) {
   document.body.appendChild(b);
 }
 
+function getOverdueUnacceptedOrders() {
+  const timeoutMins = Math.max(1, Math.min(60, Math.round(Number(platformSettings.restaurantAcceptTimeoutMins ?? 5))));
+  const now = Date.now();
+  const restById = new Map(restaurants.map((r) => [r.restaurantId, r]));
+  return adminOrders
+    .filter((o) => o.orderStatus === 'PLACED')
+    .map((o) => {
+      const createdMs = Date.parse(o.createdAt || '');
+      const elapsedMins = Number.isFinite(createdMs) ? Math.floor((now - createdMs) / 60000) : 0;
+      const rest = restById.get(o.restaurantId);
+      return { ...o, elapsedMins, restaurantPhone: rest?.phone || '' };
+    })
+    .filter((o) => o.elapsedMins >= timeoutMins);
+}
+
+function renderSlaAlertBannerHtml() {
+  const overdue = getOverdueUnacceptedOrders();
+  if (!overdue.length) return '';
+  const limit = Math.max(1, Math.round(Number(platformSettings.restaurantAcceptTimeoutMins ?? 5)));
+  return `
+    <div class="card" style="background:var(--danger-bg);border:2px solid var(--danger);margin-bottom:14px">
+      <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:8px">
+        <strong style="color:var(--danger)">&#9888; Unaccepted Order SLA Alert (${overdue.length}) — Over ${limit} min(s)</strong>
+        <button class="btn btn-sm btn-danger" id="btn-run-sla-check">Trigger Alert &amp; Push Now</button>
+      </div>
+      <div style="display:flex;flex-direction:column;gap:6px">
+        ${overdue.map((o) => {
+          const tel = sanitizeTelHref(o.restaurantPhone);
+          return `<div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;background:#FFF;padding:8px 10px;border-radius:8px;font-size:0.86rem">
+            <span><strong>#${escapeHtml(o.orderId)}</strong> — ${escapeHtml(o.restaurantName)} (<strong>${o.elapsedMins}m</strong> waiting)</span>
+            <div style="display:flex;gap:6px;flex-wrap:wrap">
+              ${tel ? `<a class="btn btn-sm btn-secondary" href="${escapeHtml(tel)}">&#128222; Call Restaurant</a>` : ''}
+              <button class="btn btn-sm btn-outline" data-goto-orders="1">View in Orders</button>
+            </div>
+          </div>`;
+        }).join('')}
+      </div>
+    </div>`;
+}
+
+async function fetchDailyReport(dateStr = dailyReportDate) {
+  dailyReportDate = dateStr || todayIstStr();
+  dailyReportLoading = true;
+  render();
+  try {
+    const res = await workerApi('/api/admin/reports/daily', { date: dailyReportDate });
+    dailyReportData = res.report || null;
+  } catch (err) {
+    showToast(err.message || 'Could not load daily report', 'error');
+  } finally {
+    dailyReportLoading = false;
+    render();
+  }
+}
+
 function render(mismatchInfo = null) {
   const root = document.getElementById('admin-root');
   if (!root) return;
@@ -168,9 +243,13 @@ function render(mismatchInfo = null) {
   if (activeTab === 'overview') {
     root.innerHTML = `
       ${errBanner}
+      ${renderSlaAlertBannerHtml()}
       <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:14px">
         <h2 style="margin:0">Business Overview</h2>
-        <button class="btn btn-sm btn-secondary" id="btn-sync-jobs">Sync Missing Rider Jobs (${readyCount})</button>
+        <div style="display:flex;gap:8px;flex-wrap:wrap">
+          <button class="btn btn-sm btn-outline" id="btn-check-sla-ov">Check Unaccepted Orders</button>
+          <button class="btn btn-sm btn-secondary" id="btn-sync-jobs">Sync Missing Rider Jobs (${readyCount})</button>
+        </div>
       </div>
       <div class="grid-4" style="margin-bottom:14px">
         <div class="kpi-card"><div class="kpi-label">Total Orders</div><div class="kpi-value">${adminOrders.length}</div></div>
@@ -184,6 +263,21 @@ function render(mismatchInfo = null) {
         <div class="kpi-card"><div class="kpi-label">Riders</div><div class="kpi-value">${riders.length}</div></div>
         <div class="kpi-card"><div class="kpi-label">Open Support Tickets</div><div class="kpi-value">${supportTickets.filter((t) => t.status !== 'resolved').length}</div></div>
       </div>`;
+    const bindSlaCheck = (btn) => btn?.addEventListener('click', async (e) => {
+      const b = e.currentTarget; const orig = b.textContent; b.disabled = true; b.textContent = 'Checking...';
+      try {
+        const res = await workerApi('/api/admin/alerts/check-unaccepted', {});
+        showToast(res.alertedCount ? `Alerted ${res.alertedCount} unaccepted order(s)!` : `All orders within ${res.timeoutMins}m SLA.`, res.alertedCount ? 'warning' : 'success');
+      } catch (err) { showToast(err.message, 'error'); }
+      finally { b.disabled = false; b.textContent = orig; }
+    });
+    bindSlaCheck(root.querySelector('#btn-check-sla-ov'));
+    bindSlaCheck(root.querySelector('#btn-run-sla-check'));
+    root.querySelectorAll('[data-goto-orders]').forEach((b) => b.addEventListener('click', () => {
+      activeTab = 'orders';
+      document.querySelectorAll('[data-atab]').forEach((x) => x.classList.toggle('active', x.dataset.atab === 'orders'));
+      render();
+    }));
     root.querySelector('#btn-sync-jobs').addEventListener('click', async (e) => {
       const btn = e.currentTarget; btn.disabled = true; btn.textContent = 'Syncing...';
       try { const res = await workerApi('/api/admin/sync-rider-jobs', {}); showToast(`Synced ${res.syncedCount} rider job(s)!`, 'success'); }
@@ -431,9 +525,52 @@ function render(mismatchInfo = null) {
     const sumSince = (msAgo) => adminOrders
       .filter((o) => o.orderStatus === 'DELIVERED' && (now - Date.parse(o.createdAt || '')) <= msAgo)
       .reduce((s, o) => s + Number(o.grossTotalPaise ?? o.totalPaise ?? 0), 0);
+    const dr = dailyReportData;
+    const ds = dr?.summary;
     root.innerHTML = `
       ${errBanner}
-      <h2 style="margin-top:0">Financial Reports, Settlements &amp; Ledger</h2>
+      <h2 style="margin-top:0">Daily Financial Report, Settlements &amp; Ledger</h2>
+
+      <div class="card" style="margin-bottom:18px;border:1.5px solid var(--brand-orange)">
+        <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:12px">
+          <div>
+            <h3 style="margin:0">Daily Report (IST) — Sales, Commission, Rider Cash &amp; Restaurant Payouts</h3>
+            <span style="font-size:0.78rem;color:var(--text-secondary)">Server-calculated integer paise report for selected IST calendar date.</span>
+          </div>
+          <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+            <input type="date" class="input" id="daily-report-date" value="${escapeHtml(dailyReportDate)}" style="width:auto;min-height:36px;padding:4px 10px" />
+            <button class="btn btn-sm btn-primary" id="btn-load-daily" ${dailyReportLoading ? 'disabled' : ''}>${dailyReportLoading ? 'Loading...' : 'Load Report'}</button>
+            ${dr ? '<button class="btn btn-sm btn-secondary" id="btn-export-daily-csv">Export CSV</button>' : ''}
+          </div>
+        </div>
+        ${ds ? `
+          <div class="grid-4" style="margin-bottom:14px">
+            <div class="kpi-card"><div class="kpi-label">Delivered Sales (${ds.deliveredOrders}/${ds.totalOrders})</div><div class="kpi-value">${formatINR(ds.grossSalesPaise)}</div></div>
+            <div class="kpi-card"><div class="kpi-label">Commission + Markup Rev</div><div class="kpi-value">${formatINR(ds.totalPlatformRevenuePaise)}</div><div style="font-size:0.74rem;color:var(--text-secondary)">Comm ${formatINR(ds.totalCommissionPaise)} • Mk ${formatINR(ds.totalMarkupMarginPaise)}</div></div>
+            <div class="kpi-card"><div class="kpi-label">Rider Cash (COD Today)</div><div class="kpi-value">${formatINR(ds.totalRiderCodCollectedPaise)}</div><div style="font-size:0.74rem;color:var(--text-secondary)">Deposited ${formatINR(ds.totalRiderCodDepositedPaise)} • Holding ${formatINR(ds.totalRiderCodOutstandingPaise)}</div></div>
+            <div class="kpi-card"><div class="kpi-label">Restaurant Net Payouts</div><div class="kpi-value">${formatINR(ds.totalRestaurantNetPayoutPaise)}</div><div style="font-size:0.74rem;color:var(--text-secondary)">Unsettled ${formatINR(ds.unsettledRestaurantPayoutPaise)}</div></div>
+          </div>
+          <h4 style="margin:12px 0 8px">Restaurant Payouts (${dr.restaurantPayouts.length})</h4>
+          <div class="table-wrap" style="margin-bottom:14px"><table class="data-table"><thead><tr><th>Restaurant</th><th>Delivered</th><th>Base Sales</th><th>Commission</th><th>Markup</th><th>Net Payout</th><th>Unsettled</th></tr></thead><tbody>
+            ${dr.restaurantPayouts.length ? dr.restaurantPayouts.map((rp) => `<tr>
+              <td><strong>${escapeHtml(rp.restaurantName)}</strong></td><td>${rp.deliveredOrders}</td>
+              <td>${formatINR(rp.baseSalesPaise)}</td><td>${formatINR(rp.commissionPaise)} (${(rp.commissionBps / 100).toFixed(1)}%)</td>
+              <td>${formatINR(rp.markupMarginPaise)}</td><td><strong>${formatINR(rp.netPayoutPaise)}</strong></td>
+              <td>${formatINR(rp.unsettledNetPayoutPaise)}</td>
+            </tr>`).join('') : '<tr><td colspan="7">No delivered restaurant orders on this date.</td></tr>'}
+          </tbody></table></div>
+          <h4 style="margin:12px 0 8px">Rider Cash (COD) &amp; Earnings (${dr.riderCash.length})</h4>
+          <div class="table-wrap"><table class="data-table"><thead><tr><th>Rider</th><th>Delivered</th><th>COD Collected</th><th>COD Deposited</th><th>Current Cash Holding</th><th>Earnings Today</th></tr></thead><tbody>
+            ${dr.riderCash.length ? dr.riderCash.map((rc) => `<tr>
+              <td><strong>${escapeHtml(rc.riderName)}</strong>${rc.phone ? `<br/><span style="font-size:0.75rem;color:var(--text-secondary)">${escapeHtml(rc.phone)}</span>` : ''}</td>
+              <td>${rc.deliveredOrders}</td><td>${formatINR(rc.codCollectedTodayPaise)}</td>
+              <td>${formatINR(rc.codDepositedTodayPaise)}</td><td><strong>${formatINR(rc.currentCodHoldingPaise)}</strong></td>
+              <td>${formatINR(rc.earningsTodayPaise)}</td>
+            </tr>`).join('') : '<tr><td colspan="6">No rider COD activity on this date.</td></tr>'}
+          </tbody></table></div>
+        ` : `<div class="empty-state" style="padding:18px">${dailyReportLoading ? 'Calculating daily report on server...' : 'Click "Load Report" to fetch the IST financial breakdown.'}</div>`}
+      </div>
+
       <div class="grid-3" style="margin-bottom:16px">
         <div class="kpi-card"><div class="kpi-label">Delivered Sales (24h)</div><div class="kpi-value">${formatINR(sumSince(86400000))}</div></div>
         <div class="kpi-card"><div class="kpi-label">Delivered Sales (7 Days)</div><div class="kpi-value">${formatINR(sumSince(7 * 86400000))}</div></div>
@@ -466,6 +603,20 @@ function render(mismatchInfo = null) {
           <td>${formatTimeAgo(rf.createdAt)}</td>
         </tr>`).join('') : '<tr><td colspan="7">No refunds issued yet.</td></tr>'}
       </tbody></table></div>`;
+    root.querySelector('#btn-load-daily')?.addEventListener('click', () => {
+      const d = root.querySelector('#daily-report-date')?.value || todayIstStr();
+      fetchDailyReport(d);
+    });
+    root.querySelector('#btn-export-daily-csv')?.addEventListener('click', () => {
+      if (!dailyReportData) return;
+      const d = dailyReportData;
+      const rows = [
+        ['SUMMARY', d.dateIst, d.summary.deliveredOrders, (d.summary.grossSalesPaise / 100).toFixed(2), (d.summary.totalCommissionPaise / 100).toFixed(2), (d.summary.totalRiderCodCollectedPaise / 100).toFixed(2), (d.summary.totalRestaurantNetPayoutPaise / 100).toFixed(2)],
+        ...d.restaurantPayouts.map((rp) => ['RESTAURANT_PAYOUT', rp.restaurantName, rp.deliveredOrders, (rp.baseSalesPaise / 100).toFixed(2), (rp.commissionPaise / 100).toFixed(2), '0.00', (rp.netPayoutPaise / 100).toFixed(2)]),
+        ...d.riderCash.map((rc) => ['RIDER_CASH', rc.riderName, rc.deliveredOrders, (rc.earningsTodayPaise / 100).toFixed(2), '0.00', (rc.codCollectedTodayPaise / 100).toFixed(2), (rc.currentCodHoldingPaise / 100).toFixed(2)])
+      ];
+      exportRowsToCsv(`swadzy_daily_report_${d.dateIst}.csv`, ['Section', 'Entity / Date', 'Delivered Orders', 'Sales / Earnings INR', 'Commission INR', 'COD Collected INR', 'Net Payout / Cash Holding INR'], rows);
+    });
     root.querySelector('#adm-settle-form').addEventListener('submit', async (e) => {
       e.preventDefault();
       try { await workerApi('/api/admin/settlements/generate', { restaurantId: e.target.restaurantId.value }); showToast('Settlement generated!', 'success'); }
@@ -619,9 +770,16 @@ function render(mismatchInfo = null) {
             <span style="font-size:0.75rem;color:var(--text-secondary)">Default ₹10 step (snaps 10% target to nearest ₹10; never below base price).</span>
           </div>
         </div>
-        <div class="form-group" style="display:flex;gap:18px;flex-wrap:wrap">
-          <label><input type="checkbox" name="peakHourEnabled" ${platformSettings.peakHourEnabled ? 'checked' : ''} /> Enable Peak-Hour Surcharge</label>
-          <label><input type="checkbox" name="autoAssignRider" ${platformSettings.autoAssignRider ? 'checked' : ''} /> Auto-Assign Nearest Online Rider on Ready</label>
+        <div class="grid-2">
+          <div class="form-group">
+            <label>Restaurant Accept Timeout Alert (mins)</label>
+            <input class="input" name="restaurantAcceptTimeoutMins" type="number" min="1" max="60" value="${platformSettings.restaurantAcceptTimeoutMins ?? 5}" />
+            <span style="font-size:0.75rem;color:var(--text-secondary)">Alerts Super Admin if a PLACED order is not accepted within this limit.</span>
+          </div>
+          <div class="form-group" style="justify-content:center">
+            <label><input type="checkbox" name="peakHourEnabled" ${platformSettings.peakHourEnabled ? 'checked' : ''} /> Enable Peak-Hour Surcharge</label>
+            <label style="margin-top:6px"><input type="checkbox" name="autoAssignRider" ${platformSettings.autoAssignRider ? 'checked' : ''} /> Auto-Assign Nearest Online Rider on Ready</label>
+          </div>
         </div>
         <div class="grid-2">
           <div class="form-group"><label>Support Phone</label><input class="input" name="supportPhone" value="${escapeHtml(platformSettings.supportPhone || '')}" /></div>
@@ -644,6 +802,7 @@ function render(mismatchInfo = null) {
           peakHourEnabled: Boolean(f.peakHourEnabled.checked),
           peakHourChargePaise: Math.round(Number(f.peakHourInr.value) * 100),
           autoAssignRider: Boolean(f.autoAssignRider.checked),
+          restaurantAcceptTimeoutMins: Math.max(1, Math.min(60, Math.round(Number(f.restaurantAcceptTimeoutMins.value || 5)))),
           riderBasePayPaise: Math.round(Number(f.riderBasePayInr.value) * 100),
           riderPerKmPayPaise: Math.round(Number(f.riderPerKmPayInr.value) * 100),
           markupRoundingMode: f.markupRoundingMode.value,
@@ -730,14 +889,40 @@ async function startSession(sess) {
     fsMod.onSnapshot(fsMod.collection(db, 'loginHistory'), (s) => {
       loginHistory = s.docs.map((d) => ({ entryId: d.id, ...d.data() })).sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
       scheduleRender();
+    }, () => {}),
+    fsMod.onSnapshot(fsMod.query(fsMod.collection(db, 'notifications'), fsMod.where('targetUid', '==', 'superadmin_primary')), (s) => {
+      adminNotifications = s.docs.map((d) => ({ notifId: d.id, ...d.data() })).sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
+      const newest = adminNotifications[0];
+      if (newest && !newest.read && newest.notifId !== lastAdminNotifId) {
+        if (lastAdminNotifId !== null) {
+          playOrderAlertTone();
+          triggerLocalBrowserNotification(newest.title, newest.body);
+        }
+        lastAdminNotifId = newest.notifId;
+      }
+      renderHeader();
     }, () => {})
   );
+
+  if (typeof Notification !== 'undefined' && Notification.permission === 'granted') {
+    enableFcmPushNotifications({ swPath: '/sw.js', silent: true }).catch(() => {});
+  }
+  if (slaPollTimer) clearInterval(slaPollTimer);
+  // Check unaccepted orders SLA once on login and every 60s while dashboard is open
+  workerApi('/api/admin/alerts/check-unaccepted', {}).catch(() => {});
+  slaPollTimer = setInterval(() => {
+    workerApi('/api/admin/alerts/check-unaccepted', {}).catch(() => {});
+  }, 60000);
 }
 
 document.querySelectorAll('[data-atab]').forEach((b) => b.addEventListener('click', () => {
   activeTab = b.dataset.atab;
   document.querySelectorAll('[data-atab]').forEach((x) => x.classList.toggle('active', x === b));
-  render();
+  if (activeTab === 'finance' && session && !dailyReportData && !dailyReportLoading) {
+    fetchDailyReport(dailyReportDate);
+  } else {
+    render();
+  }
 }));
 
 (async function boot() {

@@ -25,6 +25,17 @@ import {
   calculateOrderPricing
 } from './pricing.js';
 import {
+  isFcmVapidConfigured,
+  sanitizeFcmToken,
+  buildFcmV1Payload,
+  sendFcmToTokens
+} from './fcm.js';
+import {
+  formatIstDateString,
+  normalizeReportDateIst,
+  buildDailyReport
+} from './reports.js';
+import {
   ONLINE_PAYMENT_DISABLED_LABEL,
   ONLINE_PAYMENT_DISABLED_MESSAGE,
   isRazorpayConfigured,
@@ -57,7 +68,14 @@ export {
   isRazorpayConfigured,
   isOnlinePaymentEnabled,
   verifyRazorpayPaymentSignature,
-  verifyRazorpayWebhookSignature
+  verifyRazorpayWebhookSignature,
+  isFcmVapidConfigured,
+  sanitizeFcmToken,
+  buildFcmV1Payload,
+  sendFcmToTokens,
+  formatIstDateString,
+  normalizeReportDateIst,
+  buildDailyReport
 };
 
 const ITERATIONS = 100000;
@@ -301,7 +319,7 @@ async function getGoogleAccessToken(env) {
   const sa = getServiceAccount(env);
   const assertion = await signRs256Jwt({
     iss: sa.client_email,
-    scope: 'https://www.googleapis.com/auth/datastore',
+    scope: 'https://www.googleapis.com/auth/datastore https://www.googleapis.com/auth/firebase.messaging',
     aud: 'https://oauth2.googleapis.com/token',
     iat: now,
     exp: now + 3600
@@ -1356,7 +1374,7 @@ async function handleAdminUpdateRider(request, env) {
   return json({ ok: true, riderUid, patch }, 200, request, env);
 }
 
-async function handleAdminAssignRider(request, env) {
+async function handleAdminAssignRider(request, env, ctx = null) {
   const { uid: adminUid } = await requireAuth(request, env, ['superadmin']);
   const b = await readJsonBody(request);
   const orderId = assertValidDocId(b.orderId, 'orderId');
@@ -1396,6 +1414,24 @@ async function handleAdminAssignRider(request, env) {
   ].filter(Boolean);
 
   await fsBatchWrite(env, writes);
+  const aarPushes = [
+    dispatchFcmPushToUids(env, [riderUid], {
+      title: 'New Delivery Assigned!',
+      body: `Admin assigned Order #${orderId} to you.`,
+      url: '/rider.html',
+      tag: `rider-job-${orderId}`,
+      data: { type: 'assignment', orderId }
+    }),
+    ...(cOrd?.customerUid ? [dispatchFcmPushToUids(env, [cOrd.customerUid], {
+      title: 'Rider Assigned!',
+      body: `${riderName} is on the way to pick up Order #${orderId}.`,
+      url: '/index.html',
+      tag: `order-${orderId}`,
+      data: { type: 'order', orderId, status: 'RIDER_ASSIGNED' }
+    })] : [])
+  ];
+  const awaitedAar = schedulePush(ctx, Promise.all(aarPushes));
+  if (awaitedAar) await awaitedAar;
   return json({ ok: true, orderId, assignedRiderUid: riderUid }, 200, request, env);
 }
 
@@ -1750,7 +1786,7 @@ async function handleAdminZoneSave(request, env) {
   return json({ ok: true, zone: doc }, 200, request, env);
 }
 
-async function handleAdminBroadcastNotification(request, env) {
+async function handleAdminBroadcastNotification(request, env, ctx = null) {
   const { uid: adminUid } = await requireAuth(request, env, ['superadmin']);
   const b = await readJsonBody(request);
   const title = String(b.title || '').trim();
@@ -1772,6 +1808,12 @@ async function handleAdminBroadcastNotification(request, env) {
   ).filter(Boolean);
   writes.push(makeAuditWrite(env, { actorUid: adminUid, actorRole: 'superadmin', action: 'NOTIFICATION_BROADCAST', targetId: audience, details: `${title} (${targets.length} recipients)` }));
   await fsBatchWrite(env, writes);
+  if (targets.length) {
+    const bp = schedulePush(ctx, dispatchFcmPushToUids(env, targets.slice(0, 400).map((t) => t.uid), {
+      title, body, url: audience === 'riders' ? '/rider.html' : '/index.html', tag: 'swadzy-broadcast', data: { type: 'broadcast' }
+    }));
+    if (bp) await bp;
+  }
   return json({ ok: true, sentCount: targets.length }, 200, request, env);
 }
 
@@ -1886,6 +1928,7 @@ async function handleAdminUpdateSettings(request, env) {
     peakHourEnabled: b.peakHourEnabled !== undefined ? Boolean(b.peakHourEnabled) : Boolean(existing.peakHourEnabled),
     peakHourChargePaise: b.peakHourChargePaise !== undefined ? Math.max(0, Math.round(Number(b.peakHourChargePaise))) : Number(existing.peakHourChargePaise ?? 0),
     autoAssignRider: b.autoAssignRider !== undefined ? Boolean(b.autoAssignRider) : Boolean(existing.autoAssignRider),
+    restaurantAcceptTimeoutMins: b.restaurantAcceptTimeoutMins !== undefined ? Math.max(1, Math.min(60, Math.round(Number(b.restaurantAcceptTimeoutMins)))) : Number(existing.restaurantAcceptTimeoutMins ?? 5),
     riderBasePayPaise: b.riderBasePayPaise !== undefined ? Math.max(0, Math.round(Number(b.riderBasePayPaise))) : Number(existing.riderBasePayPaise ?? 2000),
     riderPerKmPayPaise: b.riderPerKmPayPaise !== undefined ? Math.max(0, Math.round(Number(b.riderPerKmPayPaise))) : Number(existing.riderPerKmPayPaise ?? 500),
     markupRoundingMode,
@@ -2068,7 +2111,7 @@ async function handleMenuDelete(request, env) {
 }
 
 // ==================== ORDER LIFECYCLE, KDS & RIDER WORKFLOWS ====================
-async function handleOrderCreate(request, env) {
+async function handleOrderCreate(request, env, ctx = null) {
   const { uid, claims } = await requireAuth(request, env, ['customer']);
   const b = await readJsonBody(request);
   const restaurantId = assertValidDocId(b.restaurantId, 'restaurantId');
@@ -2294,6 +2337,31 @@ async function handleOrderCreate(request, env) {
 
       await fsBatchWrite(env, writes, transaction);
 
+      // Phase 2: Send free FCM push notifications to Customer & Restaurant (owner + active staff)
+      const pushTasks = [
+        dispatchFcmPushToUids(env, [uid], {
+          title: 'Order Placed!',
+          body: `Order #${orderId} placed at ${rest.name}.`,
+          url: '/index.html',
+          tag: `order-${orderId}`,
+          data: { type: 'order', orderId, status: initialOrderStatus }
+        })
+      ];
+      if (initialOrderStatus === 'PLACED') {
+        const restUids = await getRestaurantPushUids(env, restaurantId, rest.ownerUid);
+        if (restUids.length) {
+          pushTasks.push(dispatchFcmPushToUids(env, restUids, {
+            title: 'New Incoming Order!',
+            body: `Order #${orderId} (${pricing.custItems.length} item(s)) awaiting acceptance.`,
+            url: '/restaurant.html',
+            tag: `rest-order-${orderId}`,
+            data: { type: 'new_order', orderId, restaurantId }
+          }));
+        }
+      }
+      const awaitedPush = schedulePush(ctx, Promise.all(pushTasks));
+      if (awaitedPush) await awaitedPush;
+
       return json({
         ok: true, orderId,
         subtotalPaise: pricing.subtotalPaise, discountPaise: pricing.discountPaise,
@@ -2452,7 +2520,7 @@ async function buildOrderRestorationWrites({ env, transaction, orderId, cOrd, rO
   return { writes, restoredInventory: shouldRestoreInventory, walletRefundPaise };
 }
 
-async function handleOrderStatus(request, env) {
+async function handleOrderStatus(request, env, ctx = null) {
   const { role, claims } = await requireAuth(request, env, ['restaurant', 'kitchen', 'superadmin']);
   const body = await readJsonBody(request);
   const orderId = assertValidDocId(body.orderId, 'orderId');
@@ -2550,6 +2618,42 @@ async function handleOrderStatus(request, env) {
     }
 
     await fsBatchWrite(env, writes.filter(Boolean), transaction);
+
+    const statusPushTasks = [];
+    if (cOrd?.customerUid) {
+      statusPushTasks.push(dispatchFcmPushToUids(env, [cOrd.customerUid], {
+        title: `Order #${orderId} ${effectiveStatus.replace(/_/g, ' ')}`,
+        body: autoRider ? `Your food is ready and ${autoRider.name} is on the way!` : `Status updated to ${effectiveStatus.replace(/_/g, ' ')}.`,
+        url: '/index.html',
+        tag: `order-${orderId}`,
+        data: { type: 'order', orderId, status: effectiveStatus }
+      }));
+    }
+    if (assignedRiderUid) {
+      statusPushTasks.push(dispatchFcmPushToUids(env, [assignedRiderUid], {
+        title: 'New Delivery Assigned!',
+        body: `Pick up Order #${orderId} from ${rOrd.restaurantName}.`,
+        url: '/rider.html',
+        tag: `rider-job-${orderId}`,
+        data: { type: 'assignment', orderId }
+      }));
+    } else if (nextStatus === 'READY_FOR_PICKUP') {
+      const onlineRiderUids = await getOnlineRiderUids(env);
+      if (onlineRiderUids.length) {
+        statusPushTasks.push(dispatchFcmPushToUids(env, onlineRiderUids, {
+          title: 'New Pickup Job Ready!',
+          body: `Order #${orderId} at ${rOrd.restaurantName} is ready for pickup.`,
+          url: '/rider.html',
+          tag: `rider-open-${orderId}`,
+          data: { type: 'open_job', orderId }
+        }));
+      }
+    }
+    if (statusPushTasks.length) {
+      const awaitedPush = schedulePush(ctx, Promise.all(statusPushTasks));
+      if (awaitedPush) await awaitedPush;
+    }
+
     return json({
       ok: true, orderId, orderStatus: effectiveStatus,
       autoAssignedRiderUid: assignedRiderUid,
@@ -2577,7 +2681,7 @@ async function handleKitchenPriority(request, env) {
   return json({ ok: true, orderId, priority }, 200, request, env);
 }
 
-async function handleKitchenDelay(request, env) {
+async function handleKitchenDelay(request, env, ctx = null) {
   const { role, claims } = await requireAuth(request, env, ['restaurant', 'kitchen', 'superadmin']);
   const b = await readJsonBody(request);
   const orderId = assertValidDocId(b.orderId, 'orderId');
@@ -2600,10 +2704,28 @@ async function handleKitchenDelay(request, env) {
     makeNotificationWrite(env, { targetUid: 'superadmin_primary', targetRole: 'superadmin', title: `Kitchen Delay #${orderId}`, body: `${rOrd.restaurantName}: ${note}`, orderId, type: 'delay' })
   ].filter(Boolean);
   await fsBatchWrite(env, writes);
+  const dTasks = [
+    dispatchFcmPushToUids(env, ['superadmin_primary'], {
+      title: `Kitchen Delay #${orderId}`,
+      body: `${rOrd.restaurantName}: ${note}`,
+      url: '/admin.html',
+      tag: `delay-${orderId}`,
+      data: { type: 'delay', orderId }
+    }),
+    ...(cOrd?.customerUid ? [dispatchFcmPushToUids(env, [cOrd.customerUid], {
+      title: `Order #${orderId} Delay Update`,
+      body: note,
+      url: '/index.html',
+      tag: `order-${orderId}`,
+      data: { type: 'delay', orderId }
+    })] : [])
+  ];
+  const dp = schedulePush(ctx, Promise.all(dTasks));
+  if (dp) await dp;
   return json({ ok: true, orderId, preparationEstimateMins: nextPrep }, 200, request, env);
 }
 
-async function handleOrderCancel(request, env) {
+async function handleOrderCancel(request, env, ctx = null) {
   const { uid, role } = await requireAuth(request, env, ['customer', 'superadmin']);
   const body = await readJsonBody(request);
   const orderId = assertValidDocId(body.orderId, 'orderId');
@@ -2686,6 +2808,16 @@ async function handleOrderCancel(request, env) {
     }
 
     await fsBatchWrite(env, writes.filter(Boolean), transaction);
+    if (cOrd?.customerUid) {
+      const p = schedulePush(ctx, dispatchFcmPushToUids(env, [cOrd.customerUid], {
+        title: `Order #${orderId} Cancelled`,
+        body: reason,
+        url: '/index.html',
+        tag: `order-${orderId}`,
+        data: { type: 'cancel', orderId }
+      }));
+      if (p) await p;
+    }
     return json({
       ok: true, orderId, orderStatus: 'CANCELLED',
       walletRefundedPaise: restoreResult.walletRefundPaise,
@@ -2718,7 +2850,7 @@ async function handleRiderAvailability(request, env) {
   return json({ ok: true, availability }, 200, request, env);
 }
 
-async function handleRiderClaim(request, env) {
+async function handleRiderClaim(request, env, ctx = null) {
   const { uid } = await requireAuth(request, env, ['rider']);
   const body = await readJsonBody(request);
   const orderId = assertValidDocId(body.orderId, 'orderId');
@@ -2766,6 +2898,16 @@ async function handleRiderClaim(request, env) {
     }
 
     await fsBatchWrite(env, writes.filter(Boolean), transaction);
+    if (cOrd?.customerUid) {
+      const p = schedulePush(ctx, dispatchFcmPushToUids(env, [cOrd.customerUid], {
+        title: 'Rider Assigned!',
+        body: `${riderName} accepted Order #${orderId} and is heading to the restaurant.`,
+        url: '/index.html',
+        tag: `order-${orderId}`,
+        data: { type: 'order', orderId, status: 'RIDER_ASSIGNED' }
+      }));
+      if (p) await p;
+    }
     return json({ ok: true, orderId, assignedRiderUid: uid }, 200, request, env);
   } catch (err) {
     await fsRollback(env, transaction);
@@ -2830,7 +2972,7 @@ async function handleRiderReject(request, env) {
   }
 }
 
-async function handleRiderPickup(request, env) {
+async function handleRiderPickup(request, env, ctx = null) {
   const { uid } = await requireAuth(request, env, ['rider']);
   const body = await readJsonBody(request);
   const orderId = assertValidDocId(body.orderId, 'orderId');
@@ -2894,6 +3036,16 @@ async function handleRiderPickup(request, env) {
     }
 
     await fsBatchWrite(env, writes.filter(Boolean), transaction);
+    if (cOrd?.customerUid) {
+      const p = schedulePush(ctx, dispatchFcmPushToUids(env, [cOrd.customerUid], {
+        title: 'Out for Delivery!',
+        body: `Order #${orderId} has been picked up and is on its way.`,
+        url: '/index.html',
+        tag: `order-${orderId}`,
+        data: { type: 'order', orderId, status: 'OUT_FOR_DELIVERY' }
+      }));
+      if (p) await p;
+    }
     return json({ ok: true, orderId, orderStatus: 'OUT_FOR_DELIVERY' }, 200, request, env);
   } catch (err) {
     await fsRollback(env, transaction);
@@ -2902,7 +3054,7 @@ async function handleRiderPickup(request, env) {
   }
 }
 
-async function handleRiderDeliver(request, env) {
+async function handleRiderDeliver(request, env, ctx = null) {
   const { uid } = await requireAuth(request, env, ['rider']);
   const body = await readJsonBody(request);
   const orderId = assertValidDocId(body.orderId, 'orderId');
@@ -2999,6 +3151,16 @@ async function handleRiderDeliver(request, env) {
     }
 
     await fsBatchWrite(env, writes.filter(Boolean), transaction);
+    if (cOrd.customerUid) {
+      const p = schedulePush(ctx, dispatchFcmPushToUids(env, [cOrd.customerUid], {
+        title: 'Order Delivered!',
+        body: `Enjoy your meal from ${cOrd.restaurantName}!`,
+        url: '/index.html',
+        tag: `order-${orderId}`,
+        data: { type: 'order', orderId, status: 'DELIVERED' }
+      }));
+      if (p) await p;
+    }
     return json({ ok: true, orderId, orderStatus: 'DELIVERED', paymentStatus: payStatus, riderPayPaise }, 200, request, env);
   } catch (err) {
     await fsRollback(env, transaction);
@@ -3080,8 +3242,272 @@ async function handleCreateReview(request, env) {
   return json({ ok: true, reviewId }, 201, request, env);
 }
 
+
+// ==================== PHASE 2: FREE FCM PUSH NOTIFICATIONS ====================
+function getPortalUrlForRole(role) {
+  if (role === 'restaurant') return '/restaurant.html';
+  if (role === 'kitchen') return '/kitchen.html';
+  if (role === 'rider') return '/rider.html';
+  if (role === 'superadmin') return '/admin.html';
+  return '/index.html';
+}
+
+async function dispatchFcmPushToUids(env, targetUids = [], { title, body, url = '/index.html', tag = 'swadzy-alert', data = {} } = {}) {
+  try {
+    const uniqueUids = [...new Set((targetUids || []).filter(Boolean))];
+    if (!uniqueUids.length) return { sent: 0, failed: 0, pruned: 0 };
+
+    const tokenDocs = await Promise.all(
+      uniqueUids.map(async (uid) => ({ uid, doc: await fsGet(env, `push_tokens/${uid}`) }))
+    );
+
+    const tokenToUids = new Map();
+    const allTokens = [];
+    for (const { uid, doc } of tokenDocs) {
+      if (!doc || !Array.isArray(doc.tokens) || !doc.tokens.length) continue;
+      for (const tk of doc.tokens) {
+        const clean = sanitizeFcmToken(tk);
+        if (!clean) continue;
+        allTokens.push(clean);
+        if (!tokenToUids.has(clean)) tokenToUids.set(clean, new Set());
+        tokenToUids.get(clean).add(uid);
+      }
+    }
+    if (!allTokens.length) return { sent: 0, failed: 0, pruned: 0 };
+
+    const sa = getServiceAccount(env);
+    const accessToken = await getGoogleAccessToken(env);
+    const res = await sendFcmToTokens({
+      projectId: sa.project_id,
+      accessToken,
+      tokens: allTokens,
+      title,
+      body,
+      url,
+      tag,
+      data
+    });
+
+    let pruned = 0;
+    if (res.invalidTokens.length) {
+      const deadSet = new Set(res.invalidTokens);
+      const pruneWrites = [];
+      const nowIso = new Date().toISOString();
+      for (const { uid, doc } of tokenDocs) {
+        if (!doc || !Array.isArray(doc.tokens)) continue;
+        const remaining = doc.tokens.filter((t) => !deadSet.has(t));
+        if (remaining.length !== doc.tokens.length) {
+          pruned += (doc.tokens.length - remaining.length);
+          pruneWrites.push(makePatchWrite(env, `push_tokens/${uid}`, { tokens: remaining, updatedAt: nowIso }));
+        }
+      }
+      if (pruneWrites.length) await fsBatchWrite(env, pruneWrites).catch(() => {});
+    }
+    return { sent: res.sent, failed: res.failed, pruned };
+  } catch (_) {
+    return { sent: 0, failed: 0, pruned: 0 };
+  }
+}
+
+async function getRestaurantPushUids(env, restaurantId, ownerUid = null) {
+  const uids = new Set();
+  if (ownerUid) uids.add(ownerUid);
+  try {
+    const staff = await fsList(env, 'restaurantStaff');
+    for (const s of staff) {
+      if (s.restaurantId === restaurantId && s.disabled !== true) {
+        uids.add(s.staffUid || s._id);
+      }
+    }
+  } catch (_) {}
+  return [...uids];
+}
+
+async function getOnlineRiderUids(env) {
+  try {
+    const riders = await fsList(env, 'riderProfiles');
+    return riders
+      .filter((r) => r.approvalStatus === 'approved' && r.suspended !== true && r.availability !== false)
+      .map((r) => r.riderUid || r._id)
+      .filter(Boolean);
+  } catch (_) {
+    return [];
+  }
+}
+
+function schedulePush(ctx, promise) {
+  const safe = Promise.resolve(promise).catch(() => {});
+  if (ctx && typeof ctx.waitUntil === 'function') {
+    ctx.waitUntil(safe);
+    return null;
+  }
+  return safe;
+}
+
+async function handlePushConfig(request, env) {
+  const enabled = isFcmVapidConfigured(env);
+  return json({
+    fcmEnabled: enabled,
+    vapidKey: enabled ? String(env.FCM_VAPID_KEY).trim() : null
+  }, 200, request, env);
+}
+
+async function handlePushRegister(request, env) {
+  const { uid, role, claims } = await requireAuth(request, env, ['customer', 'restaurant', 'kitchen', 'rider', 'superadmin']);
+  const b = await readJsonBody(request);
+  const token = sanitizeFcmToken(b.token);
+  if (!token) return json({ error: 'Valid FCM device token is required.' }, 400, request, env);
+
+  const existing = await fsGet(env, `push_tokens/${uid}`);
+  const prevTokens = Array.isArray(existing?.tokens) ? existing.tokens.map(sanitizeFcmToken).filter(Boolean) : [];
+  const nextTokens = [token, ...prevTokens.filter((t) => t !== token)].slice(0, 5);
+  const nowIso = new Date().toISOString();
+
+  await fsBatchWrite(env, [
+    makeUpdateWrite(env, `push_tokens/${uid}`, {
+      uid,
+      role,
+      restaurantId: claims.restaurantId || null,
+      tokens: nextTokens,
+      updatedAt: nowIso
+    })
+  ]);
+  return json({ ok: true, tokenCount: nextTokens.length }, 200, request, env);
+}
+
+async function handlePushUnregister(request, env) {
+  const { uid } = await requireAuth(request, env, ['customer', 'restaurant', 'kitchen', 'rider', 'superadmin']);
+  const b = await readJsonBody(request);
+  const token = sanitizeFcmToken(b.token);
+  if (!token) return json({ error: 'Valid token is required.' }, 400, request, env);
+
+  const existing = await fsGet(env, `push_tokens/${uid}`);
+  if (!existing || !Array.isArray(existing.tokens)) return json({ ok: true, tokenCount: 0 }, 200, request, env);
+  const nextTokens = existing.tokens.filter((t) => t !== token);
+  await fsBatchWrite(env, [
+    makePatchWrite(env, `push_tokens/${uid}`, { tokens: nextTokens, updatedAt: new Date().toISOString() })
+  ]);
+  return json({ ok: true, tokenCount: nextTokens.length }, 200, request, env);
+}
+
+// ==================== PHASE 2: UNACCEPTED ORDER SLA ADMIN ALERT ====================
+export async function checkUnacceptedOrdersAndAlert(env, nowMs = Date.now(), ctx = null) {
+  const [platformSettings, restOrders, admOrders] = await Promise.all([
+    fsGet(env, 'platformSettings/public'),
+    fsList(env, 'restaurantOrders'),
+    fsList(env, 'adminOrders')
+  ]);
+
+  const timeoutMins = Math.max(1, Math.min(60, Math.round(Number(platformSettings?.restaurantAcceptTimeoutMins ?? 5))));
+  const timeoutMs = timeoutMins * 60 * 1000;
+  const aMap = new Map(admOrders.map((a) => [a.orderId || a._id, a]));
+  const nowIso = new Date(nowMs).toISOString();
+
+  const writes = [];
+  const alertedOrders = [];
+
+  for (const rOrd of restOrders) {
+    const orderId = rOrd.orderId || rOrd._id;
+    if (rOrd.orderStatus !== 'PLACED') continue;
+    if (rOrd.adminTimeoutAlerted === true) continue;
+    const createdMs = Date.parse(rOrd.createdAt || '');
+    if (!Number.isFinite(createdMs)) continue;
+    const elapsedMs = nowMs - createdMs;
+    if (elapsedMs < timeoutMs) continue;
+
+    const elapsedMins = Math.max(timeoutMins, Math.floor(elapsedMs / 60000));
+    const restName = rOrd.restaurantName || 'Restaurant';
+    const title = `Unaccepted Order Alert (#${orderId})`;
+    const body = `${restName} has not accepted Order #${orderId} for ${elapsedMins} min(s) (limit: ${timeoutMins} min).`;
+
+    writes.push(makePatchWrite(env, `restaurantOrders/${orderId}`, {
+      adminTimeoutAlerted: true,
+      adminTimeoutAlertedAt: nowIso,
+      updatedAt: nowIso
+    }));
+    if (aMap.has(orderId)) {
+      writes.push(makePatchWrite(env, `adminOrders/${orderId}`, {
+        adminTimeoutAlerted: true,
+        adminTimeoutAlertedAt: nowIso,
+        updatedAt: nowIso
+      }));
+    }
+    writes.push(makeNotificationWrite(env, {
+      targetUid: 'superadmin_primary',
+      targetRole: 'superadmin',
+      title,
+      body,
+      orderId,
+      type: 'sla_alert'
+    }));
+    writes.push(makeAuditWrite(env, {
+      actorUid: 'system_sla_watchdog',
+      actorRole: 'system',
+      action: 'RESTAURANT_ACCEPT_TIMEOUT_ALERT',
+      targetId: orderId,
+      details: `${restName} unaccepted for ${elapsedMins}m (limit ${timeoutMins}m)`
+    }));
+    alertedOrders.push({ orderId, restaurantId: rOrd.restaurantId, restaurantName: restName, elapsedMins, title, body });
+  }
+
+  if (writes.length) {
+    await fsBatchWrite(env, writes.filter(Boolean));
+    for (const a of alertedOrders) {
+      const p = dispatchFcmPushToUids(env, ['superadmin_primary'], {
+        title: a.title,
+        body: a.body,
+        url: '/admin.html',
+        tag: `sla-${a.orderId}`,
+        data: { type: 'sla_alert', orderId: a.orderId }
+      });
+      const awaited = schedulePush(ctx, p);
+      if (awaited) await awaited;
+    }
+  }
+
+  return {
+    checkedAt: nowIso,
+    timeoutMins,
+    alertedCount: alertedOrders.length,
+    alertedOrders
+  };
+}
+
+async function handleAdminCheckUnaccepted(request, env, ctx) {
+  await requireAuth(request, env, ['superadmin']);
+  const result = await checkUnacceptedOrdersAndAlert(env, Date.now(), ctx);
+  return json({ ok: true, ...result }, 200, request, env);
+}
+
+// ==================== PHASE 2: ADMIN DAILY FINANCIAL REPORT ====================
+async function handleAdminDailyReport(request, env) {
+  await requireAuth(request, env, ['superadmin']);
+  const b = await readJsonBody(request).catch(() => ({}));
+  const dateIst = normalizeReportDateIst(b.date);
+
+  const [adminOrders, restaurants, riders, codLedger, settlements, platformSettings] = await Promise.all([
+    fsList(env, 'adminOrders'),
+    fsList(env, 'restaurants'),
+    fsList(env, 'riderProfiles'),
+    fsList(env, 'codLedger'),
+    fsList(env, 'settlements'),
+    fsGet(env, 'platformSettings/public')
+  ]);
+
+  const report = buildDailyReport({
+    dateIst,
+    adminOrders,
+    restaurants,
+    riders,
+    codLedger,
+    settlements,
+    defaultCommissionBps: Number(platformSettings?.defaultCommissionBps ?? 1500)
+  });
+  return json({ ok: true, report }, 200, request, env);
+}
+
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     const url = new URL(request.url);
     if (url.pathname.startsWith('/api/')) {
       if (request.method === 'OPTIONS') {
@@ -3089,16 +3515,24 @@ export default {
       }
       try {
         if (request.method === 'GET' && url.pathname === '/api/health') {
-          return json({ ok: true, version: '4.0.4-phase1', razorpayEnabled: isOnlinePaymentEnabled(env) }, 200, request, env);
+          return json({
+            ok: true,
+            version: '4.1.0-phase2',
+            razorpayEnabled: isOnlinePaymentEnabled(env),
+            fcmEnabled: isFcmVapidConfigured(env)
+          }, 200, request, env);
         }
         if (request.method === 'GET' && url.pathname === '/api/payments/config') return await handlePaymentConfig(request, env);
+        if (request.method === 'GET' && url.pathname === '/api/push/config') return await handlePushConfig(request, env);
+        if (request.method === 'POST' && url.pathname === '/api/push/register') return await handlePushRegister(request, env);
+        if (request.method === 'POST' && url.pathname === '/api/push/unregister') return await handlePushUnregister(request, env);
         if (request.method === 'POST' && url.pathname === '/api/login') return await handleLogin(request, env);
 
         // Customer endpoints
         if (request.method === 'POST' && url.pathname === '/api/customer/profile') return await handleCustomerProfileSave(request, env);
         if (request.method === 'POST' && url.pathname === '/api/notifications/read') return await handleNotificationsRead(request, env);
-        if (request.method === 'POST' && url.pathname === '/api/orders/create') return await handleOrderCreate(request, env);
-        if (request.method === 'POST' && url.pathname === '/api/orders/cancel') return await handleOrderCancel(request, env);
+        if (request.method === 'POST' && url.pathname === '/api/orders/create') return await handleOrderCreate(request, env, ctx);
+        if (request.method === 'POST' && url.pathname === '/api/orders/cancel') return await handleOrderCancel(request, env, ctx);
         if (request.method === 'POST' && url.pathname === '/api/reviews/create') return await handleCreateReview(request, env);
 
         // Payment gateway endpoints
@@ -3112,16 +3546,16 @@ export default {
         if (request.method === 'POST' && url.pathname === '/api/restaurant/staff/toggle') return await handleRestaurantStaffToggle(request, env);
         if (request.method === 'POST' && url.pathname === '/api/menu/save') return await handleMenuSave(request, env);
         if (request.method === 'POST' && url.pathname === '/api/menu/delete') return await handleMenuDelete(request, env);
-        if (request.method === 'POST' && url.pathname === '/api/orders/status') return await handleOrderStatus(request, env);
+        if (request.method === 'POST' && url.pathname === '/api/orders/status') return await handleOrderStatus(request, env, ctx);
         if (request.method === 'POST' && url.pathname === '/api/kitchen/priority') return await handleKitchenPriority(request, env);
-        if (request.method === 'POST' && url.pathname === '/api/kitchen/delay') return await handleKitchenDelay(request, env);
+        if (request.method === 'POST' && url.pathname === '/api/kitchen/delay') return await handleKitchenDelay(request, env, ctx);
 
         // Rider endpoints
         if (request.method === 'POST' && url.pathname === '/api/rider/availability') return await handleRiderAvailability(request, env);
-        if (request.method === 'POST' && url.pathname === '/api/rider/claim') return await handleRiderClaim(request, env);
+        if (request.method === 'POST' && url.pathname === '/api/rider/claim') return await handleRiderClaim(request, env, ctx);
         if (request.method === 'POST' && url.pathname === '/api/rider/reject') return await handleRiderReject(request, env);
-        if (request.method === 'POST' && url.pathname === '/api/rider/pickup') return await handleRiderPickup(request, env);
-        if (request.method === 'POST' && url.pathname === '/api/rider/deliver') return await handleRiderDeliver(request, env);
+        if (request.method === 'POST' && url.pathname === '/api/rider/pickup') return await handleRiderPickup(request, env, ctx);
+        if (request.method === 'POST' && url.pathname === '/api/rider/deliver') return await handleRiderDeliver(request, env, ctx);
         if (request.method === 'POST' && url.pathname === '/api/rider/location') return await handleRiderLocation(request, env);
 
         // Super Admin endpoints
@@ -3131,7 +3565,7 @@ export default {
         if (request.method === 'POST' && url.pathname === '/api/admin/staff/reset') return await handleAdminResetStaffPassword(request, env);
         if (request.method === 'POST' && url.pathname === '/api/admin/riders') return await handleAdminCreateRider(request, env);
         if (request.method === 'POST' && url.pathname === '/api/admin/rider/update') return await handleAdminUpdateRider(request, env);
-        if (request.method === 'POST' && url.pathname === '/api/admin/rider/assign') return await handleAdminAssignRider(request, env);
+        if (request.method === 'POST' && url.pathname === '/api/admin/rider/assign') return await handleAdminAssignRider(request, env, ctx);
         if (request.method === 'POST' && url.pathname === '/api/admin/rider/cod-reconcile') return await handleAdminCodReconcile(request, env);
         if (request.method === 'POST' && url.pathname === '/api/admin/rider/incentive') return await handleAdminRiderIncentive(request, env);
         if (request.method === 'POST' && url.pathname === '/api/admin/sync-rider-jobs') return await handleAdminSyncRiderJobs(request, env);
@@ -3149,7 +3583,9 @@ export default {
         if (request.method === 'POST' && url.pathname === '/api/admin/categories/save') return await handleAdminCategorySave(request, env);
         if (request.method === 'POST' && url.pathname === '/api/admin/categories/delete') return await handleAdminCategoryDelete(request, env);
         if (request.method === 'POST' && url.pathname === '/api/admin/zones/save') return await handleAdminZoneSave(request, env);
-        if (request.method === 'POST' && url.pathname === '/api/admin/notifications/broadcast') return await handleAdminBroadcastNotification(request, env);
+        if (request.method === 'POST' && url.pathname === '/api/admin/notifications/broadcast') return await handleAdminBroadcastNotification(request, env, ctx);
+        if (request.method === 'POST' && url.pathname === '/api/admin/alerts/check-unaccepted') return await handleAdminCheckUnaccepted(request, env, ctx);
+        if (request.method === 'POST' && url.pathname === '/api/admin/reports/daily') return await handleAdminDailyReport(request, env);
 
         return json({ error: 'Not found' }, 404, request, env);
       } catch (err) {
@@ -3159,5 +3595,11 @@ export default {
       }
     }
     return env.ASSETS.fetch(request);
+  },
+
+  async scheduled(event, env, ctx) {
+    const task = checkUnacceptedOrdersAndAlert(env, Date.now(), ctx).catch(() => {});
+    if (ctx && typeof ctx.waitUntil === 'function') ctx.waitUntil(task);
+    else await task;
   }
 };

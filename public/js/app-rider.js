@@ -3,7 +3,7 @@ import { getVerifiedStaffSession, renderStaffLoginCard, workerApi, staffLogout }
 import { STATUS_LABELS, statusBadgeClass } from './state-machine.js';
 import { requestBrowserGps } from './geo-utils.js';
 import { escapeHtml, formatINR, formatTimeAgo, showToast, playOrderAlertTone, registerServiceWorker } from './ui-utils.js';
-import { openNotificationsModal, triggerLocalBrowserNotification } from './notifications.js';
+import { openNotificationsModal, triggerLocalBrowserNotification, enableFcmPushNotifications, unregisterFcmPushToken } from './notifications.js';
 import { renderOrderTrackingMap, cleanupStaleMaps, buildNavigationUrl, sanitizeTelHref } from './map-view.js';
 
 registerServiceWorker('/sw-rider.js');
@@ -123,8 +123,9 @@ function render(mismatchInfo = null) {
         showToast(!isOnline ? 'You are now ONLINE for deliveries.' : 'You are now OFFLINE.', 'info');
       } catch (err) { showToast(err.message, 'error'); e.currentTarget.disabled = false; }
     });
-    hdr.querySelector('#btn-rider-notifs').addEventListener('click', () => openNotificationsModal(notifications));
-    hdr.querySelector('#btn-rider-logout').addEventListener('click', () => {
+    hdr.querySelector('#btn-rider-notifs').addEventListener('click', () => openNotificationsModal(notifications, null, { swPath: '/sw-rider.js' }));
+    hdr.querySelector('#btn-rider-logout').addEventListener('click', async () => {
+      await unregisterFcmPushToken();
       stopGpsWatch();
       clearUnsubs();
       staffLogout(() => { session = null; riderProfile = null; openJobs = []; myJobs = []; render(); });
@@ -324,6 +325,9 @@ async function startSession(sess) {
   const { db, fsMod } = fb;
   const onErr = (label) => (err) => { console.error(`[Rider ${label}]`, err); listenError = `${label}: ${err.message || err.code}`; scheduleRender(true); };
 
+  if (typeof Notification !== 'undefined' && Notification.permission === 'granted') {
+    enableFcmPushNotifications({ swPath: '/sw-rider.js', silent: true }).catch(() => {});
+  }
   unsubs.push(
     fsMod.onSnapshot(fsMod.doc(db, 'riderProfiles', session.uid), (s) => { if (s.exists()) { riderProfile = s.data(); scheduleRender(); } }, () => {}),
     fsMod.onSnapshot(fsMod.query(fsMod.collection(db, 'riderJobs'), fsMod.where('assignedRiderUid', '==', null)), (snap) => {
