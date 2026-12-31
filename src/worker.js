@@ -342,10 +342,25 @@ async function getGoogleAccessToken(env) {
 }
 
 // ==================== FIRESTORE REST HELPERS ====================
+function parseStrictFiniteNumber(raw, label, { min = -Infinity, max = Infinity, round = true } = {}) {
+  if (raw === '' || raw === null || raw === undefined || typeof raw === 'boolean') {
+    throw Object.assign(new Error(`Valid numeric value required for ${label}.`), { status: 400 });
+  }
+  const n = Number(raw);
+  if (!Number.isFinite(n)) {
+    throw Object.assign(new Error(`Valid numeric value required for ${label}.`), { status: 400 });
+  }
+  const val = round ? Math.round(n) : n;
+  return Math.max(min, Math.min(max, val));
+}
+
 function toFsValue(v) {
   if (v === null || v === undefined) return { nullValue: null };
   if (typeof v === 'boolean') return { booleanValue: v };
-  if (typeof v === 'number') return Number.isInteger(v) ? { integerValue: String(v) } : { doubleValue: v };
+  if (typeof v === 'number') {
+    if (!Number.isFinite(v)) return { nullValue: null };
+    return Number.isInteger(v) ? { integerValue: String(v) } : { doubleValue: v };
+  }
   if (typeof v === 'string') return { stringValue: v };
   if (Array.isArray(v)) return { arrayValue: { values: v.map(toFsValue) } };
   if (typeof v === 'object') {
@@ -696,6 +711,7 @@ async function findAutoAssignRider(env, rest) {
     r.approvalStatus === 'approved' &&
     r.suspended !== true &&
     r.availability === true &&
+    !r.activeOrderId &&
     !busyUids.has(r.riderUid || r._id)
   );
   if (!eligible.length) return null;
@@ -1127,15 +1143,15 @@ async function handleAdminCreateRestaurant(request, env) {
     lng: (parseOptionalCoord(b.lat, -90, 90) !== null && parseOptionalCoord(b.lng, -180, 180) !== null) ? parseOptionalCoord(b.lng, -180, 180) : null,
     locationAccuracyMeters: Number.isFinite(Number(b.locationAccuracyMeters)) ? Math.max(0, Math.round(Number(b.locationAccuracyMeters))) : null,
     locationVerified: Boolean(parseOptionalCoord(b.lat, -90, 90) !== null && parseOptionalCoord(b.lng, -180, 180) !== null),
-    deliveryRadiusKm: b.deliveryRadiusKm !== undefined && b.deliveryRadiusKm !== '' && b.deliveryRadiusKm !== null ? Math.max(0, Math.min(50, Number(b.deliveryRadiusKm))) : 0,
+    deliveryRadiusKm: b.deliveryRadiusKm !== undefined && b.deliveryRadiusKm !== '' && b.deliveryRadiusKm !== null ? parseStrictFiniteNumber(b.deliveryRadiusKm, 'deliveryRadiusKm', { min: 0, max: 50, round: false }) : 0,
     cuisines, openingHours: String(b.openingHours || '10:00 AM - 11:00 PM'),
     isOpen: true, approvalStatus: 'approved', suspended: false, featured: Boolean(b.featured),
     markupEnabled: b.markupEnabled !== false,
-    markupBps: Math.max(0, Math.min(5000, Math.round(Number(b.markupBps ?? 1000)))),
-    commissionBps: Math.max(0, Math.min(5000, Math.round(Number(b.commissionBps ?? 1500)))),
-    deliveryFeePaise: Math.max(0, Math.round(Number(b.deliveryFeeInr ?? 25) * 100)),
-    minimumOrderPaise: Math.max(0, Math.round(Number(b.minimumOrderInr ?? 99) * 100)),
-    defaultPrepMins: Math.max(5, Math.min(120, Math.round(Number(b.defaultPrepMins ?? 20)))),
+    markupBps: b.markupBps !== undefined ? parseStrictFiniteNumber(b.markupBps, 'markupBps', { min: 0, max: 5000 }) : 1000,
+    commissionBps: b.commissionBps !== undefined ? parseStrictFiniteNumber(b.commissionBps, 'commissionBps', { min: 0, max: 5000 }) : 1500,
+    deliveryFeePaise: b.deliveryFeeInr !== undefined ? Math.round(parseStrictFiniteNumber(b.deliveryFeeInr, 'deliveryFeeInr', { min: 0, max: 10000, round: false }) * 100) : 2500,
+    minimumOrderPaise: b.minimumOrderInr !== undefined ? Math.round(parseStrictFiniteNumber(b.minimumOrderInr, 'minimumOrderInr', { min: 0, max: 100000, round: false }) * 100) : 9900,
+    defaultPrepMins: b.defaultPrepMins !== undefined ? parseStrictFiniteNumber(b.defaultPrepMins, 'defaultPrepMins', { min: 5, max: 120 }) : 20,
     ratingAvg: 4.5, ratingCount: 0, createdAt: nowIso, updatedAt: nowIso
   };
 
@@ -1214,11 +1230,11 @@ async function handleAdminToggleRestaurant(request, env) {
   if (typeof b.markupEnabled === 'boolean') patch.markupEnabled = b.markupEnabled;
   if (typeof b.featured === 'boolean') patch.featured = b.featured;
   if (typeof b.suspended === 'boolean') patch.suspended = b.suspended;
-  if (b.markupBps !== undefined) patch.markupBps = Math.max(0, Math.min(5000, Math.round(Number(b.markupBps))));
-  if (b.commissionBps !== undefined) patch.commissionBps = Math.max(0, Math.min(5000, Math.round(Number(b.commissionBps))));
-  if (b.deliveryRadiusKm !== undefined) patch.deliveryRadiusKm = Math.max(0, Math.min(50, Number(b.deliveryRadiusKm || 0)));
-  if (b.deliveryFeePaise !== undefined) patch.deliveryFeePaise = Math.max(0, Math.round(Number(b.deliveryFeePaise)));
-  if (b.minimumOrderPaise !== undefined) patch.minimumOrderPaise = Math.max(0, Math.round(Number(b.minimumOrderPaise)));
+  if (b.markupBps !== undefined) patch.markupBps = parseStrictFiniteNumber(b.markupBps, 'markupBps', { min: 0, max: 5000 });
+  if (b.commissionBps !== undefined) patch.commissionBps = parseStrictFiniteNumber(b.commissionBps, 'commissionBps', { min: 0, max: 5000 });
+  if (b.deliveryRadiusKm !== undefined) patch.deliveryRadiusKm = parseStrictFiniteNumber(b.deliveryRadiusKm, 'deliveryRadiusKm', { min: 0, max: 50, round: false });
+  if (b.deliveryFeePaise !== undefined) patch.deliveryFeePaise = parseStrictFiniteNumber(b.deliveryFeePaise, 'deliveryFeePaise', { min: 0, max: 1000000 });
+  if (b.minimumOrderPaise !== undefined) patch.minimumOrderPaise = parseStrictFiniteNumber(b.minimumOrderPaise, 'minimumOrderPaise', { min: 0, max: 10000000 });
   if (b.city !== undefined) patch.city = String(b.city).trim().slice(0, 60);
   if (b.zone !== undefined) patch.zone = String(b.zone).trim().slice(0, 60);
   if (b.lat !== undefined || b.lng !== undefined) {
@@ -1376,9 +1392,9 @@ async function handleRestaurantProfileUpdate(request, env) {
   if (b.bannerUrl !== undefined) { const u = checkUrl(b.bannerUrl, 'Banner URL'); patch.bannerUrl = u; patch.imageUrl = u; }
   if (b.imageUrl !== undefined) patch.imageUrl = checkUrl(b.imageUrl);
   if (typeof b.isOpen === 'boolean') patch.isOpen = b.isOpen;
-  if (b.defaultPrepMins !== undefined) patch.defaultPrepMins = Math.max(5, Math.min(120, Math.round(Number(b.defaultPrepMins))));
-  if (b.deliveryRadiusKm !== undefined) patch.deliveryRadiusKm = Math.max(0, Math.min(50, Number(b.deliveryRadiusKm || 0)));
-  if (b.minimumOrderPaise !== undefined) patch.minimumOrderPaise = Math.max(0, Math.round(Number(b.minimumOrderPaise)));
+  if (b.defaultPrepMins !== undefined) patch.defaultPrepMins = parseStrictFiniteNumber(b.defaultPrepMins, 'defaultPrepMins', { min: 5, max: 120 });
+  if (b.deliveryRadiusKm !== undefined) patch.deliveryRadiusKm = parseStrictFiniteNumber(b.deliveryRadiusKm, 'deliveryRadiusKm', { min: 0, max: 50, round: false });
+  if (b.minimumOrderPaise !== undefined) patch.minimumOrderPaise = parseStrictFiniteNumber(b.minimumOrderPaise, 'minimumOrderPaise', { min: 0, max: 10000000 });
   if (Array.isArray(b.cuisines)) patch.cuisines = b.cuisines.map((x) => String(x).trim()).filter(Boolean).slice(0, 15);
   if (b.lat !== undefined || b.lng !== undefined) {
     const newLat = parseOptionalCoord(b.lat, -90, 90);
@@ -1637,14 +1653,15 @@ async function handleAdminAssignRider(request, env, ctx = null) {
 
   const transaction = await fsBeginTransaction(env);
   try {
-    const [jobDoc, rider, cDoc, rDoc, aOrd] = await Promise.all([
+    const [jobDoc, riderDoc, cDoc, rDoc, aOrd] = await Promise.all([
       fsGetRaw(env, `riderJobs/${orderId}`, transaction),
-      fsGet(env, `riderProfiles/${riderUid}`, transaction),
+      fsGetRaw(env, `riderProfiles/${riderUid}`, transaction),
       fsGetRaw(env, `customerOrders/${orderId}`, transaction),
       fsGetRaw(env, `restaurantOrders/${orderId}`, transaction),
       fsGet(env, `adminOrders/${orderId}`, transaction)
     ]);
-    if (!rider || rider.approvalStatus !== 'approved' || rider.suspended) {
+    const rider = docToObj(riderDoc);
+    if (!riderDoc || !rider || rider.approvalStatus !== 'approved' || rider.suspended) {
       await fsRollback(env, transaction);
       return json({ error: 'Selected rider is not approved or is suspended.' }, 400, request, env);
     }
@@ -1665,9 +1682,16 @@ async function handleAdminAssignRider(request, env, ctx = null) {
       return json({ error: `Cannot assign rider to ${cOrd.orderStatus} order.` }, 409, request, env);
     }
 
-    const rest = (rOrd?.restaurantId || cOrd?.restaurantId)
-      ? await fsGet(env, `restaurants/${rOrd?.restaurantId || cOrd?.restaurantId}`, transaction)
-      : null;
+    const prevRiderUid = job?.assignedRiderUid || cOrd?.assignedRiderUid || null;
+    const [rest, prevRiderDoc] = await Promise.all([
+      (rOrd?.restaurantId || cOrd?.restaurantId)
+        ? fsGet(env, `restaurants/${rOrd?.restaurantId || cOrd?.restaurantId}`, transaction)
+        : Promise.resolve(null),
+      (prevRiderUid && prevRiderUid !== riderUid)
+        ? fsGetRaw(env, `riderProfiles/${prevRiderUid}`, transaction)
+        : Promise.resolve(null)
+    ]);
+    const prevRider = docToObj(prevRiderDoc);
 
     const nowIso = new Date().toISOString();
     const riderName = String(rider.name || 'Rider');
@@ -1679,6 +1703,10 @@ async function handleAdminAssignRider(request, env, ctx = null) {
     const jobCond = jobDoc ? { updateTime: jobDoc.updateTime } : { exists: false };
     const writes = [
       makeUpdateWrite(env, `riderJobs/${orderId}`, nextJob, jobCond),
+      makePatchWrite(env, `riderProfiles/${riderUid}`, { activeOrderId: orderId, updatedAt: nowIso }, { updateTime: riderDoc.updateTime }),
+      ...(prevRiderDoc && prevRider?.activeOrderId === orderId
+        ? [makePatchWrite(env, `riderProfiles/${prevRiderUid}`, { activeOrderId: null, updatedAt: nowIso }, { updateTime: prevRiderDoc.updateTime })]
+        : []),
       ...(cDoc ? [makePatchWrite(env, `customerOrders/${orderId}`, { orderStatus: 'RIDER_ASSIGNED', assignedRiderUid: riderUid, assignedRiderName: riderName, assignedRiderPhone: riderPhone, updatedAt: nowIso }, { updateTime: cDoc.updateTime })] : []),
       ...(rDoc ? [makePatchWrite(env, `restaurantOrders/${orderId}`, { orderStatus: 'RIDER_ASSIGNED', assignedRiderName: riderName, assignedRiderPhone: riderPhone, updatedAt: nowIso }, { updateTime: rDoc.updateTime })] : []),
       ...(aOrd ? [makePatchWrite(env, `adminOrders/${orderId}`, { orderStatus: 'RIDER_ASSIGNED', assignedRiderUid: riderUid, updatedAt: nowIso })] : []),
@@ -1854,6 +1882,11 @@ async function handleAdminCreateRefund(request, env) {
       await fsRollback(env, transaction);
       return json({ error: 'Order has already been refunded.' }, 409, request, env);
     }
+    // BUG-02 FIX: Never issue a refund while an order is still active/in-progress (prevents refund + free food)
+    if (!TERMINAL_ORDER_STATES.includes(String(cOrd.orderStatus || ''))) {
+      await fsRollback(env, transaction);
+      return json({ error: `Cannot refund an active (${cOrd.orderStatus}) order. Cancel it first or wait until delivery.` }, 400, request, env);
+    }
 
     // QA-CRIT-01 FIX: Compute actual paid refundable amount (never refund unpaid COD cash)
     const isOrderPaid = ['PAID', 'COD_COLLECTED'].includes(String(cOrd.paymentStatus || ''));
@@ -1895,9 +1928,9 @@ async function handleAdminCreateRefund(request, env) {
         gatewayRefundId, status: 'PROCESSED', createdBy: adminUid, createdAt: nowIso
       }, { exists: false }),
       makePatchWrite(env, `customerOrders/${orderId}`, {
-        paymentStatus: 'REFUNDED', refundId, walletRefunded: true, updatedAt: nowIso
+        paymentStatus: 'REFUNDED', refundId, refundAmountPaise: amountPaise, walletRefunded: true, updatedAt: nowIso
       }, { updateTime: cDoc.updateTime }),
-      ...(aOrd ? [makePatchWrite(env, `adminOrders/${orderId}`, { paymentStatus: 'REFUNDED', refundId, updatedAt: nowIso })] : []),
+      ...(aOrd ? [makePatchWrite(env, `adminOrders/${orderId}`, { paymentStatus: 'REFUNDED', refundId, refundAmountPaise: amountPaise, updatedAt: nowIso })] : []),
       makeNotificationWrite(env, { targetUid: cOrd.customerUid, targetRole: 'customer', title: 'Refund Processed', body: `₹${(amountPaise / 100).toFixed(2)} refunded via ${mode} for Order #${orderId}.`, orderId, type: 'refund' }),
       makeAuditWrite(env, { actorUid: adminUid, actorRole: 'superadmin', action: 'REFUND_CREATED', targetId: orderId, details: `${mode} ${amountPaise} paise` })
     ].filter(Boolean);
@@ -2191,9 +2224,14 @@ async function handleAdminSaveCoupon(request, env) {
   if (!Number.isFinite(discountValue) || discountValue <= 0 || (discountType === 'PERCENT' && discountValue > 90)) {
     return json({ error: discountType === 'PERCENT' ? 'Percent discount must be between 1 and 90.' : 'Flat discount must be greater than 0.' }, 400, request, env);
   }
-  const minimumOrderPaise = Math.max(0, Math.round(Number(b.minimumOrderPaise ?? b.minOrderPaise ?? 0)));
-  const maxDiscountPaise = b.maxDiscountPaise ? Math.max(0, Math.round(Number(b.maxDiscountPaise))) : null;
-  const budgetPaise = b.budgetPaise ? Math.max(0, Math.round(Number(b.budgetPaise))) : null;
+  const rawMin = b.minimumOrderPaise ?? b.minOrderPaise;
+  const minimumOrderPaise = (rawMin !== undefined && rawMin !== null && rawMin !== '') ? parseStrictFiniteNumber(rawMin, 'minimumOrderPaise', { min: 0 }) : 0;
+  const maxDiscountPaise = (b.maxDiscountPaise !== undefined && b.maxDiscountPaise !== null && b.maxDiscountPaise !== '' && Number(b.maxDiscountPaise) !== 0)
+    ? parseStrictFiniteNumber(b.maxDiscountPaise, 'maxDiscountPaise', { min: 1 })
+    : null;
+  const budgetPaise = (b.budgetPaise !== undefined && b.budgetPaise !== null && b.budgetPaise !== '' && Number(b.budgetPaise) !== 0)
+    ? parseStrictFiniteNumber(b.budgetPaise, 'budgetPaise', { min: 1 })
+    : null;
   const active = b.active !== false;
   const nowIso = new Date().toISOString();
   const existing = await fsGet(env, `coupons/${code}`);
@@ -2205,7 +2243,7 @@ async function handleAdminSaveCoupon(request, env) {
     firstOrderOnly: Boolean(b.firstOrderOnly),
     expiresAt: b.expiresAt || null,
     active,
-    usageLimit: b.usageLimit ? Math.max(1, Math.round(Number(b.usageLimit))) : (existing?.usageLimit ?? null),
+    usageLimit: (b.usageLimit !== undefined && b.usageLimit !== null && b.usageLimit !== '' && Number(b.usageLimit) !== 0) ? parseStrictFiniteNumber(b.usageLimit, 'usageLimit', { min: 1 }) : (existing?.usageLimit ?? null),
     usedCount: Number(existing?.usedCount || 0),
     updatedAt: nowIso
   };
@@ -2234,17 +2272,17 @@ async function handleAdminUpdateSettings(request, env) {
   const { uid: adminUid } = await requireAuth(request, env, ['superadmin']);
   const b = await readJsonBody(request);
   const existing = (await fsGet(env, 'platformSettings/public')) || {};
-  const taxBps = b.taxBps !== undefined ? Math.max(0, Math.min(5000, Math.round(Number(b.taxBps)))) : Number(existing.taxBps ?? 500);
-  const platformFeePaise = b.platformFeePaise !== undefined ? Math.max(0, Math.round(Number(b.platformFeePaise))) : Number(existing.platformFeePaise ?? 500);
+  const taxBps = b.taxBps !== undefined ? parseStrictFiniteNumber(b.taxBps, 'taxBps', { min: 0, max: 5000 }) : Number(existing.taxBps ?? 500);
+  const platformFeePaise = b.platformFeePaise !== undefined ? parseStrictFiniteNumber(b.platformFeePaise, 'platformFeePaise', { min: 0, max: 100000 }) : Number(existing.platformFeePaise ?? 500);
   const reqMode = b.markupRoundingMode !== undefined ? String(b.markupRoundingMode).toUpperCase() : null;
   const markupRoundingMode = reqMode && MARKUP_ROUNDING_MODES.includes(reqMode)
     ? reqMode
     : (existing.markupRoundingMode || 'NEAREST_PRICE_POINT');
   const markupPriceStepPaise = b.markupPriceStepPaise !== undefined
-    ? Math.max(0, Math.min(50000, Math.round(Number(b.markupPriceStepPaise))))
+    ? parseStrictFiniteNumber(b.markupPriceStepPaise, 'markupPriceStepPaise', { min: 0, max: 50000 })
     : Number(existing.markupPriceStepPaise ?? DEFAULT_PRICE_POINT_STEP_PAISE);
   const markupPricePointsPaise = Array.isArray(b.markupPricePointsPaise)
-    ? b.markupPricePointsPaise.map((x) => Math.round(Number(x))).filter((x) => x > 0).sort((a, c) => a - c).slice(0, 50)
+    ? b.markupPricePointsPaise.map((x) => Math.round(Number(x))).filter((x) => Number.isFinite(x) && x > 0).sort((a, c) => a - c).slice(0, 50)
     : (existing.markupPricePointsPaise || []);
 
   const next = {
@@ -2252,16 +2290,16 @@ async function handleAdminUpdateSettings(request, env) {
     brandName: String(b.brandName ?? existing.brandName ?? 'Swadzy – Food Delivery').trim().slice(0, 80),
     taxBps,
     platformFeePaise,
-    defaultCommissionBps: b.defaultCommissionBps !== undefined ? Math.max(0, Math.min(5000, Math.round(Number(b.defaultCommissionBps)))) : Number(existing.defaultCommissionBps ?? 1500),
-    baseDeliveryFeePaise: b.baseDeliveryFeePaise !== undefined ? Math.max(0, Math.round(Number(b.baseDeliveryFeePaise))) : Number(existing.baseDeliveryFeePaise ?? 2500),
-    deliveryBaseKm: b.deliveryBaseKm !== undefined ? Math.max(0, Number(b.deliveryBaseKm)) : Number(existing.deliveryBaseKm ?? 3),
-    deliveryPerKmPaise: b.deliveryPerKmPaise !== undefined ? Math.max(0, Math.round(Number(b.deliveryPerKmPaise))) : Number(existing.deliveryPerKmPaise ?? 0),
+    defaultCommissionBps: b.defaultCommissionBps !== undefined ? parseStrictFiniteNumber(b.defaultCommissionBps, 'defaultCommissionBps', { min: 0, max: 5000 }) : Number(existing.defaultCommissionBps ?? 1500),
+    baseDeliveryFeePaise: b.baseDeliveryFeePaise !== undefined ? parseStrictFiniteNumber(b.baseDeliveryFeePaise, 'baseDeliveryFeePaise', { min: 0, max: 1000000 }) : Number(existing.baseDeliveryFeePaise ?? 2500),
+    deliveryBaseKm: b.deliveryBaseKm !== undefined ? parseStrictFiniteNumber(b.deliveryBaseKm, 'deliveryBaseKm', { min: 0, max: 100, round: false }) : Number(existing.deliveryBaseKm ?? 3),
+    deliveryPerKmPaise: b.deliveryPerKmPaise !== undefined ? parseStrictFiniteNumber(b.deliveryPerKmPaise, 'deliveryPerKmPaise', { min: 0, max: 100000 }) : Number(existing.deliveryPerKmPaise ?? 0),
     peakHourEnabled: b.peakHourEnabled !== undefined ? Boolean(b.peakHourEnabled) : Boolean(existing.peakHourEnabled),
-    peakHourChargePaise: b.peakHourChargePaise !== undefined ? Math.max(0, Math.round(Number(b.peakHourChargePaise))) : Number(existing.peakHourChargePaise ?? 0),
+    peakHourChargePaise: b.peakHourChargePaise !== undefined ? parseStrictFiniteNumber(b.peakHourChargePaise, 'peakHourChargePaise', { min: 0, max: 100000 }) : Number(existing.peakHourChargePaise ?? 0),
     autoAssignRider: b.autoAssignRider !== undefined ? Boolean(b.autoAssignRider) : Boolean(existing.autoAssignRider),
-    restaurantAcceptTimeoutMins: b.restaurantAcceptTimeoutMins !== undefined ? Math.max(1, Math.min(60, Math.round(Number(b.restaurantAcceptTimeoutMins)))) : Number(existing.restaurantAcceptTimeoutMins ?? 5),
-    riderBasePayPaise: b.riderBasePayPaise !== undefined ? Math.max(0, Math.round(Number(b.riderBasePayPaise))) : Number(existing.riderBasePayPaise ?? 2000),
-    riderPerKmPayPaise: b.riderPerKmPayPaise !== undefined ? Math.max(0, Math.round(Number(b.riderPerKmPayPaise))) : Number(existing.riderPerKmPayPaise ?? 500),
+    restaurantAcceptTimeoutMins: b.restaurantAcceptTimeoutMins !== undefined ? parseStrictFiniteNumber(b.restaurantAcceptTimeoutMins, 'restaurantAcceptTimeoutMins', { min: 1, max: 60 }) : Number(existing.restaurantAcceptTimeoutMins ?? 5),
+    riderBasePayPaise: b.riderBasePayPaise !== undefined ? parseStrictFiniteNumber(b.riderBasePayPaise, 'riderBasePayPaise', { min: 0, max: 100000 }) : Number(existing.riderBasePayPaise ?? 2000),
+    riderPerKmPayPaise: b.riderPerKmPayPaise !== undefined ? parseStrictFiniteNumber(b.riderPerKmPayPaise, 'riderPerKmPayPaise', { min: 0, max: 100000 }) : Number(existing.riderPerKmPayPaise ?? 500),
     markupRoundingMode,
     markupPriceStepPaise,
     markupPricePointsPaise,
@@ -2329,7 +2367,7 @@ async function handleMenuSave(request, env) {
 
   const noMarkup = role === 'superadmin' ? Boolean(b.noMarkup) : Boolean(existingPublic?.noMarkup || false);
   const mrpPaise = role === 'superadmin'
-    ? (b.mrpPaise ? Math.round(Number(b.mrpPaise)) : null)
+    ? ((b.mrpPaise !== undefined && b.mrpPaise !== null && b.mrpPaise !== '' && Number(b.mrpPaise) !== 0) ? parseStrictFiniteNumber(b.mrpPaise, 'mrpPaise', { min: 1 }) : null)
     : (existingPublic?.mrpPaise || null);
   const markupOpts = getMarkupOptionsFromSettings(rest, platformSettings, { noMarkup, mrpPaise });
   const priceInfo = computeSellingPriceDetails(basePricePaise, markupOpts);
@@ -2354,7 +2392,7 @@ async function handleMenuSave(request, env) {
       }));
 
   const sanitizeAddOns = (arr) => Array.isArray(arr)
-    ? arr.slice(0, 20).map((a) => ({ name: String(a?.name || '').trim().slice(0, 60), pricePaise: Math.max(0, Math.round(Number(a?.pricePaise || 0))) })).filter((a) => a.name)
+    ? arr.slice(0, 20).map((a) => ({ name: String(a?.name || '').trim().slice(0, 60), pricePaise: Number.isFinite(Number(a?.pricePaise)) ? Math.max(0, Math.round(Number(a.pricePaise))) : 0 })).filter((a) => a.name)
     : (existingPublic?.addOns || []);
 
   const privateVariants = b.variants !== undefined ? sanitizeBaseVariants(b.variants) : sanitizeBaseVariants(undefined);
@@ -2371,8 +2409,12 @@ async function handleMenuSave(request, env) {
   });
 
   const addOns = b.addOns !== undefined ? sanitizeAddOns(b.addOns) : (existingPublic?.addOns || []);
-  const discountPaise = Math.max(0, Math.min(basePricePaise, Math.round(Number(b.discountPaise ?? existingPublic?.discountPaise ?? 0))));
-  const stock = Math.max(0, Math.min(10000, Math.round(Number(b.stock ?? existingPrivate?.stock ?? 50))));
+  const discountPaise = b.discountPaise !== undefined && b.discountPaise !== null && b.discountPaise !== ''
+    ? parseStrictFiniteNumber(b.discountPaise, 'discountPaise', { min: 0, max: basePricePaise })
+    : Math.max(0, Math.min(basePricePaise, Math.round(Number(existingPublic?.discountPaise ?? 0))));
+  const stock = b.stock !== undefined && b.stock !== null && b.stock !== ''
+    ? parseStrictFiniteNumber(b.stock, 'stock', { min: 0, max: 10000 })
+    : Math.max(0, Math.min(10000, Math.round(Number(existingPrivate?.stock ?? 50))));
 
   const common = {
     itemId, restaurantId, title,
@@ -3250,13 +3292,15 @@ async function handleOrderCancel(request, env, ctx = null) {
 
   const transaction = await fsBeginTransaction(env);
   try {
-    const [cDoc, rDoc, aOrd] = await Promise.all([
+    const [cDoc, rDoc, aOrd, jobDoc] = await Promise.all([
       fsGetRaw(env, `customerOrders/${orderId}`, transaction),
       fsGetRaw(env, `restaurantOrders/${orderId}`, transaction),
-      fsGet(env, `adminOrders/${orderId}`, transaction)
+      fsGet(env, `adminOrders/${orderId}`, transaction),
+      fsGetRaw(env, `riderJobs/${orderId}`, transaction)
     ]);
     const cOrd = docToObj(cDoc);
     const rOrd = docToObj(rDoc);
+    const job = docToObj(jobDoc);
     if (!cOrd && !aOrd && !rOrd) {
       await fsRollback(env, transaction);
       return json({ error: 'Order not found.' }, 404, request, env);
@@ -3278,6 +3322,10 @@ async function handleOrderCancel(request, env, ctx = null) {
         return json({ error: 'Order can no longer be cancelled after preparation starts.' }, 400, request, env);
       }
     }
+
+    const assignedRiderUid = job?.assignedRiderUid || cOrd?.assignedRiderUid || aOrd?.assignedRiderUid || null;
+    const assignedRiderDoc = assignedRiderUid ? await fsGetRaw(env, `riderProfiles/${assignedRiderUid}`, transaction) : null;
+    const assignedRider = docToObj(assignedRiderDoc);
 
     const nowIso = new Date().toISOString();
     const restoreResult = await buildOrderRestorationWrites({
@@ -3310,6 +3358,18 @@ async function handleOrderCancel(request, env, ctx = null) {
     if (aOrd) writes.push(makePatchWrite(env, `adminOrders/${orderId}`, patch));
     writes.push(makeDeleteWrite(env, `riderJobs/${orderId}`));
     writes.push(makeDeleteWrite(env, `riderLocations/${orderId}`));
+    // BUG-01 FIX: Release assigned rider's activeOrderId so they are not permanently locked out of auto-assignment
+    if (assignedRiderDoc && assignedRider?.activeOrderId === orderId) {
+      writes.push(makePatchWrite(env, `riderProfiles/${assignedRiderUid}`, { activeOrderId: null, updatedAt: nowIso }, { updateTime: assignedRiderDoc.updateTime }));
+    }
+    if (assignedRiderUid) {
+      writes.push(makeNotificationWrite(env, {
+        targetUid: assignedRiderUid, targetRole: 'rider',
+        title: `Order #${orderId} Cancelled`,
+        body: `Delivery for Order #${orderId} was cancelled (${reason}). You are free for new jobs.`,
+        orderId, type: 'cancel'
+      }));
+    }
     writes.push(...restoreResult.writes);
 
     if (cOrd?.customerUid) {
@@ -3325,14 +3385,27 @@ async function handleOrderCancel(request, env, ctx = null) {
     }
 
     await fsBatchWrite(env, writes.filter(Boolean), transaction);
+    const cancelPushes = [];
     if (cOrd?.customerUid) {
-      const p = schedulePush(ctx, dispatchFcmPushToUids(env, [cOrd.customerUid], {
+      cancelPushes.push(dispatchFcmPushToUids(env, [cOrd.customerUid], {
         title: `Order #${orderId} Cancelled`,
         body: reason,
         url: '/index.html',
         tag: `order-${orderId}`,
         data: { type: 'cancel', orderId }
       }));
+    }
+    if (assignedRiderUid) {
+      cancelPushes.push(dispatchFcmPushToUids(env, [assignedRiderUid], {
+        title: `Order #${orderId} Cancelled`,
+        body: `Assigned order #${orderId} cancelled (${reason}).`,
+        url: '/rider.html',
+        tag: `rider-cancel-${orderId}`,
+        data: { type: 'cancel', orderId }
+      }));
+    }
+    if (cancelPushes.length) {
+      const p = schedulePush(ctx, Promise.all(cancelPushes));
       if (p) await p;
     }
     return json({
@@ -3374,13 +3447,15 @@ async function handleRiderClaim(request, env, ctx = null) {
   const transaction = await fsBeginTransaction(env);
 
   try {
-    const [jobDoc, riderProf, cOrd, rOrd, aOrd] = await Promise.all([
+    const [jobDoc, riderDoc, cDoc, rOrd, aOrd] = await Promise.all([
       fsGetRaw(env, `riderJobs/${orderId}`, transaction),
-      fsGet(env, `riderProfiles/${uid}`, transaction),
-      fsGet(env, `customerOrders/${orderId}`, transaction),
+      fsGetRaw(env, `riderProfiles/${uid}`, transaction),
+      fsGetRaw(env, `customerOrders/${orderId}`, transaction),
       fsGet(env, `restaurantOrders/${orderId}`, transaction),
       fsGet(env, `adminOrders/${orderId}`, transaction)
     ]);
+    const riderProf = docToObj(riderDoc);
+    const cOrd = docToObj(cDoc);
 
     // QA-HIGH-03 FIX: Verify rider account approval and active status server-side
     if (riderProf && (riderProf.suspended === true || riderProf.approvalStatus !== 'approved')) {
@@ -3398,6 +3473,10 @@ async function handleRiderClaim(request, env, ctx = null) {
       await fsRollback(env, transaction);
       return json({ error: 'Job already claimed by another rider.' }, 409, request, env);
     }
+    if (cOrd && TERMINAL_ORDER_STATES.includes(cOrd.orderStatus)) {
+      await fsRollback(env, transaction);
+      return json({ error: `Order is already ${cOrd.orderStatus}.` }, 409, request, env);
+    }
 
     const nowIso = new Date().toISOString();
     const riderName = String(riderProf?.name || 'Rider');
@@ -3407,7 +3486,10 @@ async function handleRiderClaim(request, env, ctx = null) {
       update: { name: jobDoc.name, fields: toFsFields(updatedJob) },
       currentDocument: { updateTime: jobDoc.updateTime }
     }];
-    if (cOrd) writes.push(makePatchWrite(env, `customerOrders/${orderId}`, { orderStatus: 'RIDER_ASSIGNED', assignedRiderUid: uid, assignedRiderName: riderName, assignedRiderPhone: riderPhone, updatedAt: nowIso }));
+    if (riderDoc) {
+      writes.push(makePatchWrite(env, `riderProfiles/${uid}`, { activeOrderId: orderId, updatedAt: nowIso }, { updateTime: riderDoc.updateTime }));
+    }
+    if (cDoc) writes.push(makePatchWrite(env, `customerOrders/${orderId}`, { orderStatus: 'RIDER_ASSIGNED', assignedRiderUid: uid, assignedRiderName: riderName, assignedRiderPhone: riderPhone, updatedAt: nowIso }, { updateTime: cDoc.updateTime }));
     if (rOrd) writes.push(makePatchWrite(env, `restaurantOrders/${orderId}`, { orderStatus: 'RIDER_ASSIGNED', assignedRiderName: riderName, assignedRiderPhone: riderPhone, updatedAt: nowIso }));
     if (aOrd) writes.push(makePatchWrite(env, `adminOrders/${orderId}`, { orderStatus: 'RIDER_ASSIGNED', assignedRiderUid: uid, updatedAt: nowIso }));
     if (cOrd?.customerUid) {
@@ -3498,14 +3580,15 @@ async function handleRiderPickup(request, env, ctx = null) {
 
   const transaction = await fsBeginTransaction(env);
   try {
-    const [jobDoc, rDoc, cOrd, aOrd] = await Promise.all([
+    const [jobDoc, rDoc, cDoc, aOrd] = await Promise.all([
       fsGetRaw(env, `riderJobs/${orderId}`, transaction),
       fsGetRaw(env, `restaurantOrders/${orderId}`, transaction),
-      fsGet(env, `customerOrders/${orderId}`, transaction),
+      fsGetRaw(env, `customerOrders/${orderId}`, transaction),
       fsGet(env, `adminOrders/${orderId}`, transaction)
     ]);
     const job = jobDoc ? docToObj(jobDoc) : null;
     const rOrd = rDoc ? docToObj(rDoc) : null;
+    const cOrd = cDoc ? docToObj(cDoc) : null;
     if (!job || job.assignedRiderUid !== uid) {
       await fsRollback(env, transaction);
       return json({ error: 'Job not assigned to you.' }, 403, request, env);
@@ -3513,6 +3596,10 @@ async function handleRiderPickup(request, env, ctx = null) {
     if (job.orderStatus !== 'RIDER_ASSIGNED') {
       await fsRollback(env, transaction);
       return json({ error: 'Order is not ready for pickup confirmation.' }, 400, request, env);
+    }
+    if ((cOrd && TERMINAL_ORDER_STATES.includes(cOrd.orderStatus)) || (rOrd && TERMINAL_ORDER_STATES.includes(rOrd.orderStatus))) {
+      await fsRollback(env, transaction);
+      return json({ error: 'Order has already been cancelled or completed.' }, 409, request, env);
     }
     if (!rOrd || !rOrd.pickupOtp) {
       await fsRollback(env, transaction);
@@ -3546,7 +3633,7 @@ async function handleRiderPickup(request, env, ctx = null) {
       makePatchWrite(env, `riderJobs/${orderId}`, { orderStatus: 'OUT_FOR_DELIVERY', pickedUpAt: nowIso, updatedAt: nowIso }, { updateTime: jobDoc.updateTime }),
       makePatchWrite(env, `restaurantOrders/${orderId}`, { orderStatus: 'OUT_FOR_DELIVERY', pickupOtpUsed: true, updatedAt: nowIso }, { updateTime: rDoc.updateTime })
     ];
-    if (cOrd) writes.push(makePatchWrite(env, `customerOrders/${orderId}`, { orderStatus: 'OUT_FOR_DELIVERY', updatedAt: nowIso }));
+    if (cDoc) writes.push(makePatchWrite(env, `customerOrders/${orderId}`, { orderStatus: 'OUT_FOR_DELIVERY', updatedAt: nowIso }, { updateTime: cDoc.updateTime }));
     if (aOrd) writes.push(makePatchWrite(env, `adminOrders/${orderId}`, { orderStatus: 'OUT_FOR_DELIVERY', updatedAt: nowIso }));
     if (cOrd?.customerUid) {
       writes.push(makeNotificationWrite(env, { targetUid: cOrd.customerUid, targetRole: 'customer', title: 'Out for Delivery!', body: `Order #${orderId} has been picked up and is on its way.`, orderId, type: 'order' }));
@@ -3566,7 +3653,7 @@ async function handleRiderPickup(request, env, ctx = null) {
     return json({ ok: true, orderId, orderStatus: 'OUT_FOR_DELIVERY' }, 200, request, env);
   } catch (err) {
     await fsRollback(env, transaction);
-    if (err.status === 409) return json({ error: 'Pickup already confirmed concurrently. Please refresh.' }, 409, request, env);
+    if (err.status === 409) return json({ error: 'Pickup already confirmed or order cancelled concurrently. Please refresh.' }, 409, request, env);
     throw err;
   }
 }
@@ -4056,7 +4143,7 @@ export default {
         if (request.method === 'GET' && url.pathname === '/api/health') {
           return json({
             ok: true,
-            version: '4.1.5',
+            version: '4.1.6',
             razorpayEnabled: isOnlinePaymentEnabled(env),
             fcmEnabled: isFcmVapidConfigured(env)
           }, 200, request, env);

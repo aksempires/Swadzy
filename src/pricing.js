@@ -441,7 +441,7 @@ export function calculateOrderPricing({
       throw Object.assign(new Error(`Invalid variant "${line.variantName}" for ${pubItem.title}.`), { status: 400 });
     }
 
-    const reqAddOnNames = Array.isArray(line.addOnNames) ? line.addOnNames : [];
+    const reqAddOnNames = Array.isArray(line.addOnNames) ? [...new Set(line.addOnNames.map((x) => String(x || '').trim()).filter(Boolean))] : [];
     const selectedAddOns = [];
     for (const addOnName of reqAddOnNames) {
       const found = Array.isArray(pubItem.addOns) ? pubItem.addOns.find((a) => a.name === addOnName) : null;

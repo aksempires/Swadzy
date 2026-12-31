@@ -61,7 +61,7 @@ export function buildDailyReport({
     totalOrders: dayOrders.length,
     deliveredOrders: deliveredOrders.length,
     refundedOrders: dayOrders.filter((o) => o.paymentStatus === 'REFUNDED').length,
-    refundedAmountPaise: dayOrders.filter((o) => o.paymentStatus === 'REFUNDED').reduce((s, o) => s + Math.max(0, Math.round(Number(o.grossTotalPaise ?? o.totalPaise ?? 0))), 0),
+    refundedAmountPaise: dayOrders.filter((o) => o.paymentStatus === 'REFUNDED').reduce((s, o) => s + Math.max(0, Math.round(Number(o.refundAmountPaise ?? o.grossTotalPaise ?? o.totalPaise ?? 0))), 0),
     pendingOrders: pendingOrders.length,
     cancelledOrders: cancelledOrders.length,
     grossSalesPaise: 0,

@@ -736,7 +736,7 @@ function render(mismatchInfo = null) {
               </select>
               <button class="btn btn-sm btn-secondary" data-assign="${escapeHtml(o.orderId)}">Assign</button>` : ''}
             ${!['DELIVERED', 'CANCELLED', 'REJECTED'].includes(o.orderStatus) ? `<button class="btn btn-sm btn-danger" data-acancel="${escapeHtml(o.orderId)}">Cancel</button>` : ''}
-            ${(o.paymentStatus !== 'REFUNDED' && (['PAID', 'COD_COLLECTED'].includes(o.paymentStatus) || (Number(o.walletUsedPaise || 0) > 0 && !o.walletRefunded))) ? `<button class="btn btn-sm btn-outline" data-refund="${escapeHtml(o.orderId)}">Refund Wallet</button>` : ''}
+            ${(['DELIVERED', 'CANCELLED', 'REJECTED'].includes(o.orderStatus) && o.paymentStatus !== 'REFUNDED' && (['PAID', 'COD_COLLECTED'].includes(o.paymentStatus) || (Number(o.walletUsedPaise || 0) > 0 && !o.walletRefunded))) ? `<button class="btn btn-sm btn-outline" data-refund="${escapeHtml(o.orderId)}">Refund Wallet</button>` : ''}
           </td>
         </tr>`).join('')}
       </tbody></table></div>`;
@@ -792,7 +792,7 @@ function render(mismatchInfo = null) {
         </div>
         ${ds ? `
           <div class="grid-4" style="margin-bottom:14px">
-            <div class="kpi-card"><div class="kpi-label">Delivered Sales (${ds.deliveredOrders}/${ds.totalOrders})</div><div class="kpi-value">${formatINR(ds.grossSalesPaise)}</div></div>
+            <div class="kpi-card"><div class="kpi-label">Delivered Sales (${ds.deliveredOrders}/${ds.totalOrders})</div><div class="kpi-value">${formatINR(ds.grossSalesPaise)}</div>${ds.refundedOrders ? `<div style="font-size:0.74rem;color:var(--danger)">Refunded: ${ds.refundedOrders} (${formatINR(ds.refundedAmountPaise || 0)})</div>` : ''}</div>
             <div class="kpi-card"><div class="kpi-label">Commission + Markup Rev</div><div class="kpi-value">${formatINR(ds.totalPlatformRevenuePaise)}</div><div style="font-size:0.74rem;color:var(--text-secondary)">Comm ${formatINR(ds.totalCommissionPaise)} • Mk ${formatINR(ds.totalMarkupMarginPaise)}</div></div>
             <div class="kpi-card"><div class="kpi-label">Rider Cash (COD Today)</div><div class="kpi-value">${formatINR(ds.totalRiderCodCollectedPaise)}</div><div style="font-size:0.74rem;color:var(--text-secondary)">Deposited ${formatINR(ds.totalRiderCodDepositedPaise)} • Holding ${formatINR(ds.totalRiderCodOutstandingPaise)}</div></div>
             <div class="kpi-card"><div class="kpi-label">Restaurant Net Payouts</div><div class="kpi-value">${formatINR(ds.totalRestaurantNetPayoutPaise)}</div><div style="font-size:0.74rem;color:var(--text-secondary)">Unsettled ${formatINR(ds.unsettledRestaurantPayoutPaise)}</div></div>

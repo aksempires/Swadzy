@@ -1,3 +1,22 @@
+# Swadzy V4.1.6 — Deep Security, Money & Order-Flow Audit Fixes (6 Confirmed Bugs)
+
+## Fixed Confirmed Bugs
+1. **BUG-01 (CRITICAL — Rider `activeOrderId` Deadlock & Missing Cancel Notification):**
+   - `src/worker.js`: Synced `riderProfiles/{uid}.activeOrderId` across the complete dispatch lifecycle: `handleOrderCancel` clears `activeOrderId: null` and sends in-app + FCM cancel notification to the assigned rider; `handleAdminAssignRider` clears the previous rider's `activeOrderId` and stamps the new rider's `activeOrderId` (safely handling same-rider reassignment); `handleRiderClaim` locks & stamps `activeOrderId` and blocks claiming already-terminal orders; `findAutoAssignRider` excludes riders with `r.activeOrderId`.
+2. **BUG-02 (CRITICAL — Active-Order Refund Exploit & Partial Refund Over-Reporting):**
+   - `src/worker.js` (`handleAdminCreateRefund`): Blocked refunds (`400`) while an order is still active/in-progress (`!TERMINAL_ORDER_STATES.includes(cOrd.orderStatus)`), and stamped `refundAmountPaise` onto both `customerOrders` and `adminOrders`.
+   - `src/reports.js` (`buildDailyReport`): Used `o.refundAmountPaise ?? o.grossTotalPaise ?? o.totalPaise ?? 0` so partial refunds report the exact refunded amount while keeping rider collected COD intact.
+3. **BUG-03 (CRITICAL — `NaN` Corruption in Pricing/Config Endpoints & `toFsValue(NaN)`):**
+   - `src/worker.js`: Added `parseStrictFiniteNumber()` across `handleAdminUpdateSettings`, `handleAdminSaveCoupon`, `handleMenuSave`, `handleAdminCreateRestaurant`, `handleAdminToggleRestaurant`, and `handleRestaurantProfileUpdate` so non-numeric strings return `400`; guarded `toFsValue()` against non-finite numbers (`NaN`/`Infinity` -> `nullValue`).
+4. **BUG-04 (HIGH — Duplicate `addOnNames` Overcharging):**
+   - `src/pricing.js`: Deduplicated `line.addOnNames` in `calculateOrderPricing` so repeated add-on names on one line are never billed multiple times.
+5. **BUG-05 (HIGH — `handleRiderPickup` Concurrent Cancel Overwrite Race):**
+   - `src/worker.js`: Read `customerOrders/{orderId}` via `fsGetRaw` inside `handleRiderPickup` transaction, rejected pickup (`409`) on terminal/cancelled orders, and patched `customerOrders` with `{ updateTime: cDoc.updateTime }`.
+6. **BUG-06 (MEDIUM — Admin UI Refund Button on Active Orders & Missing Refund KPI):**
+   - `public/js/app-admin.js`: Restricted **Refund Wallet** button to terminal orders (`DELIVERED`/`CANCELLED`/`REJECTED`) and displayed daily refunded count/amount inside the Daily Report Delivered Sales KPI card.
+
+---
+
 # Swadzy V4.1.5 — Full Security & Live-Testing Bug Audit (8 Confirmed Fixes)
 
 ## Fixed Confirmed Bugs
