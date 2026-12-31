@@ -76,15 +76,27 @@ export function openAuthModal(onSuccess) {
       <div class="form-group"><label>Full Name (for Create Account)</label><input class="input" type="text" name="name" placeholder="Your full name"/></div>
       <div class="form-group"><label>Email</label><input class="input" type="email" name="email" required placeholder="you@example.com"/></div>
       <div class="form-group"><label>Password</label><input class="input" type="password" name="password" required minlength="6" placeholder="Min 6 characters"/></div>
-      <div style="display:flex;gap:10px"><button type="submit" class="btn btn-primary" style="flex:1">Sign In</button><button type="button" id="sw-reg" class="btn btn-secondary">Create Account</button></div>
+      <div style="display:flex;gap:10px"><button type="submit" id="sw-signin" class="btn btn-primary" style="flex:1">Sign In</button><button type="button" id="sw-reg" class="btn btn-secondary">Create Account</button></div>
+      <div style="margin-top:10px;text-align:right">
+        <button type="button" id="sw-forgot" style="background:none;border:none;color:var(--brand-orange);font-size:0.84rem;font-weight:600;cursor:pointer;padding:4px 0">Forgot Password?</button>
+      </div>
     </form>
   </div>`;
   b.addEventListener('click', (e) => { if (e.target === b || e.target.hasAttribute('data-c')) b.remove(); });
+  const setBusy = (busy) => {
+    const sBtn = b.querySelector('#sw-signin');
+    const rBtn = b.querySelector('#sw-reg');
+    const fBtn = b.querySelector('#sw-forgot');
+    if (sBtn) sBtn.disabled = busy;
+    if (rBtn) rBtn.disabled = busy;
+    if (fBtn) fBtn.disabled = busy;
+  };
   const run = async (signup) => {
     const f = b.querySelector('#sw-auth-f');
     const name = (f.name?.value || '').trim();
     const email = f.email.value.trim(), pw = f.password.value;
     if (!email || pw.length < 6) return showToast('Enter valid email and 6+ char password.', 'error');
+    setBusy(true);
     try {
       if (isFirebaseConfigured()) {
         const fb = await getFirebaseServices();
@@ -110,8 +122,24 @@ export function openAuthModal(onSuccess) {
         onSuccess && onSuccess(u);
       }
     } catch (err) { showToast(err.message || 'Auth failed', 'error'); }
+    finally { setBusy(false); }
   };
   b.querySelector('#sw-auth-f').addEventListener('submit', (e) => { e.preventDefault(); run(false); });
   b.querySelector('#sw-reg').addEventListener('click', () => run(true));
+  b.querySelector('#sw-forgot').addEventListener('click', async () => {
+    const email = (b.querySelector('#sw-auth-f')?.email?.value || '').trim();
+    if (!email || !email.includes('@')) return showToast('Enter your registered email above first.', 'error');
+    setBusy(true);
+    try {
+      if (isFirebaseConfigured()) {
+        const fb = await getFirebaseServices();
+        await fb.authMod.sendPasswordResetEmail(fb.auth, email);
+        showToast(`Password reset link sent to ${email}. Check Inbox/Spam.`, 'success');
+      } else {
+        showToast('Password reset requires live Firebase Auth.', 'info');
+      }
+    } catch (err) { showToast(err.message || 'Could not send reset email', 'error'); }
+    finally { setBusy(false); }
+  });
   document.body.appendChild(b);
 }

@@ -38,7 +38,8 @@ export function normalizeCoupon(raw) {
     budgetPaise: raw.budgetPaise ? Math.round(Number(raw.budgetPaise)) : null,
     spentPaise: Math.max(0, Math.round(Number(raw.spentPaise || 0))),
     firstOrderOnly: Boolean(raw.firstOrderOnly),
-    allowedRestaurantIds: Array.isArray(raw.allowedRestaurantIds) ? raw.allowedRestaurantIds : []
+    allowedRestaurantIds: Array.isArray(raw.allowedRestaurantIds) ? raw.allowedRestaurantIds : [],
+    expiresAt: raw.expiresAt || null
   };
 }
 
@@ -202,23 +203,32 @@ export const SwadzyAPI = {
     };
   },
 
-  async validateCoupon(code, subtotalPaise) {
+  async validateCoupon(code, subtotalPaise, { restaurantId = null, customerOrderCount = 0 } = {}) {
     const cl = String(code || '').trim().toUpperCase();
     if (!cl) throw new Error('Please enter a coupon code.');
+    let cp = null;
     if (!IS_LIVE_FIREBASE) {
       const st = loadDemoState();
-      const cp = normalizeCoupon(st.coupons.find((c) => c.code === cl && c.active));
-      if (!cp || !cp.active) throw new Error('Coupon not found or inactive.');
-      if (subtotalPaise < cp.minimumOrderPaise) throw new Error(`Min order ₹${(cp.minimumOrderPaise / 100).toFixed(0)} required.`);
-      return { valid: true, ...cp };
+      cp = normalizeCoupon(st.coupons.find((c) => c.code === cl && c.active));
+    } else {
+      const fb = await getFb();
+      const snap = await fb.fsMod.getDoc(fb.fsMod.doc(fb.db, 'coupons', cl));
+      if (snap.exists()) cp = normalizeCoupon({ couponId: snap.id, ...snap.data() });
     }
-    const fb = await getFb();
-    const snap = await fb.fsMod.getDoc(fb.fsMod.doc(fb.db, 'coupons', cl));
-    if (!snap.exists()) throw new Error('Coupon not found or inactive.');
-    const cp = normalizeCoupon({ couponId: snap.id, ...snap.data() });
     if (!cp || !cp.active) throw new Error('Coupon not found or inactive.');
+    if (cp.expiresAt && Date.parse(cp.expiresAt) < Date.now()) throw new Error(`Coupon ${cp.code} has expired.`);
+    if (restaurantId && cp.allowedRestaurantIds?.length && !cp.allowedRestaurantIds.includes(restaurantId)) {
+      throw new Error(`Coupon ${cp.code} is not valid for this restaurant.`);
+    }
+    if (cp.firstOrderOnly && Number(customerOrderCount || 0) > 0) {
+      throw new Error(`Coupon ${cp.code} is valid on first order only.`);
+    }
     if (cp.usageLimit !== null && cp.usedCount >= cp.usageLimit) throw new Error('Coupon usage limit reached.');
     if (subtotalPaise < cp.minimumOrderPaise) throw new Error(`Min order ₹${(cp.minimumOrderPaise / 100).toFixed(0)} required.`);
+    const estDisc = calculateCouponDiscountPaise(cp, subtotalPaise);
+    if (cp.budgetPaise !== null && (cp.spentPaise + estDisc) > cp.budgetPaise) {
+      throw new Error(`Coupon ${cp.code} budget has been exhausted.`);
+    }
     return { valid: true, ...cp };
   },
 

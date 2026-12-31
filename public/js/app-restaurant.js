@@ -44,6 +44,37 @@ function renderHeader() {
   });
 }
 
+function safePreviewUrl(url) {
+  const raw = String(url || '').trim();
+  if (!raw || /[\s"'()<>\\]/.test(raw)) return '';
+  if (/^https?:\/\//i.test(raw)) return raw;
+  if (/^\/assets\/[A-Za-z0-9_./-]+$/.test(raw) && !raw.includes('..') && !raw.startsWith('//')) return raw;
+  return '';
+}
+
+function bindLivePreview(inputEl, previewWrap, imgEl, errEl) {
+  if (!inputEl || !previewWrap || !imgEl) return;
+  const sync = () => {
+    const u = safePreviewUrl(inputEl.value);
+    if (errEl) errEl.textContent = '';
+    if (!u) {
+      previewWrap.style.display = 'none';
+      imgEl.removeAttribute('src');
+      if (inputEl.value.trim() && errEl) errEl.textContent = 'URL must start with https:// or /assets/';
+      return;
+    }
+    previewWrap.style.display = 'block';
+    imgEl.style.display = 'block';
+    imgEl.src = u;
+  };
+  imgEl.addEventListener('error', () => {
+    imgEl.style.display = 'none';
+    if (errEl) errEl.textContent = 'Image failed to load. Check the URL.';
+  });
+  inputEl.addEventListener('input', sync);
+  sync();
+}
+
 function parseVariantLines(text) {
   return String(text || '').split('\n').map((l) => l.trim()).filter(Boolean).map((l) => {
     const [name, inr] = l.split(':').map((x) => x.trim());
@@ -167,7 +198,7 @@ function render(mismatchInfo = null) {
         <div class="grid-3">
           <div class="form-group"><label>Diet</label><select class="select" name="veg"><option value="true" ${editing?.veg !== false ? 'selected' : ''}>Veg</option><option value="false" ${editing?.veg === false ? 'selected' : ''}>Non-Veg</option></select></div>
           <div class="form-group"><label>Stock Qty</label><input class="input" name="stock" type="number" min="0" value="${editing?.stock ?? 50}" /></div>
-          <div class="form-group"><label>Food Image URL (https://)</label><input class="input" name="imageUrl" value="${escapeHtml(editing?.imageUrl || '')}" placeholder="https://..." /></div>
+          <div class="form-group"><label>Food Image URL (https:// or /assets/...)</label><input class="input" name="imageUrl" id="dish-img-input" value="${escapeHtml(editing?.imageUrl || '')}" placeholder="https://... or /assets/..." /><div id="dish-img-prev-wrap" class="brand-preview-wrap" style="display:none"><img id="dish-img-prev" class="menu-thumb" alt="Dish preview" /></div><span id="dish-img-err" style="font-size:0.75rem;color:var(--danger)"></span></div>
         </div>
         <div class="form-group"><label>Description</label><input class="input" name="description" value="${escapeHtml(editing?.description || '')}" placeholder="Short appetizing description" /></div>
         <div class="grid-2">
@@ -191,6 +222,7 @@ function render(mismatchInfo = null) {
         </div>`).join('') : '<div class="empty-state">No dishes added yet.</div>'}
       </div>
     `;
+    bindLivePreview(root.querySelector('#dish-img-input'), root.querySelector('#dish-img-prev-wrap'), root.querySelector('#dish-img-prev'), root.querySelector('#dish-img-err'));
     root.querySelector('#btn-cancel-edit')?.addEventListener('click', () => { editingItemId = null; render(); });
     root.querySelector('#add-item-form').addEventListener('submit', async (e) => {
       e.preventDefault(); const f = e.target; const btn = root.querySelector('#btn-save-item');
@@ -318,8 +350,20 @@ function render(mismatchInfo = null) {
         </div>
         <div class="form-group"><label>Description</label><textarea class="textarea" name="description" rows="2">${escapeHtml(restaurantDoc?.description || '')}</textarea></div>
         <div class="grid-2">
-          <div class="form-group"><label>Logo Image URL (https://)</label><input class="input" name="logoUrl" value="${escapeHtml(restaurantDoc?.logoUrl || '')}" /></div>
-          <div class="form-group"><label>Banner Image URL (https://)</label><input class="input" name="bannerUrl" value="${escapeHtml(restaurantDoc?.bannerUrl || restaurantDoc?.imageUrl || '')}" /></div>
+          <div class="form-group">
+            <label>Restaurant Logo URL (https:// or /assets/...)</label>
+            <input class="input" name="logoUrl" id="prof-logo-input" value="${escapeHtml(restaurantDoc?.logoUrl || '')}" placeholder="https://... or /assets/restaurants/logo.png" />
+            <span style="font-size:0.75rem;color:var(--text-secondary)">Recommended: Square 1:1 (e.g. 256×256 px, PNG/WebP/JPG)</span>
+            <div id="prof-logo-wrap" class="brand-preview-wrap" style="display:none"><img id="prof-logo-prev" class="rest-logo-lg" alt="Logo preview" /></div>
+            <span id="prof-logo-err" style="font-size:0.75rem;color:var(--danger)"></span>
+          </div>
+          <div class="form-group">
+            <label>Restaurant Banner URL (https:// or /assets/...)</label>
+            <input class="input" name="bannerUrl" id="prof-banner-input" value="${escapeHtml(restaurantDoc?.bannerUrl || restaurantDoc?.imageUrl || '')}" placeholder="https://... or /assets/restaurants/banner.jpg" />
+            <span style="font-size:0.75rem;color:var(--text-secondary)">Recommended: Wide 16:9 / 2:1 (e.g. 1200×600 px, JPG/WebP/PNG)</span>
+            <div id="prof-banner-wrap" class="brand-preview-wrap" style="display:none"><img id="prof-banner-prev" class="brand-banner-preview" alt="Banner preview" /></div>
+            <span id="prof-banner-err" style="font-size:0.75rem;color:var(--danger)"></span>
+          </div>
         </div>
         <div class="grid-3">
           <div class="form-group"><label>Default Prep (mins)</label><input class="input" name="defaultPrepMins" type="number" min="5" max="120" value="${restaurantDoc?.defaultPrepMins ?? 20}" /></div>
@@ -328,6 +372,8 @@ function render(mismatchInfo = null) {
         </div>
         <button class="btn btn-primary" type="submit" id="btn-save-prof">Save Profile Changes</button>
       </form>`;
+    bindLivePreview(root.querySelector('#prof-logo-input'), root.querySelector('#prof-logo-wrap'), root.querySelector('#prof-logo-prev'), root.querySelector('#prof-logo-err'));
+    bindLivePreview(root.querySelector('#prof-banner-input'), root.querySelector('#prof-banner-wrap'), root.querySelector('#prof-banner-prev'), root.querySelector('#prof-banner-err'));
     root.querySelector('#rest-prof-form').addEventListener('submit', async (e) => {
       e.preventDefault(); const f = e.target; const btn = root.querySelector('#btn-save-prof');
       btn.disabled = true; btn.textContent = 'Saving...';

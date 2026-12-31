@@ -127,8 +127,17 @@ function getCheckoutIdempotencyKey() {
 
 function safeImageUrl(url) {
   const raw = String(url || '').trim();
-  if (!/^https?:\/\//i.test(raw)) return '';
-  return raw.replace(/["'()\\\r\n]/g, '');
+  if (!raw || /[\s"'()<>\\]/.test(raw)) return '';
+  if (/^https?:\/\//i.test(raw)) return raw;
+  if (/^\/assets\/[A-Za-z0-9_./-]+$/.test(raw) && !raw.includes('..') && !raw.startsWith('//')) return raw;
+  return '';
+}
+
+function attachImageErrorGuards(container) {
+  if (!container) return;
+  container.querySelectorAll('img[data-hide-on-error]').forEach((img) => {
+    img.addEventListener('error', () => { img.style.display = 'none'; }, { once: true });
+  });
 }
 
 const splash = document.getElementById('splash-screen');
@@ -347,8 +356,8 @@ function getFilteredRestaurants() {
     if (onlyFavorites && !favs.has(r.restaurantId)) return false;
     if (minRatingFilter > 0 && Number(r.ratingAvg || 4.5) < minRatingFilter) return false;
     const restItems = allMenu.filter((m) => m.restaurantId === r.restaurantId && m.availability !== false);
-    if (vegOnly && restItems.length && !restItems.some((m) => m.veg)) return false;
-    if (maxPriceFilter > 0 && restItems.length && !restItems.some((m) => Number(m.pricePaise || 0) <= maxPriceFilter)) return false;
+    if (vegOnly && !restItems.some((m) => m.veg)) return false;
+    if (maxPriceFilter > 0 && !restItems.some((m) => Math.max(0, Number(m.pricePaise || 0) - Number(m.discountPaise || 0)) <= maxPriceFilter)) return false;
 
     const matchCuisine = selectedCuisine === 'All'
       || (r.cuisines || []).includes(selectedCuisine)
@@ -369,6 +378,7 @@ function renderRestaurantCardsHtml(filtered) {
   const visible = filtered.slice(0, homePageLimit);
   return visible.map((r) => {
     const safeUrl = safeImageUrl(r.bannerUrl || r.imageUrl);
+    const safeLogo = safeImageUrl(r.logoUrl);
     const isFav = favs.has(r.restaurantId);
     return `
       <article class="rest-card" data-rest="${escapeHtml(r.restaurantId)}">
@@ -376,9 +386,12 @@ function renderRestaurantCardsHtml(filtered) {
           <button type="button" class="fav-btn ${isFav ? 'active' : ''}" data-fav="${escapeHtml(r.restaurantId)}" aria-label="Toggle Favourite">${isFav ? '&#9829;' : '&#9825;'}</button>
           <span class="rest-cover-badge">&#9733; ${escapeHtml(r.ratingAvg || '4.5')}</span>
           ${r.featured ? '<span class="featured-ribbon">Featured</span>' : ''}
-          <div>
-            <strong style="font-size:1.05rem">${escapeHtml(r.name)}</strong>
-            <div style="font-size:0.78rem;opacity:0.9">${escapeHtml((r.cuisines || []).join(' • '))}</div>
+          <div class="rest-cover-brand">
+            ${safeLogo ? `<img class="rest-logo-sm" src="${escapeHtml(safeLogo)}" alt="${escapeHtml(r.name)} logo" loading="lazy" data-hide-on-error="1" />` : ''}
+            <div>
+              <strong style="font-size:1.05rem">${escapeHtml(r.name)}</strong>
+              <div style="font-size:0.78rem;opacity:0.9">${escapeHtml((r.cuisines || []).join(' • '))}</div>
+            </div>
           </div>
         </div>
         <div class="rest-body">
@@ -394,6 +407,7 @@ function renderRestaurantCardsHtml(filtered) {
 }
 
 function bindRestaurantCardClicks(container) {
+  attachImageErrorGuards(container);
   container.querySelectorAll('[data-fav]').forEach((btn) => btn.addEventListener('click', (e) => {
     e.stopPropagation();
     toggleFavorite(btn.dataset.fav);
@@ -510,12 +524,16 @@ function renderRestaurantMenu(root) {
       <button class="btn btn-sm btn-outline" id="btn-back-home">&larr; Back to Restaurants</button>
       <button class="btn btn-sm ${isFav ? 'btn-primary' : 'btn-outline'}" id="btn-menu-fav">${isFav ? '&#9829; Favourited' : '&#9825; Add Favourite'}</button>
     </div>
+    ${safeImageUrl(rest.bannerUrl || rest.imageUrl) ? `<div class="rest-detail-banner"><img src="${escapeHtml(safeImageUrl(rest.bannerUrl || rest.imageUrl))}" alt="${escapeHtml(rest.name)} banner" loading="lazy" data-hide-on-error="1" /></div>` : ''}
     <div class="card" style="margin-bottom:16px">
       <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:12px;flex-wrap:wrap">
-        <div>
+        <div style="display:flex;gap:12px;align-items:flex-start">
+          ${safeImageUrl(rest.logoUrl) ? `<img class="rest-logo-lg" src="${escapeHtml(safeImageUrl(rest.logoUrl))}" alt="${escapeHtml(rest.name)} logo" loading="lazy" data-hide-on-error="1" />` : ''}
+          <div>
           <h2 style="margin:0 0 4px">${escapeHtml(rest.name)}</h2>
           <div style="color:var(--text-secondary);font-size:0.9rem">${escapeHtml((rest.cuisines || []).join(' • '))} • ${escapeHtml(rest.address)}${rest.phone ? ` • 📞 ${escapeHtml(rest.phone)}` : ''}</div>
           <div style="font-size:0.84rem;margin-top:6px">Min Order: <strong>${formatINR(rest.minimumOrderPaise)}</strong> • Delivery: <strong>${formatINR(rest.deliveryFeePaise)}</strong> • Radius: ${escapeHtml(rest.deliveryRadiusKm || 10)} km • Hours: ${escapeHtml(rest.openingHours)}</div>
+          </div>
         </div>
         <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
           <span class="badge ${rest.isOpen ? 'badge-success' : 'badge-danger'}">${rest.isOpen ? 'Open Now' : 'Currently Closed'}</span>
@@ -533,7 +551,7 @@ function renderRestaurantMenu(root) {
           return `
           <div class="menu-item-card">
             <div style="display:flex;gap:12px;align-items:flex-start">
-              ${thumb ? `<img class="menu-thumb" src="${escapeHtml(thumb)}" alt="${escapeHtml(it.title)}" loading="lazy" />` : ''}
+              ${thumb ? `<img class="menu-thumb" src="${escapeHtml(thumb)}" alt="${escapeHtml(it.title)}" loading="lazy" data-hide-on-error="1" />` : ''}
               <div>
                 <div style="display:flex;align-items:center;gap:8px;margin-bottom:4px">
                   <span class="diet-mark ${it.veg ? 'veg' : 'nonveg'}"></span>
@@ -559,6 +577,7 @@ function renderRestaurantMenu(root) {
       ${reviews.length ? reviews.map((rv) => `<div class="card"><strong>${escapeHtml(rv.customerName)}</strong> • <span class="badge badge-orange">&#9733; ${rv.rating}</span><p style="margin:6px 0 0;font-size:0.88rem">${escapeHtml(rv.comment)}</p></div>`).join('') : '<div class="empty-state">No reviews yet.</div>'}
     </div>
   `;
+  attachImageErrorGuards(root);
   root.querySelector('#btn-back-home').addEventListener('click', () => { activeTab = 'home'; render(true); });
   root.querySelector('#btn-menu-fav').addEventListener('click', () => toggleFavorite(rest.restaurantId));
   root.querySelector('#veg-toggle').addEventListener('change', (e) => { vegOnly = e.target.checked; render(true); });
@@ -576,14 +595,28 @@ function renderCart(root) {
     root.querySelector('#btn-browse').addEventListener('click', () => { activeTab = 'home'; syncNav(); render(true); });
     return;
   }
-  const rest = (appState.restaurants || []).find((r) => r.restaurantId === cart[0].restaurantId) || {};
+  const rest = (appState.restaurants || []).find((r) => r.restaurantId === cart[0].restaurantId);
+  const restAvailable = Boolean(rest && rest.isOpen && rest.approvalStatus === 'approved' && rest.suspended !== true);
+  // Sync displayed cart prices with latest live catalog
+  const liveMenuById = new Map((appState.menuItems || []).map((m) => [m.itemId, m]));
+  let priceSynced = false;
+  cart.forEach((c) => {
+    const live = liveMenuById.get(c.itemId);
+    if (!live) return;
+    const vObj = (live.variants || []).find((v) => v.name === c.variantName);
+    const addOns = (c.addOnNames || []).map((n) => (live.addOns || []).find((a) => a.name === n)).filter(Boolean);
+    const freshUnit = Math.max(0, Number(live.pricePaise || 0) - Number(live.discountPaise || 0) + Number(vObj?.priceDeltaPaise || 0) + addOns.reduce((s, a) => s + Number(a.pricePaise || 0), 0));
+    if (freshUnit !== c.unitPricePaise) { c.unitPricePaise = freshUnit; priceSynced = true; }
+  });
+  if (priceSynced) persistCart();
+  const safeRest = rest || {};
   const subtotal = cart.reduce((s, c) => s + c.unitPricePaise * c.quantity, 0);
   if (appliedCoupon && subtotal < Number(appliedCoupon.minimumOrderPaise || 0)) {
     appliedCoupon = null;
     showToast('Coupon removed because cart subtotal is below minimum order amount.', 'info');
   }
   const discount = appliedCoupon ? calculateCouponDiscountPaise(appliedCoupon, subtotal) : 0;
-  const deliveryFee = Number(rest.deliveryFeePaise ?? appState.platformSettings?.baseDeliveryFeePaise ?? 2500);
+  const deliveryFee = Number(safeRest.deliveryFeePaise ?? appState.platformSettings?.baseDeliveryFeePaise ?? 2500);
   const platformFee = Number(appState.platformSettings?.platformFeePaise ?? 500);
   const taxBps = Number(appState.platformSettings?.taxBps ?? 500);
   const tax = Math.round((Math.max(0, subtotal - discount) * taxBps) / 10000);
@@ -591,12 +624,16 @@ function renderCart(root) {
   const walletBal = Number(appState.customerProfile?.walletBalancePaise || 0);
   const walletApplied = useWallet && walletBal > 0 ? Math.min(walletBal, grossTotal) : 0;
   const total = Math.max(0, grossTotal - walletApplied);
-  const minOrderPaise = Number(rest.minimumOrderPaise || 0);
+  const minOrderPaise = Number(safeRest.minimumOrderPaise || 0);
   const belowMin = minOrderPaise > 0 && subtotal < minOrderPaise;
   const savedAddrs = getSavedAddresses();
 
   root.innerHTML = `
-    <h2 style="margin-top:0">Checkout — ${escapeHtml(rest.name || 'Restaurant')}</h2>
+    <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:12px">
+      <h2 style="margin:0">Checkout — ${escapeHtml(safeRest.name || 'Restaurant')}</h2>
+      <button type="button" class="btn btn-sm btn-outline" id="btn-clear-cart">Clear Cart</button>
+    </div>
+    ${!restAvailable ? `<div class="card" style="background:var(--danger-bg);color:var(--danger);border-color:var(--danger);margin-bottom:14px"><strong>Restaurant Unavailable:</strong> ${escapeHtml(safeRest.name || 'This restaurant')} is currently closed or unavailable. You can clear your cart or wait until it opens.</div>` : ''}
     <div class="grid-2">
       <div class="card">
         <h3 style="margin-top:0">Order Items</h3>
@@ -617,6 +654,7 @@ function renderCart(root) {
         <div style="display:flex;gap:8px;margin-top:14px">
           <input class="input" id="coupon-input" placeholder="Coupon code (e.g. SWADZY20)" value="${escapeHtml(appliedCoupon?.code || '')}" />
           <button type="button" class="btn btn-secondary" id="btn-apply-coupon">Apply</button>
+          ${appliedCoupon ? `<button type="button" class="btn btn-outline btn-sm" id="btn-remove-coupon">Remove</button>` : ''}
         </div>
         ${walletBal > 0 ? `
         <label style="display:flex;align-items:center;gap:8px;margin-top:12px;font-size:0.9rem;cursor:pointer">
@@ -663,7 +701,7 @@ function renderCart(root) {
           </select>
           ${!paymentConfig.razorpayEnabled ? `<span style="font-size:0.78rem;color:var(--text-secondary)">Razorpay credentials are not yet configured on the Worker. COD is active.</span>` : ''}
         </div>
-        <button type="submit" id="btn-place-order" class="btn btn-primary btn-block" ${belowMin ? 'disabled' : ''}>Place Order • ${formatINR(total)}</button>
+        <button type="submit" id="btn-place-order" class="btn btn-primary btn-block" ${belowMin || !restAvailable ? 'disabled' : ''}>${!restAvailable ? 'Restaurant Currently Closed' : `Place Order • ${formatINR(total)}`}</button>
       </form>
     </div>
   `;
@@ -690,10 +728,22 @@ function renderCart(root) {
     if (cart[idx].quantity > 1) cart[idx].quantity--; else cart.splice(idx, 1);
     persistCart(); resetCheckoutIdempotencyKey(); render(true);
   }));
+  root.querySelector('#btn-clear-cart')?.addEventListener('click', async () => {
+    if (!(await confirmDialog('Clear Cart?', 'Remove all items from your cart?', 'Clear Cart'))) return;
+    cart = []; appliedCoupon = null; useWallet = false; persistCart(); resetCheckoutIdempotencyKey();
+    showToast('Cart cleared.', 'info'); render(true);
+  });
+  root.querySelector('#btn-remove-coupon')?.addEventListener('click', () => {
+    appliedCoupon = null; resetCheckoutIdempotencyKey();
+    showToast('Coupon removed.', 'info'); render(true);
+  });
   root.querySelector('#btn-apply-coupon').addEventListener('click', async () => {
     try {
       const code = root.querySelector('#coupon-input').value.trim();
-      appliedCoupon = await SwadzyAPI.validateCoupon(code, subtotal);
+      appliedCoupon = await SwadzyAPI.validateCoupon(code, subtotal, {
+        restaurantId: cart[0]?.restaurantId || null,
+        customerOrderCount: Number(appState.customerProfile?.orderCount || 0)
+      });
       resetCheckoutIdempotencyKey();
       showToast(`Coupon ${appliedCoupon.code} applied!`, 'success');
       render(true);

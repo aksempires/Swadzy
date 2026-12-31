@@ -117,6 +117,22 @@ async function readJsonBody(request) {
   return parsed;
 }
 
+export function validateSafeImageUrl(url, label = 'Image URL') {
+  const clean = String(url ?? '').trim();
+  if (!clean) return '';
+  if (clean.length > 500) {
+    throw Object.assign(new Error(`${label} is too long (max 500 chars).`), { status: 400 });
+  }
+  if (/[\s"'()<>\\]/.test(clean)) {
+    throw Object.assign(new Error(`${label} contains invalid characters.`), { status: 400 });
+  }
+  if (/^https?:\/\//i.test(clean)) return clean;
+  if (/^\/assets\/[A-Za-z0-9_./-]+$/.test(clean) && !clean.includes('..') && !clean.startsWith('//')) {
+    return clean;
+  }
+  throw Object.assign(new Error(`${label} must start with https://, http://, or /assets/`), { status: 400 });
+}
+
 export function generateSecureId(prefix = 'id') {
   const rand = new Uint8Array(6);
   crypto.getRandomValues(rand);
@@ -954,14 +970,13 @@ async function handleAdminCreateRestaurant(request, env) {
   const email = String(b.email || '').trim().toLowerCase();
   const password = String(b.password || '');
   const cuisines = Array.isArray(b.cuisines) ? b.cuisines.map((x) => String(x).trim()).filter(Boolean) : String(b.cuisines || '').split(',').map((x) => x.trim()).filter(Boolean);
-  const imageUrl = String(b.imageUrl || '').trim();
-
   if (name.length < 2 || address.length < 3 || !email.includes('@') || password.length < 8 || !cuisines.length) {
     return json({ error: 'Name, address, cuisines, valid email and 8+ char password are required.' }, 400, request, env);
   }
-  if (imageUrl && !/^https?:\/\//i.test(imageUrl)) {
-    return json({ error: 'Image URL must start with http:// or https://' }, 400, request, env);
-  }
+  const logoUrl = validateSafeImageUrl(b.logoUrl, 'Logo URL');
+  const rawBanner = b.bannerUrl !== undefined ? b.bannerUrl : b.imageUrl;
+  const bannerUrl = validateSafeImageUrl(rawBanner, 'Banner URL');
+  const imageUrl = bannerUrl || validateSafeImageUrl(b.imageUrl, 'Image URL');
 
   const emailKey = await sha256Hex(email);
   const existing = await fsGet(env, `staff_credentials/${emailKey}`);
@@ -975,8 +990,8 @@ async function handleAdminCreateRestaurant(request, env) {
 
   const restDoc = {
     restaurantId, ownerUid: uid, name, phone: String(b.phone || '').trim(), imageUrl,
-    logoUrl: String(b.logoUrl || '').trim(),
-    bannerUrl: String(b.bannerUrl || imageUrl).trim(),
+    logoUrl,
+    bannerUrl,
     description: String(b.description || '').trim(), address, loginEmail: email,
     city: String(b.city || 'Govindgarh').trim().slice(0, 60),
     zone: String(b.zone || 'Central Zone').trim().slice(0, 60),
@@ -1024,6 +1039,16 @@ async function handleAdminToggleRestaurant(request, env) {
   if (b.minimumOrderPaise !== undefined) patch.minimumOrderPaise = Math.max(0, Math.round(Number(b.minimumOrderPaise)));
   if (b.city !== undefined) patch.city = String(b.city).trim().slice(0, 60);
   if (b.zone !== undefined) patch.zone = String(b.zone).trim().slice(0, 60);
+  if (b.logoUrl !== undefined) patch.logoUrl = validateSafeImageUrl(b.logoUrl, 'Logo URL');
+  if (b.bannerUrl !== undefined) {
+    const cleanBanner = validateSafeImageUrl(b.bannerUrl, 'Banner URL');
+    patch.bannerUrl = cleanBanner;
+    patch.imageUrl = cleanBanner;
+  } else if (b.imageUrl !== undefined) {
+    const cleanImg = validateSafeImageUrl(b.imageUrl, 'Image URL');
+    patch.imageUrl = cleanImg;
+    patch.bannerUrl = cleanImg;
+  }
   if (b.approvalStatus && ['approved', 'pending', 'suspended'].includes(String(b.approvalStatus))) {
     patch.approvalStatus = String(b.approvalStatus);
     if (patch.approvalStatus === 'suspended') patch.suspended = true;
@@ -1045,20 +1070,15 @@ async function handleRestaurantProfileUpdate(request, env) {
   const existing = await fsGet(env, `restaurants/${restaurantId}`);
   if (!existing) return json({ error: 'Restaurant not found.' }, 404, request, env);
 
-  const checkUrl = (u) => {
-    const clean = String(u || '').trim();
-    if (!clean) return '';
-    if (!/^https?:\/\//i.test(clean)) throw Object.assign(new Error('Image URL must start with http:// or https://'), { status: 400 });
-    return clean.slice(0, 500);
-  };
+  const checkUrl = (u, label = 'Image URL') => validateSafeImageUrl(u, label);
 
   const patch = { updatedAt: new Date().toISOString() };
   if (b.description !== undefined) patch.description = String(b.description).trim().slice(0, 400);
   if (b.phone !== undefined) patch.phone = String(b.phone).trim().slice(0, 30);
   if (b.openingHours !== undefined) patch.openingHours = String(b.openingHours).trim().slice(0, 120);
   if (b.schedule !== undefined && typeof b.schedule === 'object') patch.schedule = b.schedule;
-  if (b.logoUrl !== undefined) patch.logoUrl = checkUrl(b.logoUrl);
-  if (b.bannerUrl !== undefined) { const u = checkUrl(b.bannerUrl); patch.bannerUrl = u; patch.imageUrl = u; }
+  if (b.logoUrl !== undefined) patch.logoUrl = checkUrl(b.logoUrl, 'Logo URL');
+  if (b.bannerUrl !== undefined) { const u = checkUrl(b.bannerUrl, 'Banner URL'); patch.bannerUrl = u; patch.imageUrl = u; }
   if (b.imageUrl !== undefined) patch.imageUrl = checkUrl(b.imageUrl);
   if (typeof b.isOpen === 'boolean') patch.isOpen = b.isOpen;
   if (b.defaultPrepMins !== undefined) patch.defaultPrepMins = Math.max(5, Math.min(120, Math.round(Number(b.defaultPrepMins))));
@@ -1810,10 +1830,7 @@ async function handleMenuSave(request, env) {
   const title = String(b.title || '').trim();
   if (!title || title.length > 120) return json({ error: 'Dish title is required (max 120 chars).' }, 400, request, env);
 
-  const imageUrl = String(b.imageUrl ?? existingPublic?.imageUrl ?? '').trim();
-  if (imageUrl && !/^https?:\/\//i.test(imageUrl)) {
-    return json({ error: 'Dish image URL must start with http:// or https://' }, 400, request, env);
-  }
+  const imageUrl = validateSafeImageUrl(b.imageUrl ?? existingPublic?.imageUrl ?? '', 'Dish image URL');
 
   const sanitizeVariants = (arr) => Array.isArray(arr)
     ? arr.slice(0, 20).map((v) => ({ name: String(v?.name || '').trim().slice(0, 60), priceDeltaPaise: Math.max(0, Math.round(Number(v?.priceDeltaPaise || 0))) })).filter((v) => v.name)
@@ -2705,7 +2722,7 @@ export default {
       }
       try {
         if (request.method === 'GET' && url.pathname === '/api/health') {
-          return json({ ok: true, version: '4.0.1-verified', razorpayEnabled: isRazorpayConfigured(env) }, 200, request, env);
+          return json({ ok: true, version: '4.0.2-verified', razorpayEnabled: isRazorpayConfigured(env) }, 200, request, env);
         }
         if (request.method === 'GET' && url.pathname === '/api/payments/config') return await handlePaymentConfig(request, env);
         if (request.method === 'POST' && url.pathname === '/api/login') return await handleLogin(request, env);

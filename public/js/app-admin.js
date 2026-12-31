@@ -27,6 +27,8 @@ let auditLogs = [];
 let loginHistory = [];
 let supportTickets = [];
 let activeTab = 'overview';
+let adminRestSearch = '';
+let adminOrderSearch = '';
 let unsubs = [];
 let renderQueued = false;
 let listenError = '';
@@ -54,6 +56,83 @@ function renderHeader() {
     clearUnsubs();
     staffLogout(() => { session = null; restaurants = []; riders = []; customers = []; adminOrders = []; renderHeader(); render(); });
   });
+}
+
+function safeAdminPreviewUrl(url) {
+  const raw = String(url || '').trim();
+  if (!raw || /[\s"'()<>\\]/.test(raw)) return '';
+  if (/^https?:\/\//i.test(raw)) return raw;
+  if (/^\/assets\/[A-Za-z0-9_./-]+$/.test(raw) && !raw.includes('..') && !raw.startsWith('//')) return raw;
+  return '';
+}
+
+function openRestaurantBrandingModal(rest) {
+  const b = document.createElement('div');
+  b.className = 'modal-backdrop';
+  b.innerHTML = `
+    <div class="modal-dialog" role="dialog" aria-modal="true">
+      <div class="modal-header">
+        <h3>Edit Banner &amp; Logo — ${escapeHtml(rest.name)}</h3>
+        <button class="modal-close" data-c aria-label="Close">&times;</button>
+      </div>
+      <form id="adm-brand-form">
+        <div class="form-group">
+          <label>Restaurant Banner URL (https:// or /assets/... — leave empty to clear)</label>
+          <input class="input" name="bannerUrl" id="adm-b-banner" value="${escapeHtml(rest.bannerUrl || rest.imageUrl || '')}" placeholder="https://... or /assets/restaurants/banner.jpg" />
+          <span style="font-size:0.75rem;color:var(--text-secondary)">Recommended: 1200×600 px (16:9 or 2:1), JPG/WebP/PNG</span>
+          <div id="adm-b-banner-wrap" class="brand-preview-wrap" style="display:none"><img id="adm-b-banner-img" class="brand-banner-preview" alt="Banner preview" /></div>
+          <span id="adm-b-banner-err" style="font-size:0.75rem;color:var(--danger)"></span>
+        </div>
+        <div class="form-group">
+          <label>Restaurant Logo URL (https:// or /assets/... — leave empty to clear)</label>
+          <input class="input" name="logoUrl" id="adm-b-logo" value="${escapeHtml(rest.logoUrl || '')}" placeholder="https://... or /assets/restaurants/logo.png" />
+          <span style="font-size:0.75rem;color:var(--text-secondary)">Recommended: 256×256 px (1:1 square), PNG/WebP/JPG</span>
+          <div id="adm-b-logo-wrap" class="brand-preview-wrap" style="display:none"><img id="adm-b-logo-img" class="rest-logo-lg" alt="Logo preview" /></div>
+          <span id="adm-b-logo-err" style="font-size:0.75rem;color:var(--danger)"></span>
+        </div>
+        <div style="display:flex;gap:8px;justify-content:flex-end">
+          <button type="button" class="btn btn-outline" data-c>Cancel</button>
+          <button type="submit" id="btn-save-brand" class="btn btn-primary">Save Branding</button>
+        </div>
+      </form>
+    </div>`;
+  const wire = (inp, wrap, img, err) => {
+    const sync = () => {
+      const u = safeAdminPreviewUrl(inp.value);
+      err.textContent = '';
+      if (!u) {
+        wrap.style.display = 'none'; img.removeAttribute('src');
+        if (inp.value.trim()) err.textContent = 'URL must start with https:// or /assets/';
+        return;
+      }
+      wrap.style.display = 'block'; img.style.display = 'block'; img.src = u;
+    };
+    img.addEventListener('error', () => { img.style.display = 'none'; err.textContent = 'Preview failed to load. Check URL.'; });
+    inp.addEventListener('input', sync);
+    sync();
+  };
+  wire(b.querySelector('#adm-b-banner'), b.querySelector('#adm-b-banner-wrap'), b.querySelector('#adm-b-banner-img'), b.querySelector('#adm-b-banner-err'));
+  wire(b.querySelector('#adm-b-logo'), b.querySelector('#adm-b-logo-wrap'), b.querySelector('#adm-b-logo-img'), b.querySelector('#adm-b-logo-err'));
+  b.addEventListener('click', (e) => { if (e.target === b || e.target.hasAttribute('data-c')) b.remove(); });
+  b.querySelector('#adm-brand-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const btn = b.querySelector('#btn-save-brand');
+    btn.disabled = true; btn.textContent = 'Saving...';
+    try {
+      await workerApi('/api/admin/restaurant/update', {
+        restaurantId: rest.restaurantId,
+        bannerUrl: b.querySelector('#adm-b-banner').value.trim(),
+        logoUrl: b.querySelector('#adm-b-logo').value.trim()
+      });
+      b.remove();
+      showToast(`Banner & Logo updated for ${rest.name}!`, 'success');
+      scheduleRender(true);
+    } catch (err) {
+      showToast(err.message, 'error');
+      btn.disabled = false; btn.textContent = 'Save Branding';
+    }
+  });
+  document.body.appendChild(b);
 }
 
 function render(mismatchInfo = null) {
@@ -133,6 +212,10 @@ function render(mismatchInfo = null) {
           <div class="form-group"><label>Markup (%)</label><input class="input" name="markupPct" type="number" step="0.5" value="10" /></div>
           <div class="form-group"><label>Radius (km)</label><input class="input" name="deliveryRadiusKm" type="number" value="10" /></div>
         </div>
+        <div class="grid-2">
+          <div class="form-group"><label>Banner Image URL (optional)</label><input class="input" name="bannerUrl" placeholder="https://... or /assets/..." /></div>
+          <div class="form-group"><label>Logo Image URL (optional)</label><input class="input" name="logoUrl" placeholder="https://... or /assets/..." /></div>
+        </div>
         <button class="btn btn-primary" type="submit" id="btn-add-r">+ Create Restaurant &amp; Login</button>
       </form>
       <div class="card" style="margin-bottom:16px">
@@ -144,13 +227,15 @@ function render(mismatchInfo = null) {
           <button class="btn btn-secondary" type="submit">Update &amp; Revoke Sessions</button>
         </form>
       </div>
+      <div style="margin-bottom:10px"><input class="input" id="adm-rest-search" type="search" placeholder="Search restaurants by name, email, or city..." value="${escapeHtml(adminRestSearch)}" /></div>
       <div class="table-wrap card"><table class="data-table"><thead><tr><th>Restaurant</th><th>Comm / Markup</th><th>Approval</th><th>Status</th><th>Actions</th></tr></thead><tbody>
-        ${restaurants.map((r) => `<tr>
+        ${restaurants.filter((r) => !adminRestSearch.trim() || `${r.name} ${r.loginEmail || ''} ${r.city || ''}`.toLowerCase().includes(adminRestSearch.trim().toLowerCase())).map((r) => `<tr>
           <td><strong>${escapeHtml(r.name)}</strong> ${r.featured ? '<span class="badge badge-warning">Featured</span>' : ''}<br/><span style="font-size:0.78rem;color:var(--text-secondary)">${escapeHtml(r.loginEmail || '-')} • ${escapeHtml(r.city || '')}</span></td>
           <td>${((r.commissionBps ?? 1500) / 100).toFixed(1)}% / ${r.markupEnabled ? `${((r.markupBps ?? 1000) / 100).toFixed(1)}%` : '0%'}</td>
           <td><span class="badge ${r.suspended ? 'badge-danger' : 'badge-success'}">${r.suspended ? 'Suspended' : escapeHtml(r.approvalStatus || 'approved')}</span></td>
           <td><span class="badge ${r.isOpen ? 'badge-success' : 'badge-danger'}">${r.isOpen ? 'Open' : 'Closed'}</span></td>
           <td style="display:flex;gap:6px;flex-wrap:wrap">
+            <button class="btn btn-sm btn-secondary" data-rbrand="${escapeHtml(r.restaurantId)}">Banner/Logo</button>
             <button class="btn btn-sm btn-outline" data-rtog="${escapeHtml(r.restaurantId)}" data-open="${r.isOpen ? '0' : '1'}">${r.isOpen ? 'Close' : 'Open'}</button>
             <button class="btn btn-sm btn-secondary" data-rmark="${escapeHtml(r.restaurantId)}" data-mk="${r.markupEnabled ? '0' : '1'}">${r.markupEnabled ? '0% Mk' : '10% Mk'}</button>
             <button class="btn btn-sm btn-outline" data-rfeat="${escapeHtml(r.restaurantId)}" data-f="${r.featured ? '0' : '1'}">${r.featured ? 'Unfeature' : 'Feature'}</button>
@@ -168,7 +253,9 @@ function render(mismatchInfo = null) {
           cuisines: f.cuisines.value, phone: f.phone.value, city: f.city.value,
           commissionBps: Math.round(Number(f.commissionPct.value || 15) * 100),
           markupBps: Math.round(Number(f.markupPct.value || 10) * 100),
-          deliveryRadiusKm: Number(f.deliveryRadiusKm.value || 10)
+          deliveryRadiusKm: Number(f.deliveryRadiusKm.value || 10),
+          bannerUrl: f.bannerUrl.value.trim(),
+          logoUrl: f.logoUrl.value.trim()
         });
         f.reset(); showToast('Restaurant created!', 'success');
       } catch (err) { showToast(err.message, 'error'); }
@@ -182,9 +269,15 @@ function render(mismatchInfo = null) {
         f.reset(); showToast('Updated & old sessions revoked!', 'success');
       } catch (err) { showToast(err.message, 'error'); }
     });
+    root.querySelector('#adm-rest-search')?.addEventListener('input', (e) => { adminRestSearch = e.target.value; render(); const el = root.querySelector('#adm-rest-search'); if (el) { el.focus(); el.setSelectionRange(el.value.length, el.value.length); } });
+    root.querySelectorAll('[data-rbrand]').forEach((b) => b.addEventListener('click', () => {
+      const r = restaurants.find((x) => x.restaurantId === b.dataset.rbrand);
+      if (r) openRestaurantBrandingModal(r);
+    }));
     root.querySelectorAll('[data-rtog]').forEach((b) => b.addEventListener('click', async () => {
+      b.disabled = true;
       try { await workerApi('/api/admin/restaurant/update', { restaurantId: b.dataset.rtog, isOpen: b.dataset.open === '1' }); showToast('Updated', 'success'); scheduleRender(true); }
-      catch (err) { showToast(err.message, 'error'); }
+      catch (err) { showToast(err.message, 'error'); b.disabled = false; }
     }));
     root.querySelectorAll('[data-rmark]').forEach((b) => b.addEventListener('click', async () => {
       try { await workerApi('/api/admin/restaurant/update', { restaurantId: b.dataset.rmark, markupEnabled: b.dataset.mk === '1' }); showToast('Markup updated', 'success'); scheduleRender(true); }
@@ -290,8 +383,9 @@ function render(mismatchInfo = null) {
         <h2 style="margin:0">Order Monitoring, Dispatch &amp; Refunds (${adminOrders.length})</h2>
         <button class="btn btn-sm btn-secondary" id="btn-export-orders">Export Orders CSV</button>
       </div>
+      <div style="margin-bottom:10px"><input class="input" id="adm-ord-search" type="search" placeholder="Search orders by Order ID, restaurant, or status..." value="${escapeHtml(adminOrderSearch)}" /></div>
       <div class="table-wrap card"><table class="data-table"><thead><tr><th>Order</th><th>Restaurant</th><th>Base / Sell / Margin</th><th>Status</th><th>Manual Dispatch / Actions</th></tr></thead><tbody>
-        ${adminOrders.map((o) => `<tr>
+        ${adminOrders.filter((o) => !adminOrderSearch.trim() || `${o.orderId} ${o.restaurantName || ''} ${o.orderStatus || ''}`.toLowerCase().includes(adminOrderSearch.trim().toLowerCase())).map((o) => `<tr>
           <td><strong>#${escapeHtml(o.orderId)}</strong><br/><span style="font-size:0.75rem;color:var(--text-secondary)">${formatTimeAgo(o.createdAt)}</span></td>
           <td>${escapeHtml(o.restaurantName)}</td>
           <td>${formatINR(o.baseSubtotalPaise)} / ${formatINR(o.sellingSubtotalPaise)} / <strong>${formatINR(o.marginPaise)}</strong></td>
@@ -307,6 +401,7 @@ function render(mismatchInfo = null) {
           </td>
         </tr>`).join('')}
       </tbody></table></div>`;
+    root.querySelector('#adm-ord-search')?.addEventListener('input', (e) => { adminOrderSearch = e.target.value; render(); const el = root.querySelector('#adm-ord-search'); if (el) { el.focus(); el.setSelectionRange(el.value.length, el.value.length); } });
     root.querySelector('#btn-export-orders').addEventListener('click', () => {
       exportRowsToCsv('swadzy_v4_orders.csv', ['OrderId', 'Restaurant', 'Status', 'Payment', 'Total INR', 'Margin INR', 'CreatedAt'],
         adminOrders.map((o) => [o.orderId, o.restaurantName, o.orderStatus, o.paymentStatus, ((o.grossTotalPaise ?? o.totalPaise ?? 0) / 100).toFixed(2), ((o.marginPaise || 0) / 100).toFixed(2), o.createdAt]));
