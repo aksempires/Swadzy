@@ -4,46 +4,33 @@ on:
   push:
     branches:
       - main
-      - master
     paths:
-      - '**/firestore.rules'
-      - '**/firestore.indexes.json'
+      - 'firestore.rules'
+      - 'firestore.indexes.json'
       - 'firebase.json'
-      - '.github/workflows/deploy-firestore.yml'
   workflow_dispatch:
 
 jobs:
-  deploy-firestore:
+  deploy:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout repository
+      - name: Checkout Code
         uses: actions/checkout@v4
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: '20'
 
-      - name: Deploy Firestore Rules and Indexes
+      - name: Deploy Firestore Rules & Indexes
         env:
           FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
         run: |
           if [ -z "$FIREBASE_SERVICE_ACCOUNT" ]; then
-            echo "Error: FIREBASE_SERVICE_ACCOUNT secret missing hai."
+            echo "ERROR: GitHub Secrets mein FIREBASE_SERVICE_ACCOUNT missing hai!"
             exit 1
           fi
-
-          printf '%s' "$FIREBASE_SERVICE_ACCOUNT" > "${{ runner.temp }}/sa.json"
-          PROJECT_ID=$(jq -r '.project_id' "${{ runner.temp }}/sa.json")
-
-          if [ -z "$PROJECT_ID" ] || [ "$PROJECT_ID" = "null" ]; then
-            echo "Error: Service Account JSON me project_id nahi mila."
-            exit 1
-          fi
-
-          GOOGLE_APPLICATION_CREDENTIALS="${{ runner.temp }}/sa.json" \
-          npx --yes firebase-tools deploy --only firestore --project "$PROJECT_ID" --non-interactive
-
-      - name: Cleanup key file
-        if: always()
-        run: rm -f "${{ runner.temp }}/sa.json"
+          echo "$FIREBASE_SERVICE_ACCOUNT" > /tmp/sa.json
+          export GOOGLE_APPLICATION_CREDENTIALS=/tmp/sa.json
+          npx --yes firebase-tools deploy --only firestore --project swadzy-food-delivery --non-interactive
+          rm -f /tmp/sa.json
