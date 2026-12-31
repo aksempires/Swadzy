@@ -48,5 +48,3 @@ jobs:
             git commit -m "Auto-compress JPG images [skip ci]"
             git push
           fi
-concurrency:
-  
