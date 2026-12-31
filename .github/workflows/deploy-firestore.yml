@@ -47,5 +47,3 @@ jobs:
       - name: Cleanup key file
         if: always()
         run: rm -f "${{ runner.temp }}/sa.json"
-concurrency:
-  
