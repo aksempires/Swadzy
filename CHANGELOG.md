@@ -1,3 +1,27 @@
+# Swadzy V4.1.3 — Location, Quote/Charges, Place-Order Lock, Form Persistence & Admin-Disabled Staff Fixes
+
+## Fixed Issues (5 Issues Only)
+1. **LOCATION (`src/pricing.js`, `src/worker.js`, `public/js/geo-utils.js`, `public/js/map-view.js`, `public/js/app-restaurant.js`, `public/js/app-admin.js`, `public/js/app-customer.js`, `public/js/app-rider.js`):**
+   - Removed fake Rewa default coordinates (`24.5385, 81.3070`) from `handleAdminCreateRestaurant` and removed hardcoded default city fallbacks; missing shop `lat`/`lng` now saves as `null`.
+   - Added **"Use this phone's GPS as shop location"** with accuracy readout, Leaflet map preview (`renderShopLocationPreviewMap`), and explicit confirmation in both Restaurant Profile and Admin Panel (onboard form + per-restaurant Shop Location modal).
+   - Added prominent Admin & Restaurant warnings (`isDefaultLegacyRewaCoords`) for existing restaurants still carrying legacy default Rewa coordinates (`24.5385, 81.3070`) or missing coordinates.
+   - Updated `computeDeliveryFeePaise`: when a restaurant has no real location, never charges per-km (`distanceSurchargePaise = 0`) and blocks orders with a clear Hinglish message if `deliveryRadiusKm > 0`.
+   - Froze order-time `distanceKm`, `baseDeliveryFeePaise`, and `distanceSurchargePaise` on `customerOrders` and `adminOrders`.
+   - Added `resolveLiveRiderTracking` so after pickup (`PICKED_UP` / `OUT_FOR_DELIVERY`), live distance & ETA use strictly fresh rider phone GPS and customer GPS; stale or old positions (`> 90s` or `riderProfile.lastLat/lastLng`) are never shown as live.
+2. **CHARGES (`src/pricing.js`, `src/worker.js`, `public/js/staff-auth.js`, `public/js/app-customer.js`, `public/css/portals.css`):**
+   - Added `POST /api/orders/quote` reusing `calculateOrderPricing` verbatim (pricing formula untouched) to return exact `baseDeliveryFeePaise`, `distanceSurchargePaise`, `peakHourChargePaise`, `platformFeePaise`, `taxPaise`, `walletUsedPaise`, and `totalPaise`.
+   - Checkout fetches and displays every server charge before Place Order and passes `expectedTotalPaise` to `POST /api/orders/create`. If the total changed (`409 QUOTE_CHANGED` or refreshed quote differs), asks the customer to confirm before placing.
+   - Added full Bill Breakup on every customer order card.
+   - Fixed restaurant menu radius display to show the true value (`Radius: X km` when `> 0`, `Radius: No limit` when `0`/unset).
+3. **PLACE ORDER DOUBLE TAP (`public/js/checkout-state.js`, `public/js/app-customer.js`, `public/css/portals.css`):**
+   - Added `createPlaceOrderGuard()` locking Place Order immediately on tap, firing the request immediately, showing a 5-second green progress line below the button (`"Order place ho raha hai..."`) that continues animating if slower than 5s until response, surviving re-renders and tab switches, unlocking on error, and reusing the exact same `idempotencyKey` on retry.
+4. **CHECKOUT FORM PERSISTENCE (`public/js/checkout-state.js`, `public/js/app-customer.js`):**
+   - Added `createCheckoutFormStore()` preserving `instructions`, `line1`, `landmark`, `phone`, `couponInput`, and `paymentMethod` across GPS capture and all re-renders.
+5. **ADMIN-DISABLED STAFF STAY DISABLED (`src/worker.js`):**
+   - Updated `handleAdminResetStaffPassword`, `handleRestaurantStaffToggle`, and `handleAdminToggleRestaurant` so kitchen/manager staff disabled by Super Admin record `disabledByAdmin: true` & `manuallyDisabled: true` on both `staff_credentials` and `restaurantStaff`, staying disabled even after the restaurant is suspended and reactivated.
+
+---
+
 # Swadzy V4.1.2 — Targeted Audit Bug Fixes (5 Fixes Only)
 
 ## Fixed Issues

@@ -41,6 +41,16 @@ export function parseOptionalCoord(val, min = -180, max = 180) {
   return num;
 }
 
+export const LEGACY_DEFAULT_REWA_COORDS = Object.freeze({ lat: 24.5385, lng: 81.3070 });
+
+export function isDefaultLegacyRewaCoords(lat, lng, locationVerified = false) {
+  if (locationVerified === true) return false;
+  const a = parseOptionalCoord(lat, -90, 90);
+  const o = parseOptionalCoord(lng, -180, 180);
+  if (a === null || o === null) return false;
+  return Math.abs(a - LEGACY_DEFAULT_REWA_COORDS.lat) < 0.0002 && Math.abs(o - LEGACY_DEFAULT_REWA_COORDS.lng) < 0.0002;
+}
+
 export function haversineKm(lat1, lng1, lat2, lng2) {
   const a1 = parseOptionalCoord(lat1, -90, 90);
   const o1 = parseOptionalCoord(lng1, -180, 180);
@@ -273,8 +283,24 @@ export function computeDeliveryFeePaise({ rest, customerAddress = null, platform
     distanceKm = haversineKm(rLat, rLng, cLat, cLng);
   }
 
-  // Option B: GPS is mandatory whenever restaurant has a delivery radius configured
-  if (maxRadiusKm > 0 && rLat !== null && rLng !== null && distanceKm === null) {
+  // Issue 1: If restaurant has no real location, never charge per-km; block if radius check is required
+  if (rLat === null || rLng === null) {
+    if (maxRadiusKm > 0) {
+      throw Object.assign(
+        new Error(`${rest?.name || 'Restaurant'} ka shop GPS location abhi set nahi hai, isliye ${maxRadiusKm} km delivery radius verify nahi ho sakta. Restaurant ya Admin se shop location set karwayein.`),
+        { status: 400 }
+      );
+    }
+    return {
+      distanceKm: null,
+      baseDeliveryFeePaise: baseFee,
+      distanceSurchargePaise: 0,
+      deliveryFeePaise: baseFee
+    };
+  }
+
+  // Option B: Customer GPS is mandatory whenever restaurant has a delivery radius configured
+  if (maxRadiusKm > 0 && distanceKm === null) {
     throw Object.assign(
       new Error(`GPS location zaroori hai: ${rest?.name || 'restaurant'} ka ${maxRadiusKm} km delivery radius verify karne ke liye "Capture Current GPS" dabayein.`),
       { status: 400 }
@@ -563,6 +589,7 @@ export function calculateOrderPricing({
     discountPaise,
     appliedCoupon,
     distanceKm: deliveryCalc.distanceKm,
+    baseDeliveryFeePaise: deliveryCalc.baseDeliveryFeePaise,
     deliveryFeePaise: deliveryCalc.deliveryFeePaise,
     distanceSurchargePaise: deliveryCalc.distanceSurchargePaise,
     peakHourChargePaise,

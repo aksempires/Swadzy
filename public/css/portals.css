@@ -152,3 +152,16 @@ body.customer-page.staff-mode .portal-switcher { display: flex; }
 .sw-pin-rider { border-color: var(--info); background: #E8F0FE; }
 .sw-pin-customer { border-color: var(--success); background: #E8F8EE; }
 .call-action-row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin: 8px 0; }
+
+/* ==================== SWADZY V4.1.3 PLACE ORDER PROGRESS & ORDER BILL BREAKUP ==================== */
+.place-order-progress-wrap { margin-top: 10px; }
+.place-order-progress-label { font-size: 0.84rem; font-weight: 700; color: #16A34A; margin-bottom: 6px; text-align: center; }
+.place-order-progress-track { width: 100%; height: 8px; background: #DCFCE7; border-radius: 999px; overflow: hidden; position: relative; }
+.place-order-progress-fill { height: 100%; width: 0%; background: linear-gradient(90deg, #16A34A, #22C55E); border-radius: 999px; animation: sw-place-fill 5s linear forwards; }
+.place-order-progress-fill.is-slow { width: 100%; background: repeating-linear-gradient(90deg, #16A34A 0%, #22C55E 25%, #86EFAC 50%, #22C55E 75%, #16A34A 100%); background-size: 200% 100%; animation: sw-place-shimmer 1.2s linear infinite; }
+@keyframes sw-place-fill { from { width: 0%; } to { width: 100%; } }
+@keyframes sw-place-shimmer { from { background-position: 200% 0; } to { background-position: 0% 0; } }
+
+.order-bill-breakup { background: var(--bg-subtle); border: 1px solid var(--border-color); border-radius: 10px; padding: 8px 10px; margin: 8px 0; font-size: 0.8rem; display: flex; flex-direction: column; gap: 4px; }
+.order-bill-breakup > div { display: flex; justify-content: space-between; gap: 8px; color: var(--text-secondary); }
+.order-bill-breakup .order-bill-total { border-top: 1px dashed var(--border-color); padding-top: 5px; margin-top: 2px; font-weight: 800; color: var(--brand-burgundy); font-size: 0.86rem; }

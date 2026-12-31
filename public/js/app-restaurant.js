@@ -3,6 +3,8 @@ import { getVerifiedStaffSession, renderStaffLoginCard, workerApi, staffLogout }
 import { STATUS_LABELS, statusBadgeClass } from './state-machine.js';
 import { escapeHtml, formatINR, formatTimeAgo, showToast, confirmDialog, playOrderAlertTone, exportRowsToCsv, registerServiceWorker } from './ui-utils.js';
 import { openNotificationsModal, enableFcmPushNotifications, unregisterFcmPushToken } from './notifications.js';
+import { requestBrowserGps, parseOptionalCoord, isDefaultLegacyRewaCoords, evaluateGpsAccuracy } from './geo-utils.js';
+import { renderShopLocationPreviewMap } from './map-view.js';
 
 registerServiceWorker('/sw-restaurant.js');
 
@@ -13,6 +15,7 @@ let orders = [];
 let settlements = [];
 let staffList = [];
 let notifications = [];
+let pendingShopGps = null;
 let activeTab = 'orders'; // orders | menu | reports | staff | profile
 let orderFilter = 'active'; // active | history
 let editingItemId = null;
@@ -352,9 +355,37 @@ function render(mismatchInfo = null) {
       } catch (err) { showToast(err.message, 'error'); b.disabled = false; }
     }));
   } else if (activeTab === 'profile') {
+    const curLat = parseOptionalCoord(restaurantDoc?.lat, -90, 90);
+    const curLng = parseOptionalCoord(restaurantDoc?.lng, -180, 180);
+    const hasSavedCoords = curLat !== null && curLng !== null;
+    const isLegacyRewa = isDefaultLegacyRewaCoords(curLat, curLng, restaurantDoc?.locationVerified === true);
+    const previewLoc = pendingShopGps || (hasSavedCoords ? { lat: curLat, lng: curLng, accuracyMeters: restaurantDoc?.locationAccuracyMeters ?? null } : null);
+    const pendingAcc = pendingShopGps ? evaluateGpsAccuracy(pendingShopGps.accuracyMeters) : null;
+
     root.innerHTML = `
       ${errBanner}
-      <h2 style="margin-top:0">Restaurant Profile, Branding &amp; Schedule</h2>
+      <h2 style="margin-top:0">Restaurant Profile, Shop GPS &amp; Schedule</h2>
+
+      <div class="card" style="max-width:640px;margin-bottom:16px;border:${(!hasSavedCoords || isLegacyRewa) ? '2px solid var(--danger)' : '1px solid var(--border-color)'}">
+        <h3 style="margin-top:0">Shop GPS Location</h3>
+        ${!hasSavedCoords
+          ? '<div class="badge badge-danger" style="margin-bottom:8px;white-space:normal">Shop GPS location set nahi hai! Sahi distance aur radius check ke liye shop ke andar khade hokar GPS save karein.</div>'
+          : (isLegacyRewa
+              ? '<div class="badge badge-danger" style="margin-bottom:8px;white-space:normal">Warning: Is shop par purana default Rewa coordinate (24.5385, 81.3070) save hai! Isse galat per-km charge lag sakta hai — apni asli shop ka GPS set karein.</div>'
+              : `<div style="font-size:0.86rem;margin-bottom:8px"><strong>Saved Location:</strong> ${curLat.toFixed(5)}, ${curLng.toFixed(5)} ${restaurantDoc?.locationAccuracyMeters ? `(±${restaurantDoc.locationAccuracyMeters}m)` : ''} <span class="badge badge-success">Verified</span></div>`)}
+        <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:10px">
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-rest-shop-gps">Use this phone's GPS as shop location</button>
+          ${pendingShopGps ? `<span class="badge ${pendingAcc?.isLowAccuracy ? 'badge-warning' : 'badge-info'}">Captured: ${pendingShopGps.lat.toFixed(5)}, ${pendingShopGps.lng.toFixed(5)} (±${pendingShopGps.accuracyMeters}m)</span>` : ''}
+        </div>
+        ${pendingAcc?.isLowAccuracy ? `<div style="font-size:0.8rem;color:var(--warning);font-weight:600;margin-bottom:8px">${escapeHtml(pendingAcc.warningMessage)}</div>` : ''}
+        <div class="tracking-map-box" id="rest-shop-map-preview" style="height:200px"><div class="map-fallback-note">${previewLoc ? 'Loading shop map preview...' : 'Shop GPS capture karein map preview dekhne ke liye.'}</div></div>
+        ${pendingShopGps ? `
+          <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px">
+            <button type="button" class="btn btn-primary btn-sm" id="btn-confirm-shop-gps">Confirm &amp; Save Shop Location</button>
+            <button type="button" class="btn btn-outline btn-sm" id="btn-cancel-shop-gps">Cancel</button>
+          </div>` : ''}
+      </div>
+
       <form class="card" id="rest-prof-form" style="max-width:640px">
         <div class="grid-2">
           <div class="form-group"><label>Phone</label><input class="input" name="phone" value="${escapeHtml(restaurantDoc?.phone || '')}" /></div>
@@ -379,11 +410,63 @@ function render(mismatchInfo = null) {
         </div>
         <div class="grid-3">
           <div class="form-group"><label>Default Prep (mins)</label><input class="input" name="defaultPrepMins" type="number" min="5" max="120" value="${restaurantDoc?.defaultPrepMins ?? 20}" /></div>
-          <div class="form-group"><label>Delivery Radius (km)</label><input class="input" name="deliveryRadiusKm" type="number" min="1" max="50" value="${restaurantDoc?.deliveryRadiusKm ?? 10}" /></div>
+          <div class="form-group"><label>Delivery Radius (km, 0 = no limit)</label><input class="input" name="deliveryRadiusKm" type="number" min="0" max="50" value="${restaurantDoc?.deliveryRadiusKm ?? 0}" /></div>
           <div class="form-group"><label>Min Order (INR)</label><input class="input" name="minimumOrderInr" type="number" min="0" value="${((restaurantDoc?.minimumOrderPaise ?? 9900) / 100).toFixed(0)}" /></div>
         </div>
         <button class="btn btn-primary" type="submit" id="btn-save-prof">Save Profile Changes</button>
       </form>`;
+
+    if (previewLoc) {
+      renderShopLocationPreviewMap('rest-shop-map-preview', {
+        lat: previewLoc.lat,
+        lng: previewLoc.lng,
+        name: restaurantDoc?.name || 'Your Shop',
+        accuracyMeters: previewLoc.accuracyMeters
+      });
+    }
+    root.querySelector('#btn-rest-shop-gps')?.addEventListener('click', async (e) => {
+      const btn = e.currentTarget;
+      const orig = btn.textContent;
+      btn.disabled = true; btn.textContent = 'Locating Phone GPS...';
+      try {
+        const pos = await requestBrowserGps();
+        pendingShopGps = { lat: pos.lat, lng: pos.lng, accuracyMeters: pos.accuracyMeters };
+        showToast(`GPS captured (±${pos.accuracyMeters}m). Map par verify karke Confirm dabayein.`, 'info');
+        render();
+      } catch (err) {
+        showToast(err.message, 'error');
+        btn.disabled = false; btn.textContent = orig;
+      }
+    });
+    root.querySelector('#btn-cancel-shop-gps')?.addEventListener('click', () => {
+      pendingShopGps = null;
+      render();
+    });
+    root.querySelector('#btn-confirm-shop-gps')?.addEventListener('click', async (e) => {
+      if (!pendingShopGps) return;
+      const ok = await confirmDialog(
+        'Confirm Shop Location?',
+        `Save ${pendingShopGps.lat.toFixed(5)}, ${pendingShopGps.lng.toFixed(5)} (±${pendingShopGps.accuracyMeters}m) as your shop GPS location?`,
+        'Confirm & Save'
+      );
+      if (!ok) return;
+      const btn = e.currentTarget;
+      btn.disabled = true; btn.textContent = 'Saving...';
+      try {
+        await workerApi('/api/restaurant/profile', {
+          lat: pendingShopGps.lat,
+          lng: pendingShopGps.lng,
+          locationAccuracyMeters: pendingShopGps.accuracyMeters
+        });
+        pendingShopGps = null;
+        showToast('Shop GPS location saved!', 'success');
+        render();
+      } catch (err) {
+        showToast(err.message, 'error');
+        btn.disabled = false; btn.textContent = 'Confirm & Save Shop Location';
+      }
+    });
+
     bindLivePreview(root.querySelector('#prof-logo-input'), root.querySelector('#prof-logo-wrap'), root.querySelector('#prof-logo-prev'), root.querySelector('#prof-logo-err'));
     bindLivePreview(root.querySelector('#prof-banner-input'), root.querySelector('#prof-banner-wrap'), root.querySelector('#prof-banner-prev'), root.querySelector('#prof-banner-err'));
     root.querySelector('#rest-prof-form').addEventListener('submit', async (e) => {
@@ -397,7 +480,7 @@ function render(mismatchInfo = null) {
           logoUrl: f.logoUrl.value.trim(),
           bannerUrl: f.bannerUrl.value.trim(),
           defaultPrepMins: Number(f.defaultPrepMins.value),
-          deliveryRadiusKm: Number(f.deliveryRadiusKm.value),
+          deliveryRadiusKm: Math.max(0, Number(f.deliveryRadiusKm.value || 0)),
           minimumOrderPaise: Math.round(Number(f.minimumOrderInr.value || 0) * 100)
         });
         showToast('Restaurant profile saved!', 'success');

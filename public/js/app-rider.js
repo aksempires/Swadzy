@@ -4,6 +4,7 @@ import { STATUS_LABELS, statusBadgeClass } from './state-machine.js';
 import { requestBrowserGps } from './geo-utils.js';
 import { escapeHtml, formatINR, formatTimeAgo, showToast, playOrderAlertTone, registerServiceWorker } from './ui-utils.js';
 import { openNotificationsModal, triggerLocalBrowserNotification, enableFcmPushNotifications, unregisterFcmPushToken } from './notifications.js';
+import { isLocationStale } from './geo-utils.js';
 import { renderOrderTrackingMap, cleanupStaleMaps, buildNavigationUrl, sanitizeTelHref } from './map-view.js';
 
 registerServiceWorker('/sw-rider.js');
@@ -50,7 +51,7 @@ function startRealGpsForOrder(orderId, highAccuracy = true) {
       if (now - lastSent < 8000) return; // throttle updates to once per 8s
       lastSent = now;
       try {
-        lastRiderGps = { lat: pos.coords.latitude, lng: pos.coords.longitude, label: 'You (Live)' };
+        lastRiderGps = { lat: pos.coords.latitude, lng: pos.coords.longitude, timestampMs: Date.now(), label: 'You (Live)' };
         await workerApi('/api/rider/location', {
           orderId,
           lat: pos.coords.latitude,
@@ -172,7 +173,8 @@ function render(mismatchInfo = null) {
         const targetCoord = j.orderStatus === 'RIDER_ASSIGNED'
           ? { lat: j.restaurantLat, lng: j.restaurantLng }
           : { lat: j.deliveryAddressSnapshot?.lat, lng: j.deliveryAddressSnapshot?.lng };
-        const navUrl = buildNavigationUrl(lastRiderGps || (riderProfile ? { lat: riderProfile.lastLat, lng: riderProfile.lastLng } : null), targetCoord);
+        const freshRiderPos = (lastRiderGps && !isLocationStale(lastRiderGps.timestampMs)) ? lastRiderGps : null;
+        const navUrl = buildNavigationUrl(freshRiderPos, targetCoord);
         return `
         <div class="card" style="border:2px solid var(--brand-orange);margin-bottom:14px">
           <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:6px">
@@ -270,7 +272,7 @@ function render(mismatchInfo = null) {
     myActive.forEach((j) => {
       renderOrderTrackingMap(`rider-map-${j.orderId}`, {
         restaurant: { name: j.restaurantName || 'Restaurant', lat: j.restaurantLat, lng: j.restaurantLng },
-        rider: lastRiderGps || (riderProfile ? { lat: riderProfile.lastLat, lng: riderProfile.lastLng, label: 'You' } : null),
+        rider: (lastRiderGps && !isLocationStale(lastRiderGps.timestampMs)) ? lastRiderGps : null,
         customer: { label: j.deliveryAddressSnapshot?.line1 || 'Customer Drop', lat: j.deliveryAddressSnapshot?.lat, lng: j.deliveryAddressSnapshot?.lng }
       });
     });

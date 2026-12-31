@@ -9,6 +9,8 @@
 import {
   assertValidDocId,
   parseOptionalCoord,
+  LEGACY_DEFAULT_REWA_COORDS,
+  isDefaultLegacyRewaCoords,
   haversineKm,
   DEFAULT_PRICE_POINT_STEP_PAISE,
   MARKUP_ROUNDING_MODES,
@@ -49,6 +51,8 @@ import {
 export {
   assertValidDocId,
   parseOptionalCoord,
+  LEGACY_DEFAULT_REWA_COORDS,
+  isDefaultLegacyRewaCoords,
   haversineKm,
   DEFAULT_PRICE_POINT_STEP_PAISE,
   MARKUP_ROUNDING_MODES,
@@ -862,8 +866,8 @@ async function handleCustomerProfileSave(request, env) {
     walletBalancePaise: 0,
     savedAddresses: [],
     favorites: [],
-    city: 'Govindgarh',
-    zone: 'Central Zone',
+    city: '',
+    zone: '',
     orderCount: 0
   };
 
@@ -1096,11 +1100,13 @@ async function handleAdminCreateRestaurant(request, env) {
     logoUrl,
     bannerUrl,
     description: String(b.description || '').trim(), address, loginEmail: email,
-    city: String(b.city || 'Govindgarh').trim().slice(0, 60),
-    zone: String(b.zone || 'Central Zone').trim().slice(0, 60),
-    lat: parseOptionalCoord(b.lat, -90, 90) ?? 24.5385,
-    lng: parseOptionalCoord(b.lng, -180, 180) ?? 81.3070,
-    deliveryRadiusKm: Math.max(1, Math.min(50, Number(b.deliveryRadiusKm ?? 10))),
+    city: String(b.city || '').trim().slice(0, 60),
+    zone: String(b.zone || '').trim().slice(0, 60),
+    lat: (parseOptionalCoord(b.lat, -90, 90) !== null && parseOptionalCoord(b.lng, -180, 180) !== null) ? parseOptionalCoord(b.lat, -90, 90) : null,
+    lng: (parseOptionalCoord(b.lat, -90, 90) !== null && parseOptionalCoord(b.lng, -180, 180) !== null) ? parseOptionalCoord(b.lng, -180, 180) : null,
+    locationAccuracyMeters: Number.isFinite(Number(b.locationAccuracyMeters)) ? Math.max(0, Math.round(Number(b.locationAccuracyMeters))) : null,
+    locationVerified: Boolean(parseOptionalCoord(b.lat, -90, 90) !== null && parseOptionalCoord(b.lng, -180, 180) !== null),
+    deliveryRadiusKm: b.deliveryRadiusKm !== undefined && b.deliveryRadiusKm !== '' && b.deliveryRadiusKm !== null ? Math.max(0, Math.min(50, Number(b.deliveryRadiusKm))) : 0,
     cuisines, openingHours: String(b.openingHours || '10:00 AM - 11:00 PM'),
     isOpen: true, approvalStatus: 'approved', suspended: false, featured: Boolean(b.featured),
     markupEnabled: b.markupEnabled !== false,
@@ -1189,11 +1195,26 @@ async function handleAdminToggleRestaurant(request, env) {
   if (typeof b.suspended === 'boolean') patch.suspended = b.suspended;
   if (b.markupBps !== undefined) patch.markupBps = Math.max(0, Math.min(5000, Math.round(Number(b.markupBps))));
   if (b.commissionBps !== undefined) patch.commissionBps = Math.max(0, Math.min(5000, Math.round(Number(b.commissionBps))));
-  if (b.deliveryRadiusKm !== undefined) patch.deliveryRadiusKm = Math.max(1, Math.min(50, Number(b.deliveryRadiusKm)));
+  if (b.deliveryRadiusKm !== undefined) patch.deliveryRadiusKm = Math.max(0, Math.min(50, Number(b.deliveryRadiusKm || 0)));
   if (b.deliveryFeePaise !== undefined) patch.deliveryFeePaise = Math.max(0, Math.round(Number(b.deliveryFeePaise)));
   if (b.minimumOrderPaise !== undefined) patch.minimumOrderPaise = Math.max(0, Math.round(Number(b.minimumOrderPaise)));
   if (b.city !== undefined) patch.city = String(b.city).trim().slice(0, 60);
   if (b.zone !== undefined) patch.zone = String(b.zone).trim().slice(0, 60);
+  if (b.lat !== undefined || b.lng !== undefined) {
+    const newLat = parseOptionalCoord(b.lat, -90, 90);
+    const newLng = parseOptionalCoord(b.lng, -180, 180);
+    if ((newLat === null) !== (newLng === null)) {
+      return json({ error: 'Both valid latitude and longitude are required to set shop location.' }, 400, request, env);
+    }
+    patch.lat = newLat;
+    patch.lng = newLng;
+    patch.locationVerified = Boolean(newLat !== null && newLng !== null);
+    if (b.locationAccuracyMeters !== undefined) {
+      patch.locationAccuracyMeters = newLat !== null && Number.isFinite(Number(b.locationAccuracyMeters))
+        ? Math.max(0, Math.round(Number(b.locationAccuracyMeters)))
+        : null;
+    }
+  }
   if (b.logoUrl !== undefined) patch.logoUrl = validateSafeImageUrl(b.logoUrl, 'Logo URL');
   if (b.bannerUrl !== undefined) {
     const cleanBanner = validateSafeImageUrl(b.bannerUrl, 'Banner URL');
@@ -1215,8 +1236,8 @@ async function handleAdminToggleRestaurant(request, env) {
     makeAuditWrite(env, { actorUid: adminUid, actorRole: 'superadmin', action: 'RESTAURANT_UPDATED', targetId: restaurantId, details: JSON.stringify(patch).slice(0, 280) })
   ];
 
-  // BUG 3 FIX: Suspend or reactivate owner AND all restaurantStaff (kitchen + manager)
-  // On reactivation, any staff member disabled earlier by the owner (staffDoc.disabled === true) stays disabled.
+  // BUG 3 & ISSUE 5 FIX: Suspend or reactivate owner AND all restaurantStaff (kitchen + manager).
+  // Any staff disabled earlier by Owner OR by Admin stays disabled after restaurant reactivation!
   if (typeof patch.suspended === 'boolean') {
     const isSuspending = patch.suspended === true;
     const cleanOwnerEmail = String(existing.loginEmail || '').trim().toLowerCase();
@@ -1239,9 +1260,16 @@ async function handleAdminToggleRestaurant(request, env) {
 
     if (ownerCred.cred && ownerCred.emailKey) {
       const nextVer = Number(ownerCred.cred.sessionVersion || 1) + 1;
+      const ownerManuallyDisabled = Boolean(
+        ownerCred.cred.disabledByAdmin === true ||
+        ownerCred.cred.manuallyDisabled === true ||
+        (isSuspending && ownerCred.cred.disabled === true && ownerCred.cred.suspendedByRestaurant !== true)
+      );
+      const effectiveOwnerDisabled = isSuspending ? true : ownerManuallyDisabled;
       writes.push(makePatchWrite(env, `staff_credentials/${ownerCred.emailKey}`, {
-        disabled: isSuspending,
-        suspendedByRestaurant: isSuspending,
+        disabled: effectiveOwnerDisabled,
+        manuallyDisabled: ownerManuallyDisabled,
+        suspendedByRestaurant: isSuspending && !ownerManuallyDisabled,
         sessionVersion: nextVer,
         updatedAt: patch.updatedAt
       }));
@@ -1250,7 +1278,7 @@ async function handleAdminToggleRestaurant(request, env) {
         restaurantId: ownerCred.cred.restaurantId || restaurantId,
         riderId: null,
         sessionVersion: nextVer,
-        disabled: isSuspending
+        disabled: effectiveOwnerDisabled
       }));
     } else if (ownerUid) {
       writes.push(makePatchWrite(env, `staff_sessions/${ownerUid}`, { disabled: isSuspending }));
@@ -1268,14 +1296,21 @@ async function handleAdminToggleRestaurant(request, env) {
     for (const { st, emailKey, cred } of staffCredPairs) {
       const staffUid = st.staffUid || st._id;
       if (!staffUid || staffUid === ownerUid) continue;
-      // Owner-disabled flag in restaurantStaff is untouched during restaurant suspension;
-      // on reactivation, owner-disabled staff stay disabled!
-      const effectiveDisabled = isSuspending ? true : Boolean(st.disabled === true);
+      // Preserve BOTH owner-disabled AND admin-disabled states across restaurant suspend -> reactivate
+      const staffManuallyDisabled = Boolean(
+        st.disabled === true ||
+        st.disabledByAdmin === true ||
+        cred?.disabledByAdmin === true ||
+        cred?.manuallyDisabled === true ||
+        (isSuspending && cred?.disabled === true && cred?.suspendedByRestaurant !== true)
+      );
+      const effectiveDisabled = isSuspending ? true : staffManuallyDisabled;
       const nextVer = Number(cred?.sessionVersion || 1) + 1;
       if (cred && emailKey) {
         writes.push(makePatchWrite(env, `staff_credentials/${emailKey}`, {
           disabled: effectiveDisabled,
-          suspendedByRestaurant: isSuspending,
+          manuallyDisabled: staffManuallyDisabled,
+          suspendedByRestaurant: isSuspending && !staffManuallyDisabled,
           sessionVersion: nextVer,
           updatedAt: patch.updatedAt
         }));
@@ -1321,9 +1356,24 @@ async function handleRestaurantProfileUpdate(request, env) {
   if (b.imageUrl !== undefined) patch.imageUrl = checkUrl(b.imageUrl);
   if (typeof b.isOpen === 'boolean') patch.isOpen = b.isOpen;
   if (b.defaultPrepMins !== undefined) patch.defaultPrepMins = Math.max(5, Math.min(120, Math.round(Number(b.defaultPrepMins))));
-  if (b.deliveryRadiusKm !== undefined) patch.deliveryRadiusKm = Math.max(1, Math.min(50, Number(b.deliveryRadiusKm)));
+  if (b.deliveryRadiusKm !== undefined) patch.deliveryRadiusKm = Math.max(0, Math.min(50, Number(b.deliveryRadiusKm || 0)));
   if (b.minimumOrderPaise !== undefined) patch.minimumOrderPaise = Math.max(0, Math.round(Number(b.minimumOrderPaise)));
   if (Array.isArray(b.cuisines)) patch.cuisines = b.cuisines.map((x) => String(x).trim()).filter(Boolean).slice(0, 15);
+  if (b.lat !== undefined || b.lng !== undefined) {
+    const newLat = parseOptionalCoord(b.lat, -90, 90);
+    const newLng = parseOptionalCoord(b.lng, -180, 180);
+    if ((newLat === null) !== (newLng === null)) {
+      return json({ error: 'Both valid latitude and longitude are required to set shop location.' }, 400, request, env);
+    }
+    patch.lat = newLat;
+    patch.lng = newLng;
+    patch.locationVerified = Boolean(newLat !== null && newLng !== null);
+    if (b.locationAccuracyMeters !== undefined) {
+      patch.locationAccuracyMeters = newLat !== null && Number.isFinite(Number(b.locationAccuracyMeters))
+        ? Math.max(0, Math.round(Number(b.locationAccuracyMeters)))
+        : null;
+    }
+  }
 
   await fsBatchWrite(env, [
     makePatchWrite(env, `restaurants/${restaurantId}`, patch),
@@ -1388,18 +1438,29 @@ async function handleRestaurantStaffToggle(request, env) {
       return json({ error: 'Cannot activate staff while restaurant is suspended.' }, 403, request, env);
     }
   }
+  // Restaurant owner cannot override an admin-imposed staff disable
+  if (!disabled && role === 'restaurant' && staffDoc.disabledByAdmin === true) {
+    return json({ error: 'This staff account was disabled by Super Admin. Contact Admin to re-enable.' }, 403, request, env);
+  }
   const emailKey = await sha256Hex(String(staffDoc.email || '').toLowerCase());
   const cred = await fsGet(env, `staff_credentials/${emailKey}`);
   const nextVersion = Number(cred?.sessionVersion || 1) + 1;
   const nowIso = new Date().toISOString();
+  const staffPatch = { disabled, updatedAt: nowIso };
+  if (role === 'superadmin') staffPatch.disabledByAdmin = disabled;
   const writes = [
-    makePatchWrite(env, `restaurantStaff/${staffUid}`, { disabled, updatedAt: nowIso }),
+    makePatchWrite(env, `restaurantStaff/${staffUid}`, staffPatch),
     makeUpdateWrite(env, `staff_sessions/${staffUid}`, {
       role: staffDoc.role, restaurantId: staffDoc.restaurantId, sessionVersion: nextVersion, disabled
     }),
     makeAuditWrite(env, { actorUid, actorRole: role, action: 'RESTAURANT_STAFF_TOGGLED', targetId: staffUid, details: `disabled=${disabled}` })
   ];
-  if (cred) writes.push(makePatchWrite(env, `staff_credentials/${emailKey}`, { disabled, sessionVersion: nextVersion, updatedAt: nowIso }));
+  if (cred) {
+    const credPatch = { disabled, manuallyDisabled: disabled, sessionVersion: nextVersion, updatedAt: nowIso };
+    if (role === 'superadmin') credPatch.disabledByAdmin = disabled;
+    if (!disabled) credPatch.suspendedByRestaurant = false;
+    writes.push(makePatchWrite(env, `staff_credentials/${emailKey}`, credPatch));
+  }
   await fsBatchWrite(env, writes);
   return json({ ok: true, staffUid, disabled }, 200, request, env);
 }
@@ -1414,22 +1475,49 @@ async function handleAdminResetStaffPassword(request, env) {
   const cred = await fsGet(env, `staff_credentials/${emailKey}`);
   if (!cred) return json({ error: 'Staff account not found.' }, 404, request, env);
 
+  if (disabled === false && cred.restaurantId) {
+    const rest = await fsGet(env, `restaurants/${cred.restaurantId}`);
+    if (rest && (rest.suspended === true || rest.approvalStatus === 'suspended')) {
+      return json({ error: 'Cannot activate staff while restaurant is suspended.' }, 403, request, env);
+    }
+  }
+
+  const nowIso = new Date().toISOString();
   const nextVersion = Number(cred.sessionVersion || 1) + 1;
-  const updated = { ...cred, sessionVersion: nextVersion, updatedAt: new Date().toISOString() };
+  const updated = { ...cred, sessionVersion: nextVersion, updatedAt: nowIso };
   if (newPassword) {
     if (String(newPassword).length < 8) return json({ error: 'New password must be at least 8 characters.' }, 400, request, env);
     updated.passwordHash = await hashPassword(String(newPassword));
   }
-  if (typeof disabled === 'boolean') updated.disabled = disabled;
+  if (typeof disabled === 'boolean') {
+    updated.disabled = disabled;
+    updated.disabledByAdmin = disabled;
+    updated.manuallyDisabled = disabled;
+    if (!disabled) updated.suspendedByRestaurant = false;
+  }
 
-  await fsBatchWrite(env, [
+  const writes = [
     makeUpdateWrite(env, `staff_credentials/${emailKey}`, updated),
     makeUpdateWrite(env, `staff_sessions/${cred.uid}`, {
       role: cred.role, restaurantId: cred.restaurantId || null, riderId: cred.riderId || null,
       sessionVersion: nextVersion, disabled: Boolean(updated.disabled)
     }),
     makeAuditWrite(env, { actorUid: adminUid, actorRole: 'superadmin', action: 'STAFF_CREDENTIALS_UPDATED', targetId: cred.uid, details: `v${nextVersion} disabled=${Boolean(updated.disabled)}` })
-  ]);
+  ];
+
+  // Issue 5 FIX: Sync admin disable/enable state into restaurantStaff/{uid} too so restaurant reactivation never re-enables admin-disabled staff
+  if (typeof disabled === 'boolean' && cred.uid) {
+    const staffDoc = await fsGet(env, `restaurantStaff/${cred.uid}`);
+    if (staffDoc) {
+      writes.push(makePatchWrite(env, `restaurantStaff/${cred.uid}`, {
+        disabled,
+        disabledByAdmin: disabled,
+        updatedAt: nowIso
+      }));
+    }
+  }
+
+  await fsBatchWrite(env, writes);
   return json({ ok: true, sessionVersion: nextVersion, disabled: Boolean(updated.disabled) }, 200, request, env);
 }
 
@@ -1459,8 +1547,8 @@ async function handleAdminCreateRider(request, env) {
     makeUpdateWrite(env, `staff_sessions/${uid}`, { role: 'rider', riderId, sessionVersion: 1, disabled: false }),
     makeUpdateWrite(env, `riderProfiles/${uid}`, {
       riderUid: uid, riderId, name, phone, vehicle, email,
-      city: String(b.city || 'Govindgarh').trim().slice(0, 60),
-      zone: String(b.zone || 'Central Zone').trim().slice(0, 60),
+      city: String(b.city || '').trim().slice(0, 60),
+      zone: String(b.zone || '').trim().slice(0, 60),
       approvalStatus: 'approved', suspended: false, availability: true,
       completedDeliveries: 0, rejectedCount: 0, totalEarningsPaise: 0, incentiveEarnedPaise: 0, codHoldingPaise: 0,
       createdAt: nowIso, updatedAt: nowIso
@@ -2382,6 +2470,77 @@ async function handleCustomerOrdersMy(request, env) {
   return json({ ok: true, orders, riderLocations }, 200, request, env);
 }
 
+async function handleOrderQuote(request, env) {
+  const { uid } = await requireAuth(request, env, ['customer']);
+  const b = await readJsonBody(request);
+  const restaurantId = assertValidDocId(b.restaurantId, 'restaurantId');
+  const items = Array.isArray(b.items) ? b.items : [];
+  if (!items.length) return json({ error: 'Restaurant and items are required.' }, 400, request, env);
+
+  const deliveryAddress = b.deliveryAddress && typeof b.deliveryAddress === 'object' ? b.deliveryAddress : {};
+  const cleanAddress = {
+    label: String(deliveryAddress.label || 'Home').slice(0, 40),
+    line1: String(deliveryAddress.line1 || '').trim().slice(0, 200),
+    landmark: String(deliveryAddress.landmark || '').trim().slice(0, 120),
+    lat: parseOptionalCoord(deliveryAddress.lat, -90, 90),
+    lng: parseOptionalCoord(deliveryAddress.lng, -180, 180)
+  };
+
+  const uniqueItemIds = [...new Set(items.map((line) => assertValidDocId(line?.itemId, 'itemId')))];
+  const cleanCouponCode = b.couponCode ? assertValidDocId(String(b.couponCode).trim().toUpperCase(), 'couponCode') : null;
+
+  const [rest, platformSettings, couponDoc, custProfile, fetchedItems] = await Promise.all([
+    fsGet(env, `restaurants/${restaurantId}`),
+    fsGet(env, 'platformSettings/public'),
+    cleanCouponCode ? fsGet(env, `coupons/${cleanCouponCode}`) : Promise.resolve(null),
+    fsGet(env, `customerProfiles/${uid}`),
+    Promise.all(uniqueItemIds.map(async (itemId) => {
+      const [pubItem, baseItem] = await Promise.all([
+        fsGet(env, `menuItems/${itemId}`),
+        fsGet(env, `restaurantMenuItems/${itemId}`)
+      ]);
+      return [itemId, { pubItem, baseItem }];
+    }))
+  ]);
+
+  if (cleanCouponCode && !couponDoc) {
+    return json({ error: 'Coupon not found or inactive.' }, 400, request, env);
+  }
+
+  const pricing = calculateOrderPricing({
+    rest: rest ? { ...rest, restaurantId } : null,
+    lines: items,
+    itemMap: new Map(fetchedItems),
+    platformSettings,
+    coupon: couponDoc,
+    customerAddress: cleanAddress,
+    customerOrderCount: Number(custProfile?.orderCount || 0),
+    walletBalancePaise: Number(custProfile?.walletBalancePaise || 0),
+    useWallet: Boolean(b.useWallet)
+  });
+
+  return json({
+    ok: true,
+    quote: {
+      restaurantId,
+      subtotalPaise: pricing.subtotalPaise,
+      discountPaise: pricing.discountPaise,
+      appliedCoupon: pricing.appliedCoupon,
+      distanceKm: pricing.distanceKm,
+      baseDeliveryFeePaise: pricing.baseDeliveryFeePaise,
+      distanceSurchargePaise: pricing.distanceSurchargePaise,
+      deliveryFeePaise: pricing.deliveryFeePaise,
+      peakHourChargePaise: pricing.peakHourChargePaise,
+      platformFeePaise: pricing.platformFeePaise,
+      taxBps: pricing.taxBps,
+      taxPaise: pricing.taxPaise,
+      grossTotalPaise: pricing.grossTotalPaise,
+      walletUsedPaise: pricing.walletUsedPaise,
+      totalPaise: pricing.totalPaise
+    }
+  }, 200, request, env);
+}
+
 async function handleOrderCreate(request, env, ctx = null) {
   const { uid, claims } = await requireAuth(request, env, ['customer']);
   const b = await readJsonBody(request);
@@ -2471,6 +2630,37 @@ async function handleOrderCreate(request, env, ctx = null) {
         useWallet: Boolean(b.useWallet)
       });
 
+      // Issue 2: If client supplied a quoted expectedTotalPaise, verify total still matches the quote
+      if (b.expectedTotalPaise !== undefined && b.expectedTotalPaise !== null) {
+        const expectedTotal = Math.round(Number(b.expectedTotalPaise));
+        if (Number.isFinite(expectedTotal) && expectedTotal !== pricing.totalPaise) {
+          await fsRollback(env, transaction);
+          return json({
+            error: `Order total badal gaya hai (₹${(expectedTotal / 100).toFixed(2)} se ₹${(pricing.totalPaise / 100).toFixed(2)}). Kripya naya bill confirm karein.`,
+            code: 'QUOTE_CHANGED',
+            expectedTotalPaise: expectedTotal,
+            currentTotalPaise: pricing.totalPaise,
+            quote: {
+              restaurantId,
+              subtotalPaise: pricing.subtotalPaise,
+              discountPaise: pricing.discountPaise,
+              appliedCoupon: pricing.appliedCoupon,
+              distanceKm: pricing.distanceKm,
+              baseDeliveryFeePaise: pricing.baseDeliveryFeePaise,
+              distanceSurchargePaise: pricing.distanceSurchargePaise,
+              deliveryFeePaise: pricing.deliveryFeePaise,
+              peakHourChargePaise: pricing.peakHourChargePaise,
+              platformFeePaise: pricing.platformFeePaise,
+              taxBps: pricing.taxBps,
+              taxPaise: pricing.taxPaise,
+              grossTotalPaise: pricing.grossTotalPaise,
+              walletUsedPaise: pricing.walletUsedPaise,
+              totalPaise: pricing.totalPaise
+            }
+          }, 409, request, env);
+        }
+      }
+
       const orderId = generateSecureId('ORD').toUpperCase();
       const pickupOtp = generateSecureOtp(4);
       const deliveryOtp = generateSecureOtp(4);
@@ -2496,7 +2686,7 @@ async function handleOrderCreate(request, env, ctx = null) {
           customerPhone: effectiveCustomerPhone,
           itemSnapshots: pricing.custItems,
           subtotalPaise: pricing.subtotalPaise, discountPaise: pricing.discountPaise, couponCode: pricing.appliedCoupon,
-          distanceKm: pricing.distanceKm, deliveryFeePaise: pricing.deliveryFeePaise,
+          distanceKm: pricing.distanceKm, baseDeliveryFeePaise: pricing.baseDeliveryFeePaise, distanceSurchargePaise: pricing.distanceSurchargePaise, deliveryFeePaise: pricing.deliveryFeePaise,
           peakHourChargePaise: pricing.peakHourChargePaise, platformFeePaise: pricing.platformFeePaise,
           taxPaise: pricing.taxPaise, grossTotalPaise: pricing.grossTotalPaise,
           walletUsedPaise: pricing.walletUsedPaise, totalPaise: pricing.totalPaise,
@@ -2524,7 +2714,7 @@ async function handleOrderCreate(request, env, ctx = null) {
           items: pricing.adminItems, baseSubtotalPaise: pricing.baseSubtotalPaise,
           sellingSubtotalPaise: pricing.subtotalPaise, discountPaise: pricing.discountPaise,
           couponCode: pricing.appliedCoupon, distanceKm: pricing.distanceKm,
-          deliveryFeePaise: pricing.deliveryFeePaise, peakHourChargePaise: pricing.peakHourChargePaise,
+          baseDeliveryFeePaise: pricing.baseDeliveryFeePaise, distanceSurchargePaise: pricing.distanceSurchargePaise, deliveryFeePaise: pricing.deliveryFeePaise, peakHourChargePaise: pricing.peakHourChargePaise,
           platformFeePaise: pricing.platformFeePaise, taxPaise: pricing.taxPaise,
           grossTotalPaise: pricing.grossTotalPaise, walletUsedPaise: pricing.walletUsedPaise,
           totalPaise: pricing.totalPaise, marginPaise: pricing.marginPaise,
@@ -2636,7 +2826,7 @@ async function handleOrderCreate(request, env, ctx = null) {
       return json({
         ok: true, orderId,
         subtotalPaise: pricing.subtotalPaise, discountPaise: pricing.discountPaise,
-        deliveryFeePaise: pricing.deliveryFeePaise, peakHourChargePaise: pricing.peakHourChargePaise,
+        distanceKm: pricing.distanceKm, baseDeliveryFeePaise: pricing.baseDeliveryFeePaise, distanceSurchargePaise: pricing.distanceSurchargePaise, deliveryFeePaise: pricing.deliveryFeePaise, peakHourChargePaise: pricing.peakHourChargePaise,
         platformFeePaise: pricing.platformFeePaise, taxPaise: pricing.taxPaise,
         walletUsedPaise: pricing.walletUsedPaise, totalPaise: pricing.totalPaise,
         paymentMethod: pricing.totalPaise === 0 ? 'WALLET' : paymentMethod,
@@ -3790,7 +3980,7 @@ export default {
         if (request.method === 'GET' && url.pathname === '/api/health') {
           return json({
             ok: true,
-            version: '4.1.2',
+            version: '4.1.3',
             razorpayEnabled: isOnlinePaymentEnabled(env),
             fcmEnabled: isFcmVapidConfigured(env)
           }, 200, request, env);
@@ -3805,6 +3995,7 @@ export default {
         if (request.method === 'POST' && url.pathname === '/api/customer/profile') return await handleCustomerProfileSave(request, env);
         if (request.method === 'POST' && url.pathname === '/api/notifications/read') return await handleNotificationsRead(request, env);
         if (request.method === 'GET' && url.pathname === '/api/orders/my') return await handleCustomerOrdersMy(request, env);
+        if (request.method === 'POST' && url.pathname === '/api/orders/quote') return await handleOrderQuote(request, env);
         if (request.method === 'POST' && url.pathname === '/api/orders/create') return await handleOrderCreate(request, env, ctx);
         if (request.method === 'POST' && url.pathname === '/api/orders/cancel') return await handleOrderCancel(request, env, ctx);
         if (request.method === 'POST' && url.pathname === '/api/reviews/create') return await handleCreateReview(request, env);

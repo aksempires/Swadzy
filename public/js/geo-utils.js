@@ -1,11 +1,22 @@
 import { MAPS_CONFIG } from './firebase-config.js';
 
+export const LEGACY_DEFAULT_REWA_COORDS = Object.freeze({ lat: 24.5385, lng: 81.3070 });
+export const GPS_ACCURACY_WARN_METERS = 200;
+
 export function parseOptionalCoord(val, min = -180, max = 180) {
   if (val === null || val === undefined || typeof val === 'boolean') return null;
   if (typeof val === 'string' && val.trim() === '') return null;
   const num = Number(val);
   if (!Number.isFinite(num) || num < min || num > max) return null;
   return num;
+}
+
+export function isDefaultLegacyRewaCoords(lat, lng, locationVerified = false) {
+  if (locationVerified === true) return false;
+  const a = parseOptionalCoord(lat, -90, 90);
+  const o = parseOptionalCoord(lng, -180, 180);
+  if (a === null || o === null) return false;
+  return Math.abs(a - LEGACY_DEFAULT_REWA_COORDS.lat) < 0.0002 && Math.abs(o - LEGACY_DEFAULT_REWA_COORDS.lng) < 0.0002;
 }
 
 export function haversineKm(lat1, lng1, lat2, lng2) {
@@ -47,8 +58,6 @@ export async function computeDistanceAndEta(from, to) {
   return { distanceKm: km, etaMins: mins, isApproximate: true, label: `${km} km (straight-line) • Approx. ${mins} min ETA` };
 }
 
-export const GPS_ACCURACY_WARN_METERS = 200;
-
 export function evaluateGpsAccuracy(accuracyMeters, thresholdMeters = GPS_ACCURACY_WARN_METERS) {
   const acc = Math.max(0, Math.round(Number(accuracyMeters || 0)));
   const isLowAccuracy = acc > thresholdMeters;
@@ -62,7 +71,69 @@ export function evaluateGpsAccuracy(accuracyMeters, thresholdMeters = GPS_ACCURA
   };
 }
 
-export function isLocationStale(ts, limitMs = 90000) { return !ts || (Date.now() - Number(ts) > limitMs); }
+export function isLocationStale(ts, limitMs = 90000, nowMs = Date.now()) {
+  const n = Number(ts);
+  return !Number.isFinite(n) || n <= 0 || (nowMs - n > limitMs);
+}
+
+/**
+ * Issue 1: After pickup (PICKED_UP / OUT_FOR_DELIVERY), live distance & ETA MUST use ONLY
+ * fresh rider phone GPS and customer GPS. Stale or inactive positions are NEVER shown as live.
+ */
+export async function resolveLiveRiderTracking({ order, riderLocation = null, nowMs = Date.now(), staleLimitMs = 90000 } = {}) {
+  const status = String(order?.orderStatus || '');
+  const isPickedUp = status === 'PICKED_UP' || status === 'OUT_FOR_DELIVERY';
+  const isRiderAssigned = status === 'RIDER_ASSIGNED' || isPickedUp;
+  if (!isRiderAssigned) {
+    return { isPickedUp: false, isLive: false, isStale: false, riderPin: null, eta: null, message: '' };
+  }
+
+  const rLat = parseOptionalCoord(riderLocation?.lat, -90, 90);
+  const rLng = parseOptionalCoord(riderLocation?.lng, -180, 180);
+  const hasCoords = Boolean(riderLocation && riderLocation.active === true && rLat !== null && rLng !== null);
+  const stale = !hasCoords || isLocationStale(riderLocation?.timestampMs, staleLimitMs, nowMs);
+
+  if (!hasCoords || stale) {
+    return {
+      isPickedUp,
+      isLive: false,
+      isStale: Boolean(hasCoords && stale),
+      riderPin: null,
+      eta: null,
+      message: isPickedUp
+        ? (hasCoords
+            ? 'Rider ka live GPS signal purana (stale) hai — naye location ka wait ho raha hai.'
+            : 'Rider ka live GPS abhi share nahi ho raha hai.')
+        : ''
+    };
+  }
+
+  const riderPin = {
+    lat: rLat,
+    lng: rLng,
+    label: order?.assignedRiderName ? `${order.assignedRiderName} (Live)` : 'Rider (Live)'
+  };
+
+  if (!isPickedUp) {
+    return { isPickedUp: false, isLive: true, isStale: false, riderPin, eta: null, message: '' };
+  }
+
+  const cLat = parseOptionalCoord(order?.deliveryAddressSnapshot?.lat, -90, 90);
+  const cLng = parseOptionalCoord(order?.deliveryAddressSnapshot?.lng, -180, 180);
+  if (cLat === null || cLng === null) {
+    return {
+      isPickedUp: true,
+      isLive: true,
+      isStale: false,
+      riderPin,
+      eta: null,
+      message: 'Rider live GPS active hai, lekin customer GPS available nahi hai.'
+    };
+  }
+
+  const eta = await computeDistanceAndEta({ lat: rLat, lng: rLng }, { lat: cLat, lng: cLng });
+  return { isPickedUp: true, isLive: true, isStale: false, riderPin, eta, message: '' };
+}
 
 function getPositionOnce(options) {
   return new Promise((resolve, reject) => {
@@ -79,13 +150,6 @@ function getPositionOnce(options) {
   });
 }
 
-/**
- * BUG-02 FIX: Two-stage real mobile GPS capture.
- * Stage 1: High-accuracy GPS satellite fix (8s timeout).
- * Stage 2: On indoor timeout or unavailable satellite (code 2 or 3), automatically fall back
- *          to network/Wi-Fi/cell location (enableHighAccuracy: false, 12s timeout).
- * Never fakes coordinates and never swallows explicit permission denial (code 1).
- */
 export async function requestBrowserGps() {
   if (typeof navigator === 'undefined' || !('geolocation' in navigator)) {
     throw new Error('Is browser me GPS supported nahi hai.');

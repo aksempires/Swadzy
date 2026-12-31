@@ -1,4 +1,4 @@
-const CACHE_NAME = 'swadzy-kitchen-v4.1.2';
+const CACHE_NAME = 'swadzy-kitchen-v4.1.3';
 const PRECACHE_ASSETS = [
   '/offline.html',
   '/kitchen.html',

@@ -4,7 +4,8 @@ import { normalizeCoupon } from './api-service.js';
 import { STATUS_LABELS, statusBadgeClass } from './state-machine.js';
 import { escapeHtml, formatINR, formatTimeAgo, showToast, confirmDialog, exportRowsToCsv, playOrderAlertTone, registerServiceWorker } from './ui-utils.js';
 import { openNotificationsModal, enableFcmPushNotifications, unregisterFcmPushToken, triggerLocalBrowserNotification } from './notifications.js';
-import { sanitizeTelHref } from './map-view.js';
+import { sanitizeTelHref, renderShopLocationPreviewMap } from './map-view.js';
+import { requestBrowserGps, parseOptionalCoord, isDefaultLegacyRewaCoords, evaluateGpsAccuracy } from './geo-utils.js';
 
 registerServiceWorker();
 
@@ -30,6 +31,7 @@ let loginHistory = [];
 let supportTickets = [];
 let activeTab = 'overview';
 let adminRestSearch = '';
+let newRestGpsDraft = null;
 let adminOrderSearch = '';
 let unsubs = [];
 let renderQueued = false;
@@ -84,6 +86,101 @@ function safeAdminPreviewUrl(url) {
   if (/^https?:\/\//i.test(raw)) return raw;
   if (/^\/assets\/[A-Za-z0-9_./-]+$/.test(raw) && !raw.includes('..') && !raw.startsWith('//')) return raw;
   return '';
+}
+
+
+function openRestaurantLocationModal(rest) {
+  const curLat = parseOptionalCoord(rest.lat, -90, 90);
+  const curLng = parseOptionalCoord(rest.lng, -180, 180);
+  const hasSaved = curLat !== null && curLng !== null;
+  const isLegacyRewa = isDefaultLegacyRewaCoords(curLat, curLng, rest.locationVerified === true);
+  let captured = null;
+
+  const b = document.createElement('div');
+  b.className = 'modal-backdrop';
+  const mapId = `adm-loc-map-${rest.restaurantId}`;
+  b.innerHTML = `
+    <div class="modal-dialog" role="dialog" aria-modal="true" style="max-width:560px">
+      <div class="modal-header">
+        <h3>Shop GPS Location — ${escapeHtml(rest.name)}</h3>
+        <button class="modal-close" data-c aria-label="Close">&times;</button>
+      </div>
+      <div id="adm-loc-status" style="margin-bottom:10px;font-size:0.86rem">
+        ${!hasSaved
+          ? '<span class="badge badge-danger">Location not set (null)</span>'
+          : (isLegacyRewa
+              ? `<span class="badge badge-danger">Legacy Default Rewa GPS (${curLat.toFixed(4)}, ${curLng.toFixed(4)}) — Update zaroori hai!</span>`
+              : `<span class="badge badge-success">Current: ${curLat.toFixed(5)}, ${curLng.toFixed(5)}</span>`)}
+      </div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:10px">
+        <button type="button" class="btn btn-secondary btn-sm" id="btn-adm-cap-shop-gps">Use this phone's GPS as shop location</button>
+        <span id="adm-loc-acc" style="font-size:0.8rem;color:var(--text-secondary)"></span>
+      </div>
+      <div id="adm-loc-warn" style="display:none;font-size:0.8rem;color:var(--warning);font-weight:600;margin-bottom:8px"></div>
+      <div class="tracking-map-box" id="${escapeHtml(mapId)}" style="height:220px"><div class="map-fallback-note">${hasSaved ? 'Loading map preview...' : 'Tap button above to capture phone GPS.'}</div></div>
+      <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:12px">
+        <button type="button" class="btn btn-outline btn-sm" data-c>Cancel</button>
+        <button type="button" class="btn btn-primary btn-sm" id="btn-adm-save-shop-gps" disabled>Confirm &amp; Save Shop Location</button>
+      </div>
+    </div>`;
+
+  b.addEventListener('click', (e) => { if (e.target === b || e.target.hasAttribute('data-c')) b.remove(); });
+  document.body.appendChild(b);
+
+  if (hasSaved) {
+    renderShopLocationPreviewMap(mapId, { lat: curLat, lng: curLng, name: rest.name, accuracyMeters: rest.locationAccuracyMeters ?? null });
+  }
+
+  b.querySelector('#btn-adm-cap-shop-gps').addEventListener('click', async (e) => {
+    const btn = e.currentTarget;
+    const orig = btn.textContent;
+    btn.disabled = true; btn.textContent = 'Locating Phone GPS...';
+    try {
+      const pos = await requestBrowserGps();
+      const acc = evaluateGpsAccuracy(pos.accuracyMeters);
+      captured = { lat: pos.lat, lng: pos.lng, accuracyMeters: acc.accuracyMeters };
+      b.querySelector('#adm-loc-acc').textContent = `Captured: ${pos.lat.toFixed(5)}, ${pos.lng.toFixed(5)} (±${acc.accuracyMeters}m)`;
+      const warnEl = b.querySelector('#adm-loc-warn');
+      if (acc.isLowAccuracy) {
+        warnEl.style.display = 'block';
+        warnEl.textContent = acc.warningMessage;
+      } else {
+        warnEl.style.display = 'none';
+      }
+      b.querySelector('#btn-adm-save-shop-gps').disabled = false;
+      renderShopLocationPreviewMap(mapId, { lat: pos.lat, lng: pos.lng, name: `${rest.name} (New GPS)`, accuracyMeters: acc.accuracyMeters });
+    } catch (err) {
+      showToast(err.message, 'error');
+    } finally {
+      btn.disabled = false; btn.textContent = orig;
+    }
+  });
+
+  b.querySelector('#btn-adm-save-shop-gps').addEventListener('click', async (e) => {
+    if (!captured) return;
+    const ok = await confirmDialog(
+      'Confirm Shop Location?',
+      `Save ${captured.lat.toFixed(5)}, ${captured.lng.toFixed(5)} (±${captured.accuracyMeters}m) for ${rest.name}?`,
+      'Confirm & Save'
+    );
+    if (!ok) return;
+    const btn = e.currentTarget;
+    btn.disabled = true; btn.textContent = 'Saving...';
+    try {
+      await workerApi('/api/admin/restaurant/update', {
+        restaurantId: rest.restaurantId,
+        lat: captured.lat,
+        lng: captured.lng,
+        locationAccuracyMeters: captured.accuracyMeters
+      });
+      b.remove();
+      showToast(`Shop GPS saved for ${rest.name}!`, 'success');
+      scheduleRender(true);
+    } catch (err) {
+      showToast(err.message, 'error');
+      btn.disabled = false; btn.textContent = 'Confirm & Save Shop Location';
+    }
+  });
 }
 
 function openRestaurantBrandingModal(rest) {
@@ -285,8 +382,18 @@ function render(mismatchInfo = null) {
       finally { btn.disabled = false; btn.textContent = `Sync Missing Rider Jobs (${readyCount})`; }
     });
   } else if (activeTab === 'restaurants') {
+    const legacyRewaRests = restaurants.filter((r) => isDefaultLegacyRewaCoords(r.lat, r.lng, r.locationVerified === true));
+    const missingLocRests = restaurants.filter((r) => parseOptionalCoord(r.lat, -90, 90) === null || parseOptionalCoord(r.lng, -180, 180) === null);
+    const locWarnBanner = (legacyRewaRests.length || missingLocRests.length) ? `
+      <div class="card" style="background:var(--danger-bg);border:2px solid var(--danger);margin-bottom:14px">
+        <strong style="color:var(--danger)">&#9888; Shop GPS Location Warning</strong>
+        ${legacyRewaRests.length ? `<div style="font-size:0.86rem;margin-top:4px"><strong>${legacyRewaRests.length}</strong> restaurant(s) abhi bhi purane default Rewa coordinate (24.5385, 81.3070) par hain (${escapeHtml(legacyRewaRests.map((r) => r.name).join(', '))}). Isse galat 17 km distance surcharge lag sakta hai — har row par <strong>Shop Location</strong> dabakar asli shop GPS set karein.</div>` : ''}
+        ${missingLocRests.length ? `<div style="font-size:0.84rem;margin-top:4px"><strong>${missingLocRests.length}</strong> restaurant(s) ka shop GPS abhi set nahi hai (${escapeHtml(missingLocRests.map((r) => r.name).join(', '))}).</div>` : ''}
+      </div>` : '';
+
     root.innerHTML = `
       ${errBanner}
+      ${locWarnBanner}
       <h2 style="margin-top:0">Restaurants &amp; Partner Controls (${restaurants.length})</h2>
       <form class="card" id="adm-rest-form" style="margin-bottom:16px">
         <h3 style="margin-top:0">Onboard New Restaurant</h3>
@@ -301,14 +408,24 @@ function render(mismatchInfo = null) {
           <div class="form-group"><label>Phone</label><input class="input" name="phone" /></div>
         </div>
         <div class="grid-4">
-          <div class="form-group"><label>City</label><input class="input" name="city" value="Govindgarh" /></div>
+          <div class="form-group"><label>City</label><input class="input" name="city" placeholder="City name" /></div>
           <div class="form-group"><label>Commission (%)</label><input class="input" name="commissionPct" type="number" step="0.5" value="15" /></div>
           <div class="form-group"><label>Markup (%)</label><input class="input" name="markupPct" type="number" step="0.5" value="10" /></div>
-          <div class="form-group"><label>Radius (km)</label><input class="input" name="deliveryRadiusKm" type="number" value="10" /></div>
+          <div class="form-group"><label>Radius (km, 0 = no limit)</label><input class="input" name="deliveryRadiusKm" type="number" min="0" max="50" value="0" /></div>
         </div>
         <div class="grid-2">
           <div class="form-group"><label>Banner Image URL (optional)</label><input class="input" name="bannerUrl" placeholder="https://... or /assets/..." /></div>
           <div class="form-group"><label>Logo Image URL (optional)</label><input class="input" name="logoUrl" placeholder="https://... or /assets/..." /></div>
+        </div>
+        <div class="form-group" style="background:var(--bg-subtle);padding:10px 12px;border-radius:10px">
+          <label style="margin-bottom:6px">Shop GPS Location (Optional — Never Defaults to Rewa)</label>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-adm-new-shop-gps">Use this phone's GPS as shop location</button>
+            <span id="adm-new-gps-status" style="font-size:0.8rem;color:var(--text-secondary)">${newRestGpsDraft ? `Captured: ${newRestGpsDraft.lat.toFixed(5)}, ${newRestGpsDraft.lng.toFixed(5)} (±${newRestGpsDraft.accuracyMeters}m)` : 'Not captured yet'}</span>
+            ${newRestGpsDraft ? '<button type="button" class="btn btn-outline btn-sm" id="btn-adm-clear-new-gps">Clear</button>' : ''}
+          </div>
+          <div class="tracking-map-box" id="adm-new-shop-map" style="height:170px;display:${newRestGpsDraft ? 'block' : 'none'}"><div class="map-fallback-note">Loading map preview...</div></div>
+          ${newRestGpsDraft ? '<label style="display:flex;align-items:center;gap:6px;margin-top:6px;font-size:0.84rem;cursor:pointer"><input type="checkbox" id="chk-confirm-new-shop-gps" checked /> Confirm this map pin as the shop location</label>' : ''}
         </div>
         <button class="btn btn-primary" type="submit" id="btn-add-r">+ Create Restaurant &amp; Login</button>
       </form>
@@ -323,23 +440,51 @@ function render(mismatchInfo = null) {
       </div>
       <div style="margin-bottom:10px"><input class="input" id="adm-rest-search" type="search" placeholder="Search restaurants by name, email, or city..." value="${escapeHtml(adminRestSearch)}" /></div>
       <div class="table-wrap card"><table class="data-table"><thead><tr><th>Restaurant</th><th>Comm / Markup</th><th>Approval</th><th>Status</th><th>Actions</th></tr></thead><tbody>
-        ${restaurants.filter((r) => !adminRestSearch.trim() || `${r.name} ${r.loginEmail || ''} ${r.city || ''}`.toLowerCase().includes(adminRestSearch.trim().toLowerCase())).map((r) => `<tr>
-          <td><strong>${escapeHtml(r.name)}</strong> ${r.featured ? '<span class="badge badge-warning">Featured</span>' : ''}<br/><span style="font-size:0.78rem;color:var(--text-secondary)">${escapeHtml(r.loginEmail || '-')} • ${escapeHtml(r.city || '')}</span></td>
+        ${restaurants.filter((r) => !adminRestSearch.trim() || `${r.name} ${r.loginEmail || ''} ${r.city || ''}`.toLowerCase().includes(adminRestSearch.trim().toLowerCase())).map((r) => {
+          const rLat = parseOptionalCoord(r.lat, -90, 90);
+          const rLng = parseOptionalCoord(r.lng, -180, 180);
+          const rDefaultRewa = isDefaultLegacyRewaCoords(rLat, rLng, r.locationVerified === true);
+          const rNoLoc = rLat === null || rLng === null;
+          return `<tr>
+          <td><strong>${escapeHtml(r.name)}</strong> ${r.featured ? '<span class="badge badge-warning">Featured</span>' : ''} ${rDefaultRewa ? '<span class="badge badge-danger">Default Rewa GPS!</span>' : (rNoLoc ? '<span class="badge badge-warning">No Shop GPS</span>' : '')}<br/><span style="font-size:0.78rem;color:var(--text-secondary)">${escapeHtml(r.loginEmail || '-')} • ${escapeHtml(r.city || '-')} • Radius: ${Number(r.deliveryRadiusKm) > 0 ? `${r.deliveryRadiusKm} km` : 'No limit'}</span></td>
           <td>${((r.commissionBps ?? 1500) / 100).toFixed(1)}% / ${r.markupEnabled ? `${((r.markupBps ?? 1000) / 100).toFixed(1)}%` : '0%'}</td>
           <td><span class="badge ${r.suspended ? 'badge-danger' : 'badge-success'}">${r.suspended ? 'Suspended' : escapeHtml(r.approvalStatus || 'approved')}</span></td>
           <td><span class="badge ${r.isOpen ? 'badge-success' : 'badge-danger'}">${r.isOpen ? 'Open' : 'Closed'}</span></td>
           <td style="display:flex;gap:6px;flex-wrap:wrap">
+            <button class="btn btn-sm ${(rDefaultRewa || rNoLoc) ? 'btn-danger' : 'btn-outline'}" data-rloc="${escapeHtml(r.restaurantId)}">Shop Location</button>
             <button class="btn btn-sm btn-secondary" data-rbrand="${escapeHtml(r.restaurantId)}">Banner/Logo</button>
             <button class="btn btn-sm btn-outline" data-rtog="${escapeHtml(r.restaurantId)}" data-open="${r.isOpen ? '0' : '1'}">${r.isOpen ? 'Close' : 'Open'}</button>
             <button class="btn btn-sm btn-secondary" data-rmark="${escapeHtml(r.restaurantId)}" data-mk="${r.markupEnabled ? '0' : '1'}">${r.markupEnabled ? '0% Mk' : '10% Mk'}</button>
             <button class="btn btn-sm btn-outline" data-rfeat="${escapeHtml(r.restaurantId)}" data-f="${r.featured ? '0' : '1'}">${r.featured ? 'Unfeature' : 'Feature'}</button>
             <button class="btn btn-sm ${r.suspended ? 'btn-success' : 'btn-danger'}" data-rsus="${escapeHtml(r.restaurantId)}" data-s="${r.suspended ? '0' : '1'}">${r.suspended ? 'Reactivate' : 'Suspend'}</button>
           </td>
-        </tr>`).join('')}
+        </tr>`;
+        }).join('')}
       </tbody></table></div>`;
 
+    if (newRestGpsDraft) {
+      renderShopLocationPreviewMap('adm-new-shop-map', {
+        lat: newRestGpsDraft.lat, lng: newRestGpsDraft.lng, name: 'New Shop Pin', accuracyMeters: newRestGpsDraft.accuracyMeters
+      });
+    }
+    root.querySelector('#btn-adm-new-shop-gps')?.addEventListener('click', async (e) => {
+      const btn = e.currentTarget; const orig = btn.textContent;
+      btn.disabled = true; btn.textContent = 'Locating Phone GPS...';
+      try {
+        const pos = await requestBrowserGps();
+        const acc = evaluateGpsAccuracy(pos.accuracyMeters);
+        newRestGpsDraft = { lat: pos.lat, lng: pos.lng, accuracyMeters: acc.accuracyMeters };
+        showToast(acc.isLowAccuracy ? acc.warningMessage : `Shop GPS captured (±${acc.accuracyMeters}m)`, acc.isLowAccuracy ? 'error' : 'success');
+        render();
+      } catch (err) {
+        showToast(err.message, 'error');
+        btn.disabled = false; btn.textContent = orig;
+      }
+    });
+    root.querySelector('#btn-adm-clear-new-gps')?.addEventListener('click', () => { newRestGpsDraft = null; render(); });
     root.querySelector('#adm-rest-form').addEventListener('submit', async (e) => {
       e.preventDefault(); const f = e.target; const btn = root.querySelector('#btn-add-r');
+      const useCapturedGps = Boolean(newRestGpsDraft && root.querySelector('#chk-confirm-new-shop-gps')?.checked);
       btn.disabled = true; btn.textContent = 'Creating...';
       try {
         await workerApi('/api/admin/restaurants', {
@@ -347,10 +492,14 @@ function render(mismatchInfo = null) {
           cuisines: f.cuisines.value, phone: f.phone.value, city: f.city.value,
           commissionBps: Math.round(Number(f.commissionPct.value || 15) * 100),
           markupBps: Math.round(Number(f.markupPct.value || 10) * 100),
-          deliveryRadiusKm: Number(f.deliveryRadiusKm.value || 10),
+          deliveryRadiusKm: Math.max(0, Number(f.deliveryRadiusKm.value || 0)),
+          lat: useCapturedGps ? newRestGpsDraft.lat : null,
+          lng: useCapturedGps ? newRestGpsDraft.lng : null,
+          locationAccuracyMeters: useCapturedGps ? newRestGpsDraft.accuracyMeters : null,
           bannerUrl: f.bannerUrl.value.trim(),
           logoUrl: f.logoUrl.value.trim()
         });
+        newRestGpsDraft = null;
         f.reset(); showToast('Restaurant created!', 'success');
       } catch (err) { showToast(err.message, 'error'); }
       finally { btn.disabled = false; btn.textContent = '+ Create Restaurant & Login'; }
@@ -364,6 +513,10 @@ function render(mismatchInfo = null) {
       } catch (err) { showToast(err.message, 'error'); }
     });
     root.querySelector('#adm-rest-search')?.addEventListener('input', (e) => { adminRestSearch = e.target.value; render(); const el = root.querySelector('#adm-rest-search'); if (el) { el.focus(); el.setSelectionRange(el.value.length, el.value.length); } });
+    root.querySelectorAll('[data-rloc]').forEach((b) => b.addEventListener('click', () => {
+      const r = restaurants.find((x) => x.restaurantId === b.dataset.rloc);
+      if (r) openRestaurantLocationModal(r);
+    }));
     root.querySelectorAll('[data-rbrand]').forEach((b) => b.addEventListener('click', () => {
       const r = restaurants.find((x) => x.restaurantId === b.dataset.rbrand);
       if (r) openRestaurantBrandingModal(r);

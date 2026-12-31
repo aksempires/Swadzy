@@ -2,7 +2,8 @@ import { SwadzyAPI, calculateCouponDiscountPaise, shouldPollMyOrders } from './a
 import { workerApi } from './staff-auth.js';
 import { renderEnvBanner, openAuthModal, getCurrentDemoUser, subscribeAuthState, signOutUser } from './auth-ui.js';
 import { ORDER_STEPS, STATUS_LABELS, statusBadgeClass } from './state-machine.js';
-import { computeDistanceAndEta, requestBrowserGps, isLocationStale, haversineKm, parseOptionalCoord, evaluateGpsAccuracy, GPS_ACCURACY_WARN_METERS } from './geo-utils.js';
+import { computeDistanceAndEta, requestBrowserGps, isLocationStale, haversineKm, parseOptionalCoord, evaluateGpsAccuracy, GPS_ACCURACY_WARN_METERS, resolveLiveRiderTracking } from './geo-utils.js';
+import { createPlaceOrderGuard, createCheckoutFormStore, PLACE_ORDER_PROGRESS_MS } from './checkout-state.js';
 import { escapeHtml, formatINR, formatTimeAgo, showToast, confirmDialog, registerServiceWorker } from './ui-utils.js';
 import { openNotificationsModal, triggerLocalBrowserNotification, enableFcmPushNotifications, unregisterFcmPushToken } from './notifications.js';
 import { resolveVariantFinalPricePaise, computeCustomerUnitPricePaise, getDishPriceRangePaise } from './pricing-utils.js';
@@ -60,7 +61,22 @@ let deliveryAddress = localAddresses[0]
   ? { ...localAddresses[0], accuracyMeters: null, locationConsent: false }
   : { id: '', label: 'Home', line1: '', landmark: '', city: '', lat: null, lng: null, accuracyMeters: null, locationConsent: false };
 let localFavorites = loadJsonLS(FAV_STORAGE_KEY, []);
-let checkoutIdempotencyKey = null;
+const placeOrderGuard = createPlaceOrderGuard();
+const checkoutFormStore = createCheckoutFormStore({
+  line1: deliveryAddress.line1 || '',
+  landmark: deliveryAddress.landmark || '',
+  phone: deliveryAddress.phone || '',
+  instructions: '',
+  couponInput: '',
+  paymentMethod: 'COD'
+});
+let placeOrderSlowTimer = null;
+let checkoutQuote = null;
+let checkoutQuoteKey = '';
+let checkoutQuoteLoading = false;
+let checkoutQuoteError = '';
+let checkoutQuoteSeq = 0;
+
 let ordersRenderSeq = 0;
 let pendingBackgroundRender = false;
 let lastNotifIdSeen = null;
@@ -72,10 +88,13 @@ let ordersRefreshing = false;
 
 function persistActiveGpsDraft() {
   try {
+    const fDraft = checkoutFormStore.getAll();
     sessionStorage.setItem('swadzy_gps_draft_v1', JSON.stringify({
-      line1: deliveryAddress.line1 || '',
-      landmark: deliveryAddress.landmark || '',
-      phone: deliveryAddress.phone || '',
+      line1: deliveryAddress.line1 || fDraft.line1 || '',
+      landmark: deliveryAddress.landmark || fDraft.landmark || '',
+      phone: deliveryAddress.phone || fDraft.phone || '',
+      instructions: fDraft.instructions || '',
+      couponInput: fDraft.couponInput || '',
       lat: parseOptionalCoord(deliveryAddress.lat, -90, 90),
       lng: parseOptionalCoord(deliveryAddress.lng, -180, 180),
       accuracyMeters: Number.isFinite(Number(deliveryAddress.accuracyMeters)) ? Number(deliveryAddress.accuracyMeters) : null,
@@ -85,26 +104,108 @@ function persistActiveGpsDraft() {
   } catch (_) {}
 }
 
-// Restore captured GPS draft across reloads in same session
+// Restore captured GPS & typed checkout draft across reloads in same session
 (function restoreGpsDraft() {
   try {
     const raw = sessionStorage.getItem('swadzy_gps_draft_v1');
     if (!raw) return;
     const d = JSON.parse(raw);
-    const lat = parseOptionalCoord(d?.lat, -90, 90);
-    const lng = parseOptionalCoord(d?.lng, -180, 180);
-    if (lat !== null && lng !== null) {
+    if (d && typeof d === 'object') {
       if (!deliveryAddress.line1 && d.line1) deliveryAddress.line1 = d.line1;
       if (!deliveryAddress.landmark && d.landmark) deliveryAddress.landmark = d.landmark;
       if (!deliveryAddress.phone && d.phone) deliveryAddress.phone = d.phone;
-      deliveryAddress.lat = lat;
-      deliveryAddress.lng = lng;
-      deliveryAddress.accuracyMeters = Number.isFinite(Number(d.accuracyMeters)) ? Number(d.accuracyMeters) : null;
-      deliveryAddress.locationConsent = true;
-      gpsAnchorLine1 = d.gpsAnchorLine1 ?? null;
+      checkoutFormStore.patch({
+        line1: deliveryAddress.line1 || d.line1 || '',
+        landmark: deliveryAddress.landmark || d.landmark || '',
+        phone: deliveryAddress.phone || d.phone || '',
+        instructions: d.instructions || '',
+        couponInput: d.couponInput || ''
+      });
+      const lat = parseOptionalCoord(d.lat, -90, 90);
+      const lng = parseOptionalCoord(d.lng, -180, 180);
+      if (lat !== null && lng !== null) {
+        deliveryAddress.lat = lat;
+        deliveryAddress.lng = lng;
+        deliveryAddress.accuracyMeters = Number.isFinite(Number(d.accuracyMeters)) ? Number(d.accuracyMeters) : null;
+        deliveryAddress.locationConsent = true;
+        gpsAnchorLine1 = d.gpsAnchorLine1 ?? null;
+      }
     }
   } catch (_) {}
 })();
+
+function buildCurrentQuoteKey() {
+  if (!cart.length) return '';
+  return JSON.stringify({
+    r: cart[0].restaurantId,
+    items: cart.map((c) => `${c.itemId}|${c.variantName || ''}|${(c.addOnNames || []).join(',')}|${c.quantity}`),
+    cpn: appliedCoupon?.code || '',
+    w: Boolean(useWallet),
+    lat: parseOptionalCoord(deliveryAddress.lat, -90, 90),
+    lng: parseOptionalCoord(deliveryAddress.lng, -180, 180),
+    uid: currentUser?.uid || ''
+  });
+}
+
+async function fetchCheckoutQuote(force = false) {
+  if (!SwadzyAPI.isLive || !cart.length || !currentUser || currentUser.isGuest || !currentUser.uid) {
+    checkoutQuote = null;
+    checkoutQuoteKey = '';
+    checkoutQuoteError = '';
+    checkoutQuoteLoading = false;
+    return null;
+  }
+  const key = buildCurrentQuoteKey();
+  if (!force && key === checkoutQuoteKey && (checkoutQuote || checkoutQuoteLoading)) {
+    return checkoutQuote;
+  }
+  const seq = ++checkoutQuoteSeq;
+  checkoutQuoteKey = key;
+  checkoutQuoteLoading = true;
+  checkoutQuoteError = '';
+  try {
+    const res = await workerApi('/api/orders/quote', {
+      restaurantId: cart[0].restaurantId,
+      items: cart.map((c) => ({ itemId: c.itemId, quantity: c.quantity, variantName: c.variantName, addOnNames: c.addOnNames })),
+      deliveryAddress: {
+        line1: deliveryAddress.line1 || '',
+        landmark: deliveryAddress.landmark || '',
+        lat: parseOptionalCoord(deliveryAddress.lat, -90, 90),
+        lng: parseOptionalCoord(deliveryAddress.lng, -180, 180)
+      },
+      couponCode: appliedCoupon?.code || null,
+      useWallet
+    });
+    if (seq !== checkoutQuoteSeq) return checkoutQuote;
+    checkoutQuote = res.quote || null;
+    checkoutQuoteError = '';
+    checkoutQuoteLoading = false;
+    if (activeTab === 'cart') updateCheckoutBillSummaryDom();
+    return checkoutQuote;
+  } catch (err) {
+    if (seq !== checkoutQuoteSeq) return null;
+    checkoutQuote = null;
+    checkoutQuoteError = err.message || 'Could not compute server quote.';
+    checkoutQuoteLoading = false;
+    if (activeTab === 'cart') updateCheckoutBillSummaryDom();
+    return null;
+  }
+}
+
+function scheduleSlowProgressRefresh() {
+  if (placeOrderSlowTimer) { clearTimeout(placeOrderSlowTimer); placeOrderSlowTimer = null; }
+  if (!placeOrderGuard.isLocked()) return;
+  const remaining = Math.max(0, PLACE_ORDER_PROGRESS_MS - placeOrderGuard.getElapsedMs());
+  if (remaining > 0) {
+    placeOrderSlowTimer = setTimeout(() => {
+      placeOrderSlowTimer = null;
+      if (placeOrderGuard.isLocked() && activeTab === 'cart') {
+        const fill = document.getElementById('place-order-progress-fill');
+        if (fill) fill.classList.add('is-slow');
+      }
+    }, remaining + 50);
+  }
+}
 
 async function syncOrdersLiveFromServer(silent = true) {
   if (!SwadzyAPI.isLive || !currentUser || currentUser.isGuest || !currentUser.uid || ordersRefreshing) return;
@@ -223,15 +324,12 @@ function syncStaffPortalVisibility() {
 }
 syncStaffPortalVisibility();
 
-function resetCheckoutIdempotencyKey() { checkoutIdempotencyKey = null; }
+function resetCheckoutIdempotencyKey() {
+  placeOrderGuard.resetIdempotencyKey();
+  checkoutQuoteKey = '';
+}
 function getCheckoutIdempotencyKey() {
-  if (!checkoutIdempotencyKey) {
-    const rand = typeof crypto !== 'undefined' && crypto.getRandomValues
-      ? Array.from(crypto.getRandomValues(new Uint8Array(6))).map((b) => b.toString(16).padStart(2, '0')).join('')
-      : Math.random().toString(36).slice(2, 10);
-    checkoutIdempotencyKey = `idem_${Date.now().toString(36)}_${rand}`;
-  }
-  return checkoutIdempotencyKey;
+  return placeOrderGuard.getIdempotencyKey();
 }
 
 function safeImageUrl(url) {
@@ -1011,7 +1109,7 @@ function renderRestaurantMenu(root) {
           <div>
             <h2 style="margin:0 0 4px">${escapeHtml(rest.name)}</h2>
             <div style="color:var(--text-secondary);font-size:0.9rem">${escapeHtml((rest.cuisines || []).join(' • '))} • ${escapeHtml(rest.address)}${rest.phone ? ` • 📞 ${escapeHtml(rest.phone)}` : ''}</div>
-            <div style="font-size:0.84rem;margin-top:6px">Min Order: <strong>${formatINR(rest.minimumOrderPaise)}</strong> • Delivery: <strong>${formatINR(rest.deliveryFeePaise)}</strong> • Radius: ${escapeHtml(rest.deliveryRadiusKm || 10)} km • Hours: ${escapeHtml(rest.openingHours)}</div>
+            <div style="font-size:0.84rem;margin-top:6px">Min Order: <strong>${formatINR(rest.minimumOrderPaise)}</strong> • Delivery: <strong>${formatINR(rest.deliveryFeePaise)}</strong> • ${Number(rest.deliveryRadiusKm) > 0 ? `Radius: ${escapeHtml(rest.deliveryRadiusKm)} km` : 'Radius: No limit'} • Hours: ${escapeHtml(rest.openingHours)}</div>
           </div>
         </div>
         <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
@@ -1069,6 +1167,60 @@ function renderRestaurantMenu(root) {
     if (targetCard) {
       setTimeout(() => targetCard.scrollIntoView({ behavior: 'smooth', block: 'center' }), 80);
     }
+  }
+}
+
+function renderCheckoutBillInnerHtml({ totalItemCount, subtotal, discount, deliveryFee, platformFee, taxBps, tax, walletApplied, total }) {
+  const q = checkoutQuote;
+  const effSub = q ? q.subtotalPaise : subtotal;
+  const effDisc = q ? q.discountPaise : discount;
+  const effBaseDel = q ? (q.baseDeliveryFeePaise ?? (q.deliveryFeePaise - (q.distanceSurchargePaise || 0))) : deliveryFee;
+  const effDistSur = q ? Number(q.distanceSurchargePaise || 0) : 0;
+  const effDistKm = q && q.distanceKm !== null && q.distanceKm !== undefined ? q.distanceKm : null;
+  const effPeak = q ? Number(q.peakHourChargePaise || 0) : 0;
+  const effPlat = q ? q.platformFeePaise : platformFee;
+  const effTaxBps = q ? q.taxBps : taxBps;
+  const effTax = q ? q.taxPaise : tax;
+  const effWallet = q ? q.walletUsedPaise : walletApplied;
+  const effTotal = q ? q.totalPaise : total;
+  const cpnLabel = q?.appliedCoupon || appliedCoupon?.code || '';
+
+  return `
+    ${checkoutQuoteError ? `<div class="badge badge-danger" style="padding:8px 10px;white-space:normal">${escapeHtml(checkoutQuoteError)}</div>` : ''}
+    <div style="display:flex;justify-content:space-between"><span>Item Subtotal (${totalItemCount} item${totalItemCount > 1 ? 's' : ''})</span><span>${formatINR(effSub)}</span></div>
+    ${effDisc > 0 ? `<div style="display:flex;justify-content:space-between;color:var(--success)"><span>Coupon (${escapeHtml(cpnLabel)})</span><span>-${formatINR(effDisc)}</span></div>` : ''}
+    <div style="display:flex;justify-content:space-between"><span>Base Delivery Fee${effDistKm !== null ? ` (${effDistKm} km)` : ''}</span><span>${formatINR(effBaseDel)}</span></div>
+    ${effDistSur > 0 ? `<div style="display:flex;justify-content:space-between"><span>Distance Surcharge (${effDistKm !== null ? `${effDistKm} km` : 'extra km'})</span><span>+${formatINR(effDistSur)}</span></div>` : ''}
+    ${effPeak > 0 ? `<div style="display:flex;justify-content:space-between"><span>Peak-Hour Charge</span><span>+${formatINR(effPeak)}</span></div>` : ''}
+    <div style="display:flex;justify-content:space-between"><span>Platform Fee</span><span>${formatINR(effPlat)}</span></div>
+    <div style="display:flex;justify-content:space-between"><span>GST &amp; Taxes (${(effTaxBps / 100).toFixed(1)}%)</span><span>${formatINR(effTax)}</span></div>
+    ${effWallet > 0 ? `<div style="display:flex;justify-content:space-between;color:var(--success)"><span>Swadzy Wallet</span><span>-${formatINR(effWallet)}</span></div>` : ''}
+    <div style="display:flex;justify-content:space-between;font-size:1.1rem;font-weight:800;border-top:1px solid var(--border-color);padding-top:8px"><span>To Pay</span><span>${formatINR(effTotal)}</span></div>
+    <span style="font-size:0.75rem;color:var(--text-secondary)">${checkoutQuoteLoading ? 'Server se exact bill quote calculate ho raha hai...' : (q ? 'Verified server quote (har charge shamil hai).' : 'Sign in aur GPS capture karne par exact server quote dikhega.')}</span>`;
+}
+
+function updateCheckoutBillSummaryDom() {
+  const el = document.getElementById('checkout-bill-summary');
+  if (!el || !cart.length) return;
+  const rest = (appState?.restaurants || []).find((r) => r.restaurantId === cart[0].restaurantId) || {};
+  const totalItemCount = cart.reduce((s, c) => s + Number(c.quantity || 0), 0);
+  const subtotal = cart.reduce((s, c) => s + c.unitPricePaise * c.quantity, 0);
+  const discount = appliedCoupon ? calculateCouponDiscountPaise(appliedCoupon, subtotal) : 0;
+  const deliveryFee = Number(rest.deliveryFeePaise ?? appState?.platformSettings?.baseDeliveryFeePaise ?? 2500);
+  const platformFee = Number(appState?.platformSettings?.platformFeePaise ?? 500);
+  const taxBps = Number(appState?.platformSettings?.taxBps ?? 500);
+  const tax = Math.round((Math.max(0, subtotal - discount) * taxBps) / 10000);
+  const grossTotal = Math.max(0, subtotal - discount) + deliveryFee + platformFee + tax;
+  const walletBal = Number(appState?.customerProfile?.walletBalancePaise || 0);
+  const walletApplied = useWallet && walletBal > 0 ? Math.min(walletBal, grossTotal) : 0;
+  const total = Math.max(0, grossTotal - walletApplied);
+  el.innerHTML = renderCheckoutBillInnerHtml({ totalItemCount, subtotal, discount, deliveryFee, platformFee, taxBps, tax, walletApplied, total });
+
+  const btn = document.getElementById('btn-place-order');
+  if (btn && !placeOrderGuard.isLocked()) {
+    const restAvailable = Boolean(rest && rest.isOpen && rest.approvalStatus === 'approved' && rest.suspended !== true);
+    const effTotal = checkoutQuote ? checkoutQuote.totalPaise : total;
+    btn.textContent = !restAvailable ? 'Restaurant Currently Closed' : `Place Order • ${formatINR(effTotal)}`;
   }
 }
 
@@ -1142,7 +1294,7 @@ function renderCart(root) {
           </div>`).join('')}
 
         <div style="display:flex;gap:8px;margin-top:14px">
-          <input class="input" id="coupon-input" placeholder="Coupon code (e.g. SWADZY20)" value="${escapeHtml(appliedCoupon?.code || '')}" />
+          <input class="input" id="coupon-input" placeholder="Coupon code (e.g. SWADZY20)" value="${escapeHtml(checkoutFormStore.getAll().couponInput || appliedCoupon?.code || '')}" />
           <button type="button" class="btn btn-secondary" id="btn-apply-coupon">Apply</button>
           ${appliedCoupon ? `<button type="button" class="btn btn-outline btn-sm" id="btn-remove-coupon">Remove</button>` : ''}
         </div>
@@ -1152,15 +1304,8 @@ function renderCart(root) {
           Apply Swadzy Wallet Balance (Available: <strong>${formatINR(walletBal)}</strong>)
         </label>` : ''}
         ${belowMin ? `<div class="badge badge-warning" style="margin-top:10px;width:100%;padding:8px 10px">Add ${formatINR(minOrderPaise - subtotal)} more to meet minimum order (${formatINR(minOrderPaise)}).</div>` : ''}
-        <div style="margin-top:14px;font-size:0.9rem;display:flex;flex-direction:column;gap:6px">
-          <div style="display:flex;justify-content:space-between"><span>Item Subtotal (${totalItemCount} item${totalItemCount > 1 ? 's' : ''})</span><span>${formatINR(subtotal)}</span></div>
-          ${discount ? `<div style="display:flex;justify-content:space-between;color:var(--success)"><span>Coupon (${escapeHtml(appliedCoupon.code)})</span><span>-${formatINR(discount)}</span></div>` : ''}
-          <div style="display:flex;justify-content:space-between"><span>Delivery Fee (est.)</span><span>${formatINR(deliveryFee)}</span></div>
-          <div style="display:flex;justify-content:space-between"><span>Platform Fee</span><span>${formatINR(platformFee)}</span></div>
-          <div style="display:flex;justify-content:space-between"><span>GST &amp; Taxes (${(taxBps / 100).toFixed(1)}%)</span><span>${formatINR(tax)}</span></div>
-          ${walletApplied ? `<div style="display:flex;justify-content:space-between;color:var(--success)"><span>Swadzy Wallet</span><span>-${formatINR(walletApplied)}</span></div>` : ''}
-          <div style="display:flex;justify-content:space-between;font-size:1.1rem;font-weight:800;border-top:1px solid var(--border-color);padding-top:8px"><span>To Pay</span><span>${formatINR(total)}</span></div>
-          <span style="font-size:0.75rem;color:var(--text-secondary)">Final distance surcharge &amp; peak-hour fees (if active) are computed authoritatively on the server.</span>
+        <div id="checkout-bill-summary" style="margin-top:14px;font-size:0.9rem;display:flex;flex-direction:column;gap:6px">
+          ${renderCheckoutBillInnerHtml({ totalItemCount, subtotal, discount, deliveryFee, platformFee, taxBps, tax, walletApplied, total })}
         </div>
       </div>
 
@@ -1177,7 +1322,7 @@ function renderCart(root) {
         <div class="form-group"><label>Delivery Address *</label><input class="input" name="line1" id="chk-line1" required minlength="3" placeholder="House no, Street, Mohalla, Area" value="${escapeHtml(deliveryAddress.line1 || '')}" /></div>
         <div class="form-group"><label>Landmark</label><input class="input" name="landmark" id="chk-landmark" placeholder="Near landmark (optional)" value="${escapeHtml(deliveryAddress.landmark || '')}" /></div>
         <div class="form-group"><label>Contact Phone (for Rider Call)</label><input class="input" name="phone" id="chk-phone" type="tel" maxlength="16" placeholder="+91 9876543210" value="${escapeHtml(deliveryAddress.phone || appState.customerProfile?.phone || '')}" /></div>
-        <div class="form-group"><label>Cooking / Delivery Instructions</label><input class="input" name="instructions" maxlength="300" placeholder="e.g. Ring bell once, less spicy" /></div>
+        <div class="form-group"><label>Cooking / Delivery Instructions</label><input class="input" name="instructions" id="chk-instructions" maxlength="300" placeholder="e.g. Ring bell once, less spicy" value="${escapeHtml(checkoutFormStore.getAll().instructions || '')}" /></div>
         <div class="form-group">
           <label style="display:flex;align-items:center;gap:8px;cursor:pointer">
             <input type="checkbox" id="gps-consent-chk" ${deliveryAddress.locationConsent ? 'checked' : ''} />
@@ -1212,7 +1357,20 @@ function renderCart(root) {
           </select>
           ${!paymentConfig.razorpayEnabled ? `<span style="font-size:0.78rem;color:var(--text-secondary)">Online Payment abhi available nahi hai. Cash on Delivery (COD) default selected hai.</span>` : ''}
         </div>
-        <button type="submit" id="btn-place-order" class="btn btn-primary btn-block" ${belowMin || !restAvailable ? 'disabled' : ''}>${!restAvailable ? 'Restaurant Currently Closed' : `Place Order • ${formatINR(total)}`}</button>
+        ${(() => {
+          const placing = placeOrderGuard.isLocked();
+          const elapsed = placeOrderGuard.getElapsedMs();
+          const isSlow = placeOrderGuard.isSlowOver5s();
+          const effTotal = checkoutQuote ? checkoutQuote.totalPaise : total;
+          return `
+            <button type="submit" id="btn-place-order" class="btn btn-primary btn-block" ${(belowMin || !restAvailable || placing) ? 'disabled' : ''}>${placing ? 'Order place ho raha hai...' : (!restAvailable ? 'Restaurant Currently Closed' : `Place Order • ${formatINR(effTotal)}`)}</button>
+            <div class="place-order-progress-wrap" id="place-order-progress-wrap" style="display:${placing ? 'block' : 'none'}" role="status" aria-live="polite">
+              <div class="place-order-progress-label">Order place ho raha hai...</div>
+              <div class="place-order-progress-track">
+                <div class="place-order-progress-fill ${isSlow ? 'is-slow' : ''}" id="place-order-progress-fill" style="animation-delay:-${elapsed}ms"></div>
+              </div>
+            </div>`;
+        })()}
       </form>
     </div>
   `;
@@ -1221,6 +1379,7 @@ function renderCart(root) {
     const nextLine1Val = (root.querySelector('#chk-line1')?.value || '').trim();
     const hadCoords = parseOptionalCoord(deliveryAddress.lat, -90, 90) !== null || parseOptionalCoord(deliveryAddress.lng, -180, 180) !== null;
     deliveryAddress.line1 = nextLine1Val;
+    checkoutFormStore.setField('line1', nextLine1Val);
     selectedAddressId = '';
     // BUG-02 FIX: Only clear coordinates if they came from a DIFFERENT saved address (gpsAnchorLine1).
     // Never wipe freshly captured mobile GPS when the user is typing their current house/mohalla address!
@@ -1246,8 +1405,27 @@ function renderCart(root) {
   root.querySelector('#chk-line1')?.addEventListener('input', clearCoordsOnManualAddressEdit);
   root.querySelector('#chk-landmark')?.addEventListener('input', () => {
     deliveryAddress.landmark = (root.querySelector('#chk-landmark')?.value || '').trim();
+    checkoutFormStore.setField('landmark', deliveryAddress.landmark);
     persistActiveGpsDraft();
   });
+  root.querySelector('#chk-phone')?.addEventListener('input', (e) => {
+    deliveryAddress.phone = e.target.value.trim();
+    checkoutFormStore.setField('phone', deliveryAddress.phone);
+    persistActiveGpsDraft();
+  });
+  root.querySelector('#chk-instructions')?.addEventListener('input', (e) => {
+    checkoutFormStore.setField('instructions', e.target.value);
+    persistActiveGpsDraft();
+  });
+  root.querySelector('#coupon-input')?.addEventListener('input', (e) => {
+    checkoutFormStore.setField('couponInput', e.target.value);
+    persistActiveGpsDraft();
+  });
+  root.querySelector('#chk-payment-method')?.addEventListener('change', (e) => {
+    checkoutFormStore.setField('paymentMethod', e.target.value);
+  });
+  if (placeOrderGuard.isLocked()) scheduleSlowProgressRefresh();
+  fetchCheckoutQuote(false);
 
   root.querySelector('#saved-addr-select')?.addEventListener('change', (e) => {
     const found = savedAddrs.find((a) => a.id === e.target.value);
@@ -1263,6 +1441,7 @@ function renderCart(root) {
         locationConsent: cleanLat !== null && cleanLng !== null
       };
       gpsAnchorLine1 = (cleanLat !== null && cleanLng !== null) ? (found.line1 || '').trim() : null;
+      checkoutFormStore.patch({ line1: found.line1 || '', landmark: found.landmark || '', phone: found.phone || deliveryAddress.phone || '' });
       persistActiveGpsDraft();
       resetCheckoutIdempotencyKey();
       render(true);
@@ -1289,7 +1468,7 @@ function renderCart(root) {
   }));
   root.querySelector('#btn-clear-cart')?.addEventListener('click', async () => {
     if (!(await confirmDialog('Clear Cart?', 'Remove all items from your cart?', 'Clear Cart'))) return;
-    cart = []; appliedCoupon = null; useWallet = false; persistCart(); resetCheckoutIdempotencyKey();
+    cart = []; appliedCoupon = null; useWallet = false; checkoutQuote = null; checkoutQuoteKey = ''; checkoutFormStore.clearTransient(); persistCart(); persistActiveGpsDraft(); resetCheckoutIdempotencyKey();
     showToast('Cart cleared.', 'info'); render(true);
   });
   root.querySelector('#btn-remove-coupon')?.addEventListener('click', () => {
@@ -1335,14 +1514,18 @@ function renderCart(root) {
   root.querySelector('#btn-retry-gps')?.addEventListener('click', (e) => runCheckoutGpsCapture(e.currentTarget));
   root.querySelector('#checkout-form').addEventListener('submit', async (e) => {
     e.preventDefault();
+    if (placeOrderGuard.isLocked()) return; // Issue 3: block duplicate rapid taps immediately
+
     if (SwadzyAPI.isLive && (!currentUser || currentUser.isGuest || !currentUser.uid)) {
       showToast('Please Sign In or Create Account to place your order.', 'info');
       openAuthModal((u) => { currentUser = u; syncStaffPortalVisibility(); renderHeaderActions(); render(true); });
       return;
     }
+
     const f = e.target;
     const submitBtn = root.querySelector('#btn-place-order');
-    if (submitBtn.disabled) return;
+    if (submitBtn?.disabled) return;
+
     const selectedPayMethod = String(f.paymentMethod.value || 'COD').toUpperCase();
     if (selectedPayMethod === 'RAZORPAY' && !paymentConfig.razorpayEnabled) {
       showToast(paymentConfig.disabledMessage || 'Online Payment abhi available nahi hai. Kripya Cash on Delivery (COD) chunein.', 'error');
@@ -1351,6 +1534,8 @@ function renderCart(root) {
 
     const nextLine1 = f.line1.value.trim();
     const nextLandmark = f.landmark.value.trim();
+    const nextPhone = (f.phone?.value || '').trim();
+    const nextInstructions = (f.instructions?.value || '').trim();
     if (gpsAnchorLine1 && nextLine1 !== gpsAnchorLine1) {
       deliveryAddress.lat = null;
       deliveryAddress.lng = null;
@@ -1360,68 +1545,129 @@ function renderCart(root) {
     }
     deliveryAddress.line1 = nextLine1;
     deliveryAddress.landmark = nextLandmark;
-    deliveryAddress.phone = (f.phone?.value || '').trim();
+    deliveryAddress.phone = nextPhone;
+    checkoutFormStore.patch({ line1: nextLine1, landmark: nextLandmark, phone: nextPhone, instructions: nextInstructions, paymentMethod: selectedPayMethod });
+    persistActiveGpsDraft();
+
     deliveryAddress.lat = parseOptionalCoord(deliveryAddress.lat, -90, 90);
     deliveryAddress.lng = parseOptionalCoord(deliveryAddress.lng, -180, 180);
 
-    const origText = submitBtn.textContent;
-    const needsGps = Number(safeRest.deliveryRadiusKm || 0) > 0 && parseOptionalCoord(safeRest.lat, -90, 90) !== null;
-    if (needsGps && (deliveryAddress.lat === null || deliveryAddress.lng === null)) {
-      // Automatically request mobile GPS when user taps Place Order
-      submitBtn.disabled = true;
-      submitBtn.textContent = 'Getting Mobile GPS...';
-      try {
-        const pos = await requestBrowserGps();
-        const acc = evaluateGpsAccuracy(pos.accuracyMeters);
-        deliveryAddress.lat = pos.lat;
-        deliveryAddress.lng = pos.lng;
-        deliveryAddress.accuracyMeters = acc.accuracyMeters;
-        deliveryAddress.locationConsent = true;
-        gpsAnchorLine1 = null;
-        persistActiveGpsDraft();
-        if (acc.isLowAccuracy) {
-          showToast(acc.warningMessage, 'error');
-          render(true);
-          return;
-        }
-        const chk = root.querySelector('#gps-consent-chk');
-        if (chk) chk.checked = true;
-        const badge = root.querySelector('#gps-status-badge');
-        if (badge) { badge.className = 'badge badge-success'; badge.textContent = `GPS Captured (±${acc.accuracyMeters}m)`; }
-      } catch (gpsErr) {
-        showToast(gpsErr.message || `GPS location zaroori hai: ${safeRest.name || 'restaurant'} ka ${safeRest.deliveryRadiusKm} km radius verify karne ke liye "Capture Current GPS" dabayein.`, 'error');
-        submitBtn.disabled = false;
-        submitBtn.textContent = origText;
-        return;
-      }
+    // Issue 1: Check restaurant location when radius is configured
+    const restHasCoords = parseOptionalCoord(safeRest.lat, -90, 90) !== null && parseOptionalCoord(safeRest.lng, -180, 180) !== null;
+    const needsRadius = Number(safeRest.deliveryRadiusKm || 0) > 0;
+    if (needsRadius && !restHasCoords) {
+      showToast(`${safeRest.name || 'Restaurant'} ka shop GPS location abhi set nahi hai, isliye order place nahi ho sakta.`, 'error');
+      return;
     }
 
-    deliveryAddress.locationConsent = Boolean(root.querySelector('#gps-consent-chk')?.checked && deliveryAddress.lat !== null && deliveryAddress.lng !== null);
-    submitBtn.disabled = true; submitBtn.textContent = 'Placing Order...';
+    // Issue 3: Lock button, show 5s green progress line, send request immediately, survive re-renders/tab switches
     try {
-      const payload = {
-        idempotencyKey: getCheckoutIdempotencyKey(),
-        restaurantId: cart[0].restaurantId,
-        items: cart.map((c) => ({ itemId: c.itemId, quantity: c.quantity, variantName: c.variantName, addOnNames: c.addOnNames })),
-        deliveryAddress,
-        customerInstructions: f.instructions.value.trim(),
-        couponCode: appliedCoupon?.code || null,
-        useWallet,
-        paymentMethod: f.paymentMethod.value
-      };
-      const res = SwadzyAPI.isLive
-        ? await workerApi('/api/orders/create', payload)
-        : await SwadzyAPI.createOrder({ ...payload, customerUid: currentUser.uid, customerName: currentUser.displayName });
-      if (SwadzyAPI.isLive && res.paymentMethod === 'RAZORPAY' && Number(res.totalPaise || 0) > 0) {
-        submitBtn.textContent = 'Opening Razorpay...';
-        await launchRazorpayCheckout(res.orderId, currentUser);
-      }
-      cart = []; appliedCoupon = null; useWallet = false; persistCart(); resetCheckoutIdempotencyKey();
-      showToast(`Order #${res.orderId} confirmed! Total: ${formatINR(res.totalPaise)}`, 'success');
-      activeTab = 'orders'; syncNav(); render(true);
+      await placeOrderGuard.run(async (idempotencyKey) => {
+        // Show green 5-second progress bar immediately in DOM + survive any re-renders
+        const liveBtn = document.getElementById('btn-place-order');
+        if (liveBtn) { liveBtn.disabled = true; liveBtn.textContent = 'Order place ho raha hai...'; }
+        const wrap = document.getElementById('place-order-progress-wrap');
+        if (wrap) wrap.style.display = 'block';
+        const fill = document.getElementById('place-order-progress-fill');
+        if (fill) { fill.classList.remove('is-slow'); fill.style.animationDelay = '0ms'; }
+        scheduleSlowProgressRefresh();
+
+        // Auto-capture mobile GPS if radius check needs it and customer hasn't captured yet
+        if (needsRadius && (deliveryAddress.lat === null || deliveryAddress.lng === null)) {
+          try {
+            const pos = await requestBrowserGps();
+            const acc = evaluateGpsAccuracy(pos.accuracyMeters);
+            deliveryAddress.lat = pos.lat;
+            deliveryAddress.lng = pos.lng;
+            deliveryAddress.accuracyMeters = acc.accuracyMeters;
+            deliveryAddress.locationConsent = true;
+            gpsAnchorLine1 = null;
+            persistActiveGpsDraft();
+            if (acc.isLowAccuracy) {
+              showToast(acc.warningMessage, 'error');
+              return { keepKey: true, aborted: true };
+            }
+          } catch (gpsErr) {
+            throw new Error(gpsErr.message || `GPS location zaroori hai: ${safeRest.name || 'restaurant'} ka ${safeRest.deliveryRadiusKm} km radius verify karne ke liye "Capture Current GPS" dabayein.`);
+          }
+        }
+
+        deliveryAddress.locationConsent = Boolean(document.getElementById('gps-consent-chk')?.checked && deliveryAddress.lat !== null && deliveryAddress.lng !== null);
+
+        // Issue 2: Ensure server quote matches before creating order; if total changed, ask customer to confirm
+        let expectedTotalPaise = null;
+        if (SwadzyAPI.isLive) {
+          const displayedTotal = checkoutQuote ? checkoutQuote.totalPaise : null;
+          const freshQuote = await fetchCheckoutQuote(true);
+          if (!freshQuote) {
+            throw new Error(checkoutQuoteError || 'Server bill quote load nahi ho saka.');
+          }
+          if (displayedTotal !== null && freshQuote.totalPaise !== displayedTotal) {
+            const confirmed = await confirmDialog(
+              'Order Total Badal Gaya',
+              `Naya bill total ${formatINR(freshQuote.totalPaise)} hai (pehle ${formatINR(displayedTotal)} tha). Kya aap is total par order place karna chahte hain?`,
+              `Confirm ${formatINR(freshQuote.totalPaise)}`
+            );
+            if (!confirmed) return { keepKey: true, aborted: true };
+          }
+          expectedTotalPaise = freshQuote.totalPaise;
+        }
+
+        const submitPayload = (expTotal) => ({
+          idempotencyKey,
+          restaurantId: cart[0].restaurantId,
+          items: cart.map((c) => ({ itemId: c.itemId, quantity: c.quantity, variantName: c.variantName, addOnNames: c.addOnNames })),
+          deliveryAddress,
+          customerInstructions: checkoutFormStore.getAll().instructions.trim(),
+          couponCode: appliedCoupon?.code || null,
+          useWallet,
+          paymentMethod: selectedPayMethod,
+          ...(expTotal !== null ? { expectedTotalPaise: expTotal } : {})
+        });
+
+        let res;
+        try {
+          res = SwadzyAPI.isLive
+            ? await workerApi('/api/orders/create', submitPayload(expectedTotalPaise))
+            : await SwadzyAPI.createOrder({ ...submitPayload(null), customerUid: currentUser.uid, customerName: currentUser.displayName });
+        } catch (orderErr) {
+          if (SwadzyAPI.isLive && orderErr?.status === 409 && orderErr?.data?.code === 'QUOTE_CHANGED' && orderErr?.data?.quote) {
+            checkoutQuote = orderErr.data.quote;
+            updateCheckoutBillSummaryDom();
+            const okNew = await confirmDialog(
+              'Order Total Badal Gaya',
+              `Charges update ho gaye hain. Naya total ${formatINR(orderErr.data.currentTotalPaise)} hai. Kya aap confirm karna chahte hain?`,
+              `Confirm ${formatINR(orderErr.data.currentTotalPaise)}`
+            );
+            if (!okNew) return { keepKey: true, aborted: true };
+            res = await workerApi('/api/orders/create', submitPayload(orderErr.data.currentTotalPaise));
+          } else {
+            throw orderErr;
+          }
+        }
+
+        if (SwadzyAPI.isLive && res.paymentMethod === 'RAZORPAY' && Number(res.totalPaise || 0) > 0) {
+          await launchRazorpayCheckout(res.orderId, currentUser);
+        }
+
+        cart = [];
+        appliedCoupon = null;
+        useWallet = false;
+        checkoutQuote = null;
+        checkoutQuoteKey = '';
+        checkoutFormStore.clearTransient();
+        persistCart();
+        persistActiveGpsDraft();
+        showToast(`Order #${res.orderId} confirmed! Total: ${formatINR(res.totalPaise)}`, 'success');
+        activeTab = 'orders';
+        syncNav();
+        return { aborted: false };
+      });
     } catch (err) {
       showToast(err.message || 'Failed to place order', 'error');
-      submitBtn.disabled = false; submitBtn.textContent = origText;
+    } finally {
+      if (placeOrderSlowTimer) { clearTimeout(placeOrderSlowTimer); placeOrderSlowTimer = null; }
+      render(true);
     }
   });
 }
@@ -1474,16 +1720,21 @@ async function renderOrders(root) {
       lat: o.deliveryAddressSnapshot?.lat ?? null,
       lng: o.deliveryAddressSnapshot?.lng ?? null
     };
-    const riderCoords = (loc && loc.active) ? { lat: loc.lat, lng: loc.lng, label: o.assignedRiderName ? `${o.assignedRiderName} (Live)` : 'Rider (Live)' } : null;
+    const liveTrack = await resolveLiveRiderTracking({ order: o, riderLocation: loc });
+    const riderCoords = liveTrack.riderPin;
 
     let trackingHtml = '';
-    if (loc && loc.active) {
-      const eta = await computeDistanceAndEta({ lat: loc.lat, lng: loc.lng }, o.deliveryAddressSnapshot);
-      const stale = isLocationStale(loc.timestampMs);
-      trackingHtml = `<div class="card" style="background:var(--info-bg);border-color:var(--info);margin:10px 0">
-        <strong>Live Rider Tracking:</strong> ${escapeHtml(eta.label)}<br/>
-        <span style="font-size:0.8rem">Updated ${formatTimeAgo(loc.timestampMs)} ${stale ? '(Location may be stale)' : '• Active'}</span>
-      </div>`;
+    if (liveTrack.isPickedUp) {
+      if (liveTrack.isLive && liveTrack.eta) {
+        trackingHtml = `<div class="card" style="background:var(--info-bg);border-color:var(--info);margin:10px 0">
+          <strong>Live Rider Tracking (Rider GPS &rarr; You):</strong> ${escapeHtml(liveTrack.eta.label)}<br/>
+          <span style="font-size:0.8rem">Updated ${formatTimeAgo(loc.timestampMs)} • Live GPS Active</span>
+        </div>`;
+      } else if (liveTrack.message) {
+        trackingHtml = `<div class="card" style="background:var(--warning-bg);border-color:var(--warning);margin:10px 0">
+          <strong>Live Rider Tracking:</strong> ${escapeHtml(liveTrack.message)}
+        </div>`;
+      }
     }
 
     let mapBoxHtml = '';
@@ -1506,6 +1757,31 @@ async function renderOrders(root) {
         <div style="font-size:0.85rem;color:var(--text-secondary);margin:6px 0">
           ${(o.itemSnapshots || []).map((i) => `${i.quantity}x ${escapeHtml(i.title)}${i.variantName ? ` (${escapeHtml(i.variantName)})` : ''}`).join(', ')} • <strong>${formatINR(o.totalPaise)}</strong> (${escapeHtml(o.paymentMethod)} / ${escapeHtml(o.paymentStatus)})
         </div>
+        ${(() => {
+          const distSur = Math.max(0, Number(o.distanceSurchargePaise || 0));
+          const delFee = Math.max(0, Number(o.deliveryFeePaise || 0));
+          const baseDel = o.baseDeliveryFeePaise !== undefined && o.baseDeliveryFeePaise !== null
+            ? Math.max(0, Number(o.baseDeliveryFeePaise))
+            : Math.max(0, delFee - distSur);
+          const peakFee = Math.max(0, Number(o.peakHourChargePaise || 0));
+          const platFee = Math.max(0, Number(o.platformFeePaise || 0));
+          const taxAmt = Math.max(0, Number(o.taxPaise || 0));
+          const discAmt = Math.max(0, Number(o.discountPaise || 0));
+          const wUsed = Math.max(0, Number(o.walletUsedPaise || 0));
+          const distLabel = o.distanceKm !== null && o.distanceKm !== undefined ? ` (${o.distanceKm} km)` : '';
+          return `
+            <div class="order-bill-breakup">
+              <div><span>Item Subtotal</span><span>${formatINR(o.subtotalPaise || 0)}</span></div>
+              ${discAmt > 0 ? `<div style="color:var(--success)"><span>Coupon${o.couponCode ? ` (${escapeHtml(o.couponCode)})` : ''}</span><span>-${formatINR(discAmt)}</span></div>` : ''}
+              <div><span>Base Delivery${distLabel}</span><span>${formatINR(baseDel)}</span></div>
+              ${distSur > 0 ? `<div><span>Distance Charge${distLabel}</span><span>+${formatINR(distSur)}</span></div>` : ''}
+              ${peakFee > 0 ? `<div><span>Peak-Hour Charge</span><span>+${formatINR(peakFee)}</span></div>` : ''}
+              ${platFee > 0 ? `<div><span>Platform Fee</span><span>${formatINR(platFee)}</span></div>` : ''}
+              ${taxAmt > 0 ? `<div><span>GST &amp; Taxes</span><span>${formatINR(taxAmt)}</span></div>` : ''}
+              ${wUsed > 0 ? `<div style="color:var(--success)"><span>Swadzy Wallet</span><span>-${formatINR(wUsed)}</span></div>` : ''}
+              <div class="order-bill-total"><span>Total (${escapeHtml(o.paymentMethod || 'COD')})</span><span>${formatINR(o.totalPaise || 0)}</span></div>
+            </div>`;
+        })()}
         ${o.delayNote ? `<div class="badge badge-warning" style="margin:4px 0">Kitchen Update: ${escapeHtml(o.delayNote)}</div>` : ''}
         ${isRiderActive ? `<div class="badge badge-warning" style="margin:6px 0">Customer Delivery OTP: <strong>${escapeHtml(o.deliveryOtp)}</strong> (Share only at doorstep)</div>` : ''}
         ${(riderTelHref || restTelHref) ? `

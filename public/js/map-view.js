@@ -139,3 +139,54 @@ export async function renderOrderTrackingMap(containerId, { restaurant = null, r
   setTimeout(() => { try { map.invalidateSize(); } catch (_) {} }, 120);
   return true;
 }
+
+export async function renderShopLocationPreviewMap(containerId, { lat, lng, name = 'Shop Location', accuracyMeters = null } = {}) {
+  if (typeof document === 'undefined') return false;
+  const el = document.getElementById(containerId);
+  if (!el) return false;
+  const sLat = parseOptionalCoord(lat, -90, 90);
+  const sLng = parseOptionalCoord(lng, -180, 180);
+  if (sLat === null || sLng === null) {
+    el.innerHTML = '<div class="map-fallback-note">Shop GPS location abhi set nahi hai.</div>';
+    return false;
+  }
+
+  const L = await loadLeaflet();
+  if (!L) {
+    el.innerHTML = `<div class="map-fallback-note">Map preview offline — Coordinates: ${sLat.toFixed(5)}, ${sLng.toFixed(5)}</div>`;
+    return false;
+  }
+  const freshEl = document.getElementById(containerId);
+  if (!freshEl) return false;
+
+  const existing = mapInstances.get(containerId);
+  if (existing) {
+    try { existing.map.remove(); } catch (_) {}
+    mapInstances.delete(containerId);
+  }
+  freshEl.innerHTML = '';
+
+  const map = L.map(freshEl, { zoomControl: true, attributionControl: true, scrollWheelZoom: false });
+  L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+    maxZoom: 19,
+    attribution: '&copy; OpenStreetMap'
+  }).addTo(map);
+
+  const divIcon = L.divIcon({
+    className: 'sw-map-pin sw-pin-restaurant',
+    html: '<span>🍽️</span>',
+    iconSize: [34, 34],
+    iconAnchor: [17, 17]
+  });
+  L.marker([sLat, sLng], { icon: divIcon }).addTo(map).bindPopup(`<strong>${escapeHtml(name)}</strong>`).openPopup();
+
+  const acc = Number(accuracyMeters || 0);
+  if (Number.isFinite(acc) && acc > 0) {
+    L.circle([sLat, sLng], { radius: Math.min(acc, 1000), color: '#F25222', fillOpacity: 0.14, weight: 1.5 }).addTo(map);
+  }
+
+  map.setView([sLat, sLng], acc > 300 ? 15 : 17);
+  mapInstances.set(containerId, { map });
+  setTimeout(() => { try { map.invalidateSize(); } catch (_) {} }, 120);
+  return true;
+}
