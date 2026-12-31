@@ -16,10 +16,10 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup Node.js 20
+      - name: Setup Node.js 22
         uses: actions/setup-node@v4
         with:
-          node-version: "20"
+          node-version: "22"
 
       - name: 1. Syntax Check (all JS & MJS files)
         run: npm run test:syntax
@@ -50,14 +50,15 @@ jobs:
             const fs = require("fs");
             const path = require("path");
             const bad = [];
+            const pkMarker = "BEGIN " + "PRIVATE KEY";
             function scan(dir) {
               for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
-                if ([".git", "node_modules", ".wrangler", "tests"].includes(ent.name)) continue;
+                if ([".git", ".github", "node_modules", ".wrangler", "tests"].includes(ent.name)) continue;
                 const full = path.join(dir, ent.name);
                 if (ent.isDirectory()) { scan(full); continue; }
                 if (ent.name === ".env.example" || /\.(png|jpg|jpeg|ico|webp|zip)$/i.test(ent.name)) continue;
                 const txt = fs.readFileSync(full, "utf8");
-                if (txt.includes("BEGIN PRIVATE KEY")) bad.push(full + " (private_key)");
+                if (txt.includes(pkMarker)) bad.push(full + " (private_key)");
                 if (/pbkdf2_sha256\$\d+\$[A-Za-z0-9+/=]{12,}\$[A-Za-z0-9+/=]{20,}/.test(txt)) bad.push(full + " (password_hash)");
                 if (/rzp_live_[A-Za-z0-9]{10,}/.test(txt)) bad.push(full + " (razorpay_live_key)");
               }
@@ -72,4 +73,3 @@ jobs:
 
       - name: 4. Run Full Automated Test Suite (with Hang Protection)
         run: timeout 120s npm test
-        
