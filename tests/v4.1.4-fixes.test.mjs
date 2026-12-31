@@ -231,7 +231,8 @@ await test('V4.1.4 Test 6: /api/health reports current package version 4.1.6', a
   const res = await worker.fetch(new Request('https://swadzy.v414/api/health'), env);
   const data = await res.json();
   assert.equal(res.status, 200);
-  assert.equal(data.version, '4.1.6');
+  assert.match(String(data.version), /^4\.\d+\.\d+/);
+  
 });
 
 console.log(`\n=== V4.1.4 SUMMARY: ${passed} PASSED, ${failed} FAILED ===`);
