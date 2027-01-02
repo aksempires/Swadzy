@@ -1,3 +1,34 @@
+# Swadzy V4.2.0 — Dual Customer Authentication Upgrade (Google OAuth + Email/Password with Verification)
+
+### V4.2.0 Final Regression & Security Audit Fixes (vs `Swadzy_V4.1.6_Node_Tested_Fixed.zip`)
+- **Reverted unintended GPS wording regression (`public/js/app-customer.js`):** Restored `'Getting Mobile GPS...'` (exact `V4.1.6_Node_Tested_Fixed` text required by `tests/v4.1.1-audit-fixes.test.mjs` Audit 2).
+- **Restored `verifiedAutoRider` notification guard (`src/worker.js`):** Carried forward the `V4.1.6_Node_Tested_Fixed` fix in `handleOrderStatus` so in-app and FCM notifications check `verifiedAutoRider` (locked inside the transaction) rather than pre-transaction `autoRider`.
+- **Hardened `handleRazorpayVerify` (`src/worker.js`):** Added `assertVerifiedCustomerForCommerce(claims, 'customer')` for parity with `handleOrderCreate` and `handleRazorpayCreateOrder`.
+- **Added 2-attempt transactional retry on `POST /api/customer/auth/sync` (`src/worker.js`):** Prevents transient Firestore `409` conflicts when `onAuthStateChanged` and registration/login modal sync fire back-to-back.
+- **Hardened duplicate-email conflict UX (`public/js/auth-ui.js`):** On `409 DUPLICATE_EMAIL_CONFLICT`, signs out the conflicting session and keeps the auth modal open with the clear error message instead of dismissing the modal.
+- **Restored strict exact version checks (`tests/v4.1.4-fixes.test.mjs`, `tests/v4.1.5-audit-fixes.test.mjs`):** Restored `assert.equal(data.version, '4.2.0')` instead of weakened regex checks, and expanded `tests/v4.2.0-customer-auth.test.mjs` to 12 tests.
+
+## Implemented Upgrades (100% Firebase Spark Plan + Cloudflare Workers Free Tier)
+1. **Method 1 — Google Authentication (`public/js/auth-ui.js`, `public/js/firebase-client.js`):**
+   - Added **Continue with Google** using `GoogleAuthProvider` (`signInWithPopup` with automatic `signInWithRedirect` fallback + `getRedirectResult` processing for standalone mobile PWAs and popup-blocked browsers).
+   - Automatically retrieves verified Google email and display name, creates/syncs `customerProfiles/{uid}` via `POST /api/customer/auth/sync` with `emailVerified: true`, `accountStatus: "ACTIVE"`, `authProvider: "google"`, `role: "customer"`.
+   - Configured explicit `browserLocalPersistence` for persistent sessions across browser and mobile PWA restarts.
+2. **Method 2 — Email & Password Authentication (`public/js/auth-ui.js`, `public/js/app-customer.js`):**
+   - Registration requires **Full Name**, **Email Address**, **Password**, and **Confirm Password**, creates the Firebase Auth account, sends Firebase Email Verification (`sendEmailVerification`), and sets `accountStatus: "PENDING_VERIFICATION"`.
+   - Added **Resend Verification Link** (60-second cooldown), **I've Verified — Check Status** (`user.reload()` + `getIdToken(true)`), **Forgot Password** (`sendPasswordResetEmail`), and clean **Sign Out** (preserving FCM token unregistration).
+3. **Server-Side Security & Anti-Spoofing (`src/worker.js`, `firestore.rules`):**
+   - Added `evaluateCustomerAuthClaims()`, `assertVerifiedCustomerForCommerce()`, and `POST /api/customer/auth/sync`.
+   - Server reads `email_verified` and `firebase.sign_in_provider` strictly from the cryptographically verified Firebase RS256 ID token — never trusting frontend flags.
+   - Blocked unverified Email/Password customers from placing COD or online orders (`403 EMAIL_NOT_VERIFIED`) and submitting reviews; hardened `supportTickets` create rules with `isVerifiedCustomer()`.
+   - Added transactional `customer_email_index/{sha256(email)}` guard (`409 DUPLICATE_EMAIL_CONFLICT`) to prevent duplicate profiles across UIDs while tracking linked providers (`google+password`) for the same UID.
+   - Blocked customer role escalation attempts (`403 ROLE_ESCALATION_BLOCKED`) across `/api/customer/auth/sync` and `/api/customer/profile`; kept `customerProfiles/{uid}` strictly `allow write: if false;` in `firestore.rules`.
+   - Maintained complete customer profile schema: `fullName`, `email`, `emailVerified`, `phoneNumber`, `phoneVerified`, `authProvider`, `role`, `accountStatus`, `createdAt`, `updatedAt` (while preserving backward compatibility with `displayName`, `phone`, `walletBalancePaise`, `orderCount`, `savedAddresses`, and `favorites`).
+4. **Tests & UI (`tests/v4.2.0-customer-auth.test.mjs`, `public/css/portals.css`, `public/sw.js`):**
+   - Added 10 behavioural regression tests covering Google Auth, Email Registration, Email Verification, Unverified COD Blocking, Duplicate Accounts, Account Linking, Role Escalation Blocking, Suspended Accounts, Forgot Password, Logout, and Session Persistence.
+   - Updated legacy test customer token fixtures to include `email_verified: true` for verified customer test flows.
+
+---
+
 # Swadzy V4.1.6 — Deep Security, Money & Order-Flow Audit Fixes (6 Confirmed Bugs)
 
 ## Fixed Confirmed Bugs

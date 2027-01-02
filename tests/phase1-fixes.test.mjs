@@ -268,7 +268,7 @@ harness.setRaw('platformSettings/public', { brandName: 'Swadzy', taxBps: 0, plat
 
 const admTok = await mkTok('superadmin_primary', { role: 'superadmin', sessionVersion: 1 });
 const restTok = await mkTok('staff_r1', { role: 'restaurant', restaurantId: 'rest_1', sessionVersion: 1 });
-const custTok = await mkTok('cust_p1', { email: 'cust@p1.test' });
+const custTok = await mkTok('cust_p1', { email: 'cust@p1.test', email_verified: true, firebase: { sign_in_provider: 'password' } });
 
 // ==================== HARD RULE: ONLINE PAYMENT DISABLED EVEN WHEN KEYS ARE SET ====================
 await test('Hard Rule Regression: Online Payment rejected with same message even when Razorpay keys are set (ENABLE_ONLINE_PAYMENT off)', async () => {

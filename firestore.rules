@@ -6,6 +6,18 @@ service cloud.firestore {
       return request.auth != null;
     }
 
+    function isVerifiedCustomer() {
+      return isSignedIn()
+        && (
+          request.auth.token.email_verified == true
+          || (
+            ('firebase' in request.auth.token)
+            && ('sign_in_provider' in request.auth.token.firebase)
+            && request.auth.token.firebase.sign_in_provider == 'google.com'
+          )
+        );
+    }
+
     function validStaffSession(expectedRole) {
       return isSignedIn()
         && ('role' in request.auth.token)
@@ -37,6 +49,7 @@ service cloud.firestore {
     match /login_rate_limits/{docId} { allow read, write: if false; }
     match /order_idempotency/{docId} { allow read, write: if false; }
     match /push_tokens/{uid} { allow read, write: if false; }
+    match /customer_email_index/{emailHash} { allow read, write: if false; }
 
     match /staff_sessions/{uid} {
       allow read: if isSignedIn() && request.auth.uid == uid;
@@ -157,7 +170,7 @@ service cloud.firestore {
     }
     match /supportTickets/{docId} {
       allow read: if (isSignedIn() && resource.data.userUid == request.auth.uid) || isSuperAdmin();
-      allow create: if isSignedIn()
+      allow create: if (isVerifiedCustomer() || isSuperAdmin())
         && request.resource.data.userUid == request.auth.uid
         && request.resource.data.status == 'open'
         && request.resource.data.subject is string

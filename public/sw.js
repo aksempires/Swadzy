@@ -1,4 +1,4 @@
-const CACHE_NAME = 'swadzy-customer-v4.1.6';
+const CACHE_NAME = 'swadzy-customer-v4.2.0';
 const PRECACHE_ASSETS = [
   '/offline.html',
   '/index.html',

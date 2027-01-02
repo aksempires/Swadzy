@@ -1,6 +1,6 @@
 import { SwadzyAPI, calculateCouponDiscountPaise, shouldPollMyOrders } from './api-service.js';
 import { workerApi } from './staff-auth.js';
-import { renderEnvBanner, openAuthModal, getCurrentDemoUser, subscribeAuthState, signOutUser } from './auth-ui.js';
+import { renderEnvBanner, openAuthModal, getCurrentDemoUser, subscribeAuthState, signOutUser, isCustomerVerifiedUser, resendVerificationEmail, refreshVerificationStatus } from './auth-ui.js';
 import { ORDER_STEPS, STATUS_LABELS, statusBadgeClass } from './state-machine.js';
 import { computeDistanceAndEta, requestBrowserGps, isLocationStale, haversineKm, parseOptionalCoord, isDefaultLegacyRewaCoords, evaluateGpsAccuracy, GPS_ACCURACY_WARN_METERS, resolveLiveRiderTracking } from './geo-utils.js';
 import { createPlaceOrderGuard, createCheckoutFormStore, PLACE_ORDER_PROGRESS_MS } from './checkout-state.js';
@@ -1222,9 +1222,87 @@ function updateCheckoutBillSummaryDom() {
   const btn = document.getElementById('btn-place-order');
   if (btn && !placeOrderGuard.isLocked()) {
     const restAvailable = Boolean(rest && rest.isOpen && rest.approvalStatus === 'approved' && rest.suspended !== true);
+    const unverified = isUnverifiedEmailCustomer();
     const effTotal = checkoutQuote ? checkoutQuote.totalPaise : total;
-    btn.textContent = !restAvailable ? 'Restaurant Currently Closed' : `Place Order • ${formatINR(effTotal)}`;
+    btn.textContent = unverified
+      ? 'Verify Email to Place Order'
+      : (!restAvailable ? 'Restaurant Currently Closed' : `Place Order • ${formatINR(effTotal)}`);
   }
+}
+
+function isUnverifiedEmailCustomer() {
+  return Boolean(
+    SwadzyAPI.isLive &&
+    currentUser &&
+    !currentUser.isGuest &&
+    currentUser.uid &&
+    (!currentUser.role || currentUser.role === 'customer') &&
+    !isCustomerVerifiedUser(currentUser)
+  );
+}
+
+function renderVerificationBannerHtml() {
+  if (!isUnverifiedEmailCustomer()) return '';
+  return `
+    <div class="verify-banner" id="email-verify-banner" role="status">
+      <div style="font-size:0.86rem">
+        <strong>Email Verification Pending</strong> (${escapeHtml(currentUser.email)}) — Verify your email link to activate your account and place COD/online orders.
+      </div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap">
+        <button type="button" class="btn btn-primary btn-sm" id="btn-banner-check-verify">Check Status</button>
+        <button type="button" class="btn btn-secondary btn-sm" id="btn-banner-resend-verify">Resend Link</button>
+      </div>
+    </div>
+  `;
+}
+
+function bindVerificationBannerEvents(container) {
+  container.querySelector('#btn-banner-check-verify')?.addEventListener('click', async (e) => {
+    const btn = e.currentTarget;
+    btn.disabled = true;
+    btn.textContent = 'Checking...';
+    try {
+      const res = await refreshVerificationStatus((u) => {
+        currentUser = u;
+        syncStaffPortalVisibility();
+        renderHeaderActions();
+        render(true);
+      });
+      if (res.verified) {
+        showToast('Email verified! You can now place orders.', 'success');
+      } else {
+        showToast('Still unverified. Click the link in your email inbox first.', 'info');
+      }
+    } catch (err) {
+      showToast(err.message || 'Could not check status.', 'error');
+    } finally {
+      btn.disabled = false;
+      btn.textContent = 'Check Status';
+    }
+  });
+
+  container.querySelector('#btn-banner-resend-verify')?.addEventListener('click', async (e) => {
+    const btn = e.currentTarget;
+    btn.disabled = true;
+    try {
+      const res = await resendVerificationEmail();
+      if (res.alreadyVerified) {
+        await refreshVerificationStatus((u) => {
+          currentUser = u;
+          syncStaffPortalVisibility();
+          renderHeaderActions();
+          render(true);
+        });
+        showToast('Email is already verified!', 'success');
+      } else {
+        showToast(`Verification link resent to ${currentUser.email}.`, 'success');
+      }
+    } catch (err) {
+      showToast(err.message || 'Could not resend verification link.', 'error');
+    } finally {
+      btn.disabled = false;
+    }
+  });
 }
 
 function renderCart(root) {
@@ -1270,6 +1348,7 @@ function renderCart(root) {
       <h2 style="margin:0">Checkout — ${escapeHtml(safeRest.name || 'Restaurant')} (${totalItemCount} item${totalItemCount > 1 ? 's' : ''})</h2>
       <button type="button" class="btn btn-sm btn-outline" id="btn-clear-cart">Clear Cart</button>
     </div>
+    ${renderVerificationBannerHtml()}
     ${!restAvailable ? `<div class="card" style="background:var(--danger-bg);color:var(--danger);border-color:var(--danger);margin-bottom:14px"><strong>Restaurant Unavailable:</strong> ${escapeHtml(safeRest.name || 'This restaurant')} is currently closed or unavailable. You can clear your cart or wait until it opens.</div>` : ''}
     <div class="grid-2">
       <div class="card">
@@ -1365,8 +1444,9 @@ function renderCart(root) {
           const elapsed = placeOrderGuard.getElapsedMs();
           const isSlow = placeOrderGuard.isSlowOver5s();
           const effTotal = checkoutQuote ? checkoutQuote.totalPaise : total;
+          const unverified = isUnverifiedEmailCustomer();
           return `
-            <button type="submit" id="btn-place-order" class="btn btn-primary btn-block" ${(belowMin || !restAvailable || placing) ? 'disabled' : ''}>${placing ? 'Order place ho raha hai...' : (!restAvailable ? 'Restaurant Currently Closed' : `Place Order • ${formatINR(effTotal)}`)}</button>
+            <button type="submit" id="btn-place-order" class="btn btn-primary btn-block" ${(belowMin || !restAvailable || placing || unverified) ? 'disabled' : ''}>${placing ? 'Order place ho raha hai...' : (unverified ? 'Verify Email to Place Order' : (!restAvailable ? 'Restaurant Currently Closed' : `Place Order • ${formatINR(effTotal)}`))}</button>
             <div class="place-order-progress-wrap" id="place-order-progress-wrap" style="display:${placing ? 'block' : 'none'}" role="status" aria-live="polite">
               <div class="place-order-progress-label">Order place ho raha hai...</div>
               <div class="place-order-progress-track">
@@ -1378,6 +1458,7 @@ function renderCart(root) {
     </div>
   `;
 
+  bindVerificationBannerEvents(root);
   const clearCoordsOnManualAddressEdit = () => {
     const nextLine1Val = (root.querySelector('#chk-line1')?.value || '').trim();
     const hadCoords = parseOptionalCoord(deliveryAddress.lat, -90, 90) !== null || parseOptionalCoord(deliveryAddress.lng, -180, 180) !== null;
@@ -1525,6 +1606,12 @@ function renderCart(root) {
     if (SwadzyAPI.isLive && (!currentUser || currentUser.isGuest || !currentUser.uid)) {
       showToast('Please Sign In or Create Account to place your order.', 'info');
       openAuthModal((u) => { currentUser = u; syncStaffPortalVisibility(); renderHeaderActions(); render(true); });
+      return;
+    }
+
+    if (isUnverifiedEmailCustomer()) {
+      showToast('Please verify your email address before placing an order or using COD.', 'error');
+      openAuthModal((u) => { currentUser = u; syncStaffPortalVisibility(); renderHeaderActions(); render(true); }, { mode: 'verify', email: currentUser.email });
       return;
     }
 
@@ -1860,15 +1947,32 @@ function renderProfile(root) {
   const savedAddrs = getSavedAddresses();
   const walletBal = Number(appState.customerProfile?.walletBalancePaise || 0);
   const ledger = appState.walletLedger || [];
+  const prof = appState.customerProfile || {};
+  const verified = isCustomerVerifiedUser(currentUser);
+  const rawProv = prof.authProvider || currentUser?.authProvider || 'password';
+  const providerLabel = rawProv === 'google'
+    ? 'Google Account'
+    : (rawProv === 'google+password' ? 'Google + Email' : 'Email & Password');
+  const statusLabel = prof.accountStatus || (verified ? 'ACTIVE' : 'PENDING_VERIFICATION');
+  const profPhone = prof.phoneNumber || prof.phone || currentUser?.phoneNumber || '';
+
   const accountHtml = (!currentUser || currentUser.isGuest) ? `
         <h3 style="margin-top:0">Guest Account</h3>
-        <p style="color:var(--text-secondary)">Sign in or create an account to save addresses, earn wallet refunds, and track orders.</p>
+        <p style="color:var(--text-secondary)">Sign in with Google or Email &amp; Password to save addresses, earn wallet refunds, and place orders.</p>
         <button class="btn btn-primary" id="btn-switch-acc">Sign In / Create Account</button>
   ` : `
         <h3 style="margin-top:0">Account &amp; Swadzy Wallet</h3>
-        <p><strong>Name:</strong> ${escapeHtml(currentUser.displayName)}<br/>
-        <strong>Email:</strong> ${escapeHtml(currentUser.email)}<br/>
-        <strong>Wallet Balance:</strong> <span class="badge badge-success">${formatINR(walletBal)}</span></p>
+        ${renderVerificationBannerHtml()}
+        <p style="line-height:1.7">
+          <strong>Full Name:</strong> ${escapeHtml(prof.fullName || currentUser.fullName || currentUser.displayName)}<br/>
+          <strong>Email:</strong> ${escapeHtml(prof.email || currentUser.email)}
+          <span class="badge ${verified ? 'badge-success' : 'badge-warning'}" style="margin-left:6px">${verified ? 'Verified' : 'Unverified'}</span><br/>
+          <strong>Sign-In Method:</strong> ${escapeHtml(providerLabel)}<br/>
+          <strong>Account Status:</strong> <span class="badge ${statusLabel === 'ACTIVE' ? 'badge-success' : 'badge-warning'}">${escapeHtml(statusLabel)}</span><br/>
+          <strong>Phone:</strong> ${escapeHtml(profPhone || 'Not added')}
+          ${profPhone ? `<span class="badge ${prof.phoneVerified ? 'badge-success' : 'badge-info'}" style="margin-left:6px">${prof.phoneVerified ? 'Verified' : 'Delivery Contact'}</span>` : ''}<br/>
+          <strong>Wallet Balance:</strong> <span class="badge badge-success">${formatINR(walletBal)}</span>
+        </p>
         <div style="display:flex;gap:8px;flex-wrap:wrap">
           <button class="btn btn-secondary btn-sm" id="btn-switch-acc">Switch Account</button>
           <button class="btn btn-outline btn-sm" id="btn-signout-acc">Sign Out</button>
@@ -1912,6 +2016,7 @@ function renderProfile(root) {
     </form>
   `;
 
+  bindVerificationBannerEvents(root);
   root.querySelector('#btn-switch-acc').addEventListener('click', () => openAuthModal((u) => { currentUser = u; syncStaffPortalVisibility(); renderHeaderActions(); render(true); }));
   root.querySelector('#btn-signout-acc')?.addEventListener('click', async () => { await unregisterFcmPushToken(); signOutUser((g) => { currentUser = g; syncStaffPortalVisibility(); renderHeaderActions(); render(true); }); });
   let profNewAddrCoords = { lat: null, lng: null };
@@ -1985,6 +2090,11 @@ function renderProfile(root) {
     if (SwadzyAPI.isLive && (!currentUser || currentUser.isGuest || !currentUser.uid)) {
       showToast('Please Sign In first to submit a support ticket.', 'info');
       openAuthModal((u) => { currentUser = u; syncStaffPortalVisibility(); renderHeaderActions(); render(true); });
+      return;
+    }
+    if (isUnverifiedEmailCustomer()) {
+      showToast('Please verify your email address before submitting a support ticket.', 'error');
+      openAuthModal((u) => { currentUser = u; syncStaffPortalVisibility(); renderHeaderActions(); render(true); }, { mode: 'verify', email: currentUser.email });
       return;
     }
     const subBtn = e.target.querySelector('button[type="submit"]');

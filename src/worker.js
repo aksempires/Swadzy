@@ -667,6 +667,165 @@ async function requireAuth(request, env, allowedRoles = []) {
   return { uid, role, claims };
 }
 
+// ==================== V4.2.0 CUSTOMER AUTH VERIFICATION & PROFILE SYNC ====================
+export function evaluateCustomerAuthClaims(claims) {
+  const rawProvider = String(claims?.firebase?.sign_in_provider || '').toLowerCase();
+  const isGoogle = rawProvider === 'google.com';
+  // Security Rule 1 & 2: Google identity is verified by Firebase; Email/Password requires email_verified === true
+  const emailVerified = isGoogle ? true : claims?.email_verified === true;
+  const authProvider = isGoogle
+    ? 'google'
+    : (rawProvider === 'password' ? 'password' : (rawProvider || 'password'));
+  const accountStatus = emailVerified ? 'ACTIVE' : 'PENDING_VERIFICATION';
+  const email = String(claims?.email || '').trim().toLowerCase();
+  const fullName = String(claims?.name || '').trim().slice(0, 80);
+  return { isGoogle, emailVerified, authProvider, accountStatus, email, fullName };
+}
+
+export function assertVerifiedCustomerForCommerce(claims, role = 'customer') {
+  if (role === 'superadmin') return;
+  const { emailVerified } = evaluateCustomerAuthClaims(claims);
+  if (!emailVerified) {
+    throw Object.assign(
+      new Error('Email verification required before placing an order or using Cash on Delivery (COD).'),
+      { status: 403, code: 'EMAIL_NOT_VERIFIED' }
+    );
+  }
+}
+
+async function handleCustomerAuthSync(request, env) {
+  const { uid, claims } = await requireAuth(request, env, ['customer']);
+  const b = await readJsonBody(request).catch(() => ({}));
+
+  // Security Rule 8: Never allow customers to assign Admin, Restaurant, Kitchen, or Rider roles
+  if (b.role !== undefined && String(b.role).trim().toLowerCase() !== 'customer') {
+    return json({ error: 'Forbidden: customers cannot assign privileged roles.', code: 'ROLE_ESCALATION_BLOCKED' }, 403, request, env);
+  }
+
+  const verifiedMeta = evaluateCustomerAuthClaims(claims);
+  const cleanFullName = String(
+    b.fullName || b.displayName || verifiedMeta.fullName || (verifiedMeta.email ? verifiedMeta.email.split('@')[0] : 'Customer')
+  ).trim().slice(0, 80);
+  const cleanPhone = b.phoneNumber !== undefined
+    ? sanitizePhoneForCall(b.phoneNumber)
+    : (b.phone !== undefined ? sanitizePhoneForCall(b.phone) : undefined);
+
+  const emailHash = verifiedMeta.email ? await sha256Hex(verifiedMeta.email) : null;
+  const emailIndexPath = emailHash ? `customer_email_index/${emailHash}` : null;
+
+  const MAX_SYNC_ATTEMPTS = 2;
+  for (let attempt = 0; attempt < MAX_SYNC_ATTEMPTS; attempt++) {
+    const transaction = await fsBeginTransaction(env);
+    try {
+      const [existingRaw, emailIdxRaw] = await Promise.all([
+        fsGetRaw(env, `customerProfiles/${uid}`, transaction),
+        emailIndexPath ? fsGetRaw(env, emailIndexPath, transaction) : Promise.resolve(null)
+      ]);
+      const existing = docToObj(existingRaw);
+      const emailIdx = docToObj(emailIdxRaw);
+
+      // Duplicate account guard: block a different UID from claiming an already-indexed customer email
+      if (emailIdx && emailIdx.uid && emailIdx.uid !== uid) {
+        await fsRollback(env, transaction);
+        return json({
+          error: 'A Swadzy account with this email already exists. Please sign in with your original login method.',
+          code: 'DUPLICATE_EMAIL_CONFLICT'
+        }, 409, request, env);
+      }
+
+      const nowIso = new Date().toISOString();
+      const nextAccountStatus = existing?.accountStatus === 'SUSPENDED'
+        ? 'SUSPENDED'
+        : verifiedMeta.accountStatus;
+
+      let nextProvider = verifiedMeta.authProvider;
+      if (existing?.authProvider && existing.authProvider !== verifiedMeta.authProvider) {
+        const set = new Set(String(existing.authProvider).split('+').concat([verifiedMeta.authProvider]).filter(Boolean));
+        nextProvider = set.has('google') && set.has('password') ? 'google+password' : verifiedMeta.authProvider;
+      }
+
+      const writes = [];
+      let finalProfile;
+
+      if (existingRaw && existing) {
+        const existingName = String(existing.fullName || existing.displayName || '').trim();
+        const emailPrefix = verifiedMeta.email ? verifiedMeta.email.split('@')[0] : '';
+        const effectiveName = (b.fullName && String(b.fullName).trim().length >= 2 && (!existingName || existingName === emailPrefix))
+          ? cleanFullName
+          : (existingName || cleanFullName);
+        const effectivePhone = cleanPhone !== undefined ? cleanPhone : (existing.phoneNumber || existing.phone || '');
+
+        const patch = {
+          fullName: effectiveName,
+          displayName: effectiveName,
+          email: verifiedMeta.email || existing.email || '',
+          emailVerified: verifiedMeta.emailVerified,
+          phoneNumber: effectivePhone,
+          phone: effectivePhone,
+          phoneVerified: existing.phoneVerified === true,
+          authProvider: nextProvider,
+          role: 'customer',
+          accountStatus: nextAccountStatus,
+          createdAt: existing.createdAt || nowIso,
+          updatedAt: nowIso
+        };
+        writes.push(makePatchWrite(env, `customerProfiles/${uid}`, patch, { updateTime: existingRaw.updateTime }));
+        finalProfile = { ...existing, ...patch, uid };
+      } else {
+        finalProfile = {
+          uid,
+          fullName: cleanFullName,
+          displayName: cleanFullName,
+          email: verifiedMeta.email,
+          emailVerified: verifiedMeta.emailVerified,
+          phoneNumber: cleanPhone || '',
+          phone: cleanPhone || '',
+          phoneVerified: false,
+          authProvider: nextProvider,
+          role: 'customer',
+          accountStatus: nextAccountStatus,
+          walletBalancePaise: 0,
+          savedAddresses: [],
+          favorites: [],
+          city: '',
+          zone: '',
+          orderCount: 0,
+          createdAt: nowIso,
+          updatedAt: nowIso
+        };
+        writes.push(makeUpdateWrite(env, `customerProfiles/${uid}`, finalProfile, { exists: false }));
+      }
+
+      if (emailIndexPath) {
+        const idxDoc = {
+          uid,
+          email: verifiedMeta.email,
+          authProvider: nextProvider,
+          createdAt: emailIdx?.createdAt || nowIso,
+          updatedAt: nowIso
+        };
+        writes.push(makeUpdateWrite(
+          env,
+          emailIndexPath,
+          idxDoc,
+          emailIdxRaw ? { updateTime: emailIdxRaw.updateTime } : { exists: false }
+        ));
+      }
+
+      await fsBatchWrite(env, writes, transaction);
+      return json({ ok: true, profile: finalProfile }, 200, request, env);
+    } catch (err) {
+      await fsRollback(env, transaction);
+      if (err.status === 409) {
+        if (attempt < MAX_SYNC_ATTEMPTS - 1) continue;
+        return json({ error: 'Profile sync conflict. Please retry.' }, 409, request, env);
+      }
+      throw err;
+    }
+  }
+  return json({ error: 'Profile sync conflict. Please retry.' }, 409, request, env);
+}
+
 function buildRiderJobDoc(orderId, { rOrd, cOrd, aOrd, rest = null, nowIso, assignedRiderUid = null, assignedRiderName = null, assignedRiderPhone = null, estimatedRiderPayPaise = 2500 }) {
   const src = cOrd || rOrd || aOrd || {};
   const paymentMethod = cOrd?.paymentMethod || 'COD';
@@ -873,9 +1032,14 @@ async function handleLogin(request, env) {
 
 // ==================== CUSTOMER PROFILE, ADDRESSES, WISHLIST & NOTIFICATIONS ====================
 async function handleCustomerProfileSave(request, env) {
-  const { uid, claims } = await requireAuth(request, env, ['customer', 'superadmin']);
+  const { uid, role, claims } = await requireAuth(request, env, ['customer', 'superadmin']);
   const b = await readJsonBody(request);
 
+  if (role !== 'superadmin' && b.role !== undefined && String(b.role).trim().toLowerCase() !== 'customer') {
+    return json({ error: 'Forbidden: customers cannot assign privileged roles.', code: 'ROLE_ESCALATION_BLOCKED' }, 403, request, env);
+  }
+
+  const verifiedMeta = evaluateCustomerAuthClaims(claims);
   const transaction = await fsBeginTransaction(env);
   try {
     const existingRaw = await fsGetRaw(env, `customerProfiles/${uid}`, transaction);
@@ -883,8 +1047,18 @@ async function handleCustomerProfileSave(request, env) {
     const nowIso = new Date().toISOString();
 
     const safePatch = { updatedAt: nowIso };
-    if (b.displayName !== undefined) safePatch.displayName = String(b.displayName || '').trim().slice(0, 80);
-    if (b.phone !== undefined) safePatch.phone = String(b.phone || '').trim().slice(0, 20);
+    const reqName = b.fullName !== undefined ? b.fullName : b.displayName;
+    if (reqName !== undefined) {
+      const cleanN = String(reqName || '').trim().slice(0, 80);
+      safePatch.fullName = cleanN;
+      safePatch.displayName = cleanN;
+    }
+    const reqPhone = b.phoneNumber !== undefined ? b.phoneNumber : b.phone;
+    if (reqPhone !== undefined) {
+      const cleanP = String(reqPhone || '').trim().slice(0, 20);
+      safePatch.phoneNumber = cleanP;
+      safePatch.phone = cleanP;
+    }
     if (b.city !== undefined) safePatch.city = String(b.city || '').trim().slice(0, 60);
     if (b.zone !== undefined) safePatch.zone = String(b.zone || '').trim().slice(0, 60);
     if (b.pushPermission !== undefined) safePatch.pushPermission = String(b.pushPermission).slice(0, 20);
@@ -916,14 +1090,23 @@ async function handleCustomerProfileSave(request, env) {
     } else {
       finalProfile = {
         uid,
-        email: claims.email || '',
-        displayName: claims.name || '',
+        fullName: verifiedMeta.fullName || '',
+        displayName: verifiedMeta.fullName || '',
+        email: verifiedMeta.email,
+        emailVerified: verifiedMeta.emailVerified,
+        phoneNumber: '',
+        phone: '',
+        phoneVerified: false,
+        authProvider: verifiedMeta.authProvider,
+        role: 'customer',
+        accountStatus: verifiedMeta.accountStatus,
         walletBalancePaise: 0,
         savedAddresses: [],
         favorites: [],
         city: '',
         zone: '',
         orderCount: 0,
+        createdAt: nowIso,
         ...safePatch
       };
       await fsBatchWrite(env, [
@@ -969,7 +1152,8 @@ async function handlePaymentConfig(request, env) {
 }
 
 async function handleRazorpayCreateOrder(request, env) {
-  const { uid } = await requireAuth(request, env, ['customer']);
+  const { uid, claims } = await requireAuth(request, env, ['customer']);
+  assertVerifiedCustomerForCommerce(claims, 'customer');
   if (!isOnlinePaymentEnabled(env)) {
     return json({ error: ONLINE_PAYMENT_DISABLED_MESSAGE }, 503, request, env);
   }
@@ -1009,7 +1193,8 @@ async function handleRazorpayCreateOrder(request, env) {
 }
 
 async function handleRazorpayVerify(request, env) {
-  const { uid } = await requireAuth(request, env, ['customer']);
+  const { uid, claims } = await requireAuth(request, env, ['customer']);
+  assertVerifiedCustomerForCommerce(claims, 'customer');
   if (!isOnlinePaymentEnabled(env)) {
     return json({ error: ONLINE_PAYMENT_DISABLED_MESSAGE }, 503, request, env);
   }
@@ -2613,6 +2798,7 @@ async function handleOrderQuote(request, env) {
 
 async function handleOrderCreate(request, env, ctx = null) {
   const { uid, claims } = await requireAuth(request, env, ['customer']);
+  assertVerifiedCustomerForCommerce(claims, 'customer');
   const b = await readJsonBody(request);
   const restaurantId = assertValidDocId(b.restaurantId, 'restaurantId');
   const items = Array.isArray(b.items) ? b.items : [];
@@ -2682,6 +2868,10 @@ async function handleOrderCreate(request, env, ctx = null) {
 
       const couponDoc = docToObj(couponRaw);
       const custProfile = docToObj(custProfileRaw);
+      if (custProfile?.accountStatus === 'SUSPENDED') {
+        await fsRollback(env, transaction);
+        return json({ error: 'Your account is suspended. Please contact Swadzy Support.', code: 'ACCOUNT_SUSPENDED' }, 403, request, env);
+      }
       if (cleanCouponCode && !couponDoc) {
         await fsRollback(env, transaction);
         return json({ error: 'Coupon not found or inactive.' }, 400, request, env);
@@ -2843,8 +3033,24 @@ async function handleOrderCreate(request, env, ctx = null) {
       }
 
       // Atomic customer profile orderCount & wallet deduction with updateTime / exists:false precondition
+      const verifiedMetaOrd = evaluateCustomerAuthClaims(claims);
       const nextProfile = {
-        ...(custProfile || { uid, email: claims.email || '', displayName: claims.name || '', savedAddresses: [], favorites: [] }),
+        ...(custProfile || {
+          uid,
+          fullName: verifiedMetaOrd.fullName || '',
+          displayName: verifiedMetaOrd.fullName || '',
+          email: verifiedMetaOrd.email,
+          emailVerified: verifiedMetaOrd.emailVerified,
+          phoneNumber: effectiveCustomerPhone,
+          phone: effectiveCustomerPhone,
+          phoneVerified: false,
+          authProvider: verifiedMetaOrd.authProvider,
+          role: 'customer',
+          accountStatus: verifiedMetaOrd.accountStatus,
+          savedAddresses: [],
+          favorites: [],
+          createdAt: nowIso
+        }),
         uid,
         orderCount: Number(custProfile?.orderCount || 0) + 1,
         walletBalancePaise: Math.max(0, Number(custProfile?.walletBalancePaise || 0) - pricing.walletUsedPaise),
@@ -3807,6 +4013,7 @@ async function handleRiderLocation(request, env) {
 
 async function handleCreateReview(request, env) {
   const { uid, claims } = await requireAuth(request, env, ['customer']);
+  assertVerifiedCustomerForCommerce(claims, 'customer');
   const b = await readJsonBody(request);
   const orderId = assertValidDocId(b.orderId, 'orderId');
   const rating = Math.round(Number(b.rating));
@@ -4143,7 +4350,7 @@ export default {
         if (request.method === 'GET' && url.pathname === '/api/health') {
           return json({
             ok: true,
-            version: '4.1.6',
+            version: '4.2.0',
             razorpayEnabled: isOnlinePaymentEnabled(env),
             fcmEnabled: isFcmVapidConfigured(env)
           }, 200, request, env);
@@ -4155,6 +4362,7 @@ export default {
         if (request.method === 'POST' && url.pathname === '/api/login') return await handleLogin(request, env);
 
         // Customer endpoints
+        if (request.method === 'POST' && url.pathname === '/api/customer/auth/sync') return await handleCustomerAuthSync(request, env);
         if (request.method === 'POST' && url.pathname === '/api/customer/profile') return await handleCustomerProfileSave(request, env);
         if (request.method === 'POST' && url.pathname === '/api/notifications/read') return await handleNotificationsRead(request, env);
         if (request.method === 'GET' && url.pathname === '/api/orders/my') return await handleCustomerOrdersMy(request, env);
@@ -4219,7 +4427,7 @@ export default {
       } catch (err) {
         const status = err.status || 500;
         const message = status >= 500 ? 'Internal server error.' : (err.message || 'Request error');
-        return json({ error: message }, status, request, env);
+        return json({ error: message, ...(status < 500 && err.code ? { code: err.code } : {}) }, status, request, env);
       }
     }
     return env.ASSETS.fetch(request);

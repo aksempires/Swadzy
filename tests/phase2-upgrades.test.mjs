@@ -288,7 +288,7 @@ setRaw('platformSettings/public', { brandName: 'Swadzy', taxBps: 0, platformFeeP
 const admTok = await mkTok('superadmin_primary', { role: 'superadmin', sessionVersion: 1 });
 const restTok = await mkTok('staff_r1', { role: 'restaurant', restaurantId: 'rest_1', sessionVersion: 1 });
 const ridTok = await mkTok('staff_rid1', { role: 'rider', riderId: 'rid_1', sessionVersion: 1 });
-const custTok = await mkTok('cust_p2', { email: 'cust@p2.test' });
+const custTok = await mkTok('cust_p2', { email: 'cust@p2.test', email_verified: true, firebase: { sign_in_provider: 'password' } });
 
 await test('Phase 2.4 Integration: FCM token register, push dispatch to customer/restaurant/rider + automatic pruning of dead tokens', async () => {
   const cfg = await api('/api/push/config', null, null, 'GET');

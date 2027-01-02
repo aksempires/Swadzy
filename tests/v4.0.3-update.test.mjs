@@ -241,7 +241,7 @@ await test('Update Test 9: Worker syncs rider/customer/restaurant phone & coords
   setRaw('riderProfiles/staff_rid1', { riderUid: 'staff_rid1', name: 'Ravi Rider', phone: '+91 9800011111', approvalStatus: 'approved', suspended: false, availability: true });
   setRaw('platformSettings/public', { brandName: 'Swadzy', taxBps: 0, platformFeePaise: 500, autoAssignRider: false });
 
-  const custTok = await mkTok('cust_1', { email: 'cust@u403.test' });
+  const custTok = await mkTok('cust_1', { email: 'cust@u403.test', email_verified: true, firebase: { sign_in_provider: 'password' } });
   const restTok = await mkTok('staff_r1', { role: 'restaurant', restaurantId: 'rest_1', sessionVersion: 1 });
   const ridTok = await mkTok('staff_rid1', { role: 'rider', riderId: 'rid_1', sessionVersion: 1 });
 

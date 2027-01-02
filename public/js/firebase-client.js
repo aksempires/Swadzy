@@ -16,6 +16,16 @@ export async function getFirebaseServices() {
     ]);
     const app = initializeApp(FIREBASE_CONFIG);
     const auth = authMod.getAuth(app);
+
+    // Ensure persistent login sessions across browser & mobile PWA restarts
+    try {
+      if (authMod.setPersistence && authMod.browserLocalPersistence) {
+        await authMod.setPersistence(auth, authMod.browserLocalPersistence);
+      }
+    } catch (_) {
+      // Fallback gracefully in restricted private-browsing contexts
+    }
+
     // BUG-01 FIX: Enable experimentalAutoDetectLongPolling so Android Chrome / mobile carrier networks
     // never silently stall real-time Firestore onSnapshot streams.
     let db;

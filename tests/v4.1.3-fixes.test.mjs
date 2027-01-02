@@ -182,7 +182,7 @@ const api = async (path, body, token = null, method = 'POST') => {
 
 setRaw('staff_sessions/superadmin_primary', { role: 'superadmin', sessionVersion: 1, disabled: false });
 const admTok = await mkTok('superadmin_primary', { role: 'superadmin', sessionVersion: 1 });
-const custTok = await mkTok('cust_v413', { email: 'cust@v413.test' });
+const custTok = await mkTok('cust_v413', { email: 'cust@v413.test', email_verified: true, firebase: { sign_in_provider: 'password' } });
 
 console.log('=== SWADZY V4.1.3 BEHAVIOURAL FIX TEST SUITE ===');
 

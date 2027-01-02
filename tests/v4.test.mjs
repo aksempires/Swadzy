@@ -282,7 +282,7 @@ harness.setRaw('platformSettings/public', { brandName: 'Swadzy', taxBps: 500, pl
 const admTok = await mkTok('superadmin_primary', { role: 'superadmin', sessionVersion: 1 });
 const restTok = await mkTok('staff_r1', { role: 'restaurant', restaurantId: 'rest_1', sessionVersion: 1 });
 const ridTok = await mkTok('staff_rid1', { role: 'rider', riderId: 'rid_1', sessionVersion: 1 });
-const custTok = await mkTok('cust_v4', { email: 'cust@v4.test' });
+const custTok = await mkTok('cust_v4', { email: 'cust@v4.test', email_verified: true, firebase: { sign_in_provider: 'password' } });
 
 await test('V4 Integration 1: Customer profile, addresses, favorites & wallet protection (cannot spoof balance)', async () => {
   const res = await api('/api/customer/profile', {

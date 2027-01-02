@@ -356,7 +356,7 @@ const restAToken = await makeToken('staff_rest_a', { role: 'restaurant', restaur
 const restBToken = await makeToken('staff_rest_b', { role: 'restaurant', restaurantId: 'rest_b', sessionVersion: 1 });
 const rider1Token = await makeToken('staff_rider_1', { role: 'rider', riderId: 'rider_1', sessionVersion: 1 });
 const rider2Token = await makeToken('staff_rider_2', { role: 'rider', riderId: 'rider_2', sessionVersion: 1 });
-const custToken = await makeToken('cust_1', { email: 'cust@example.com' });
+const custToken = await makeToken('cust_1', { email: 'cust@example.com', email_verified: true, firebase: { sign_in_provider: 'password' } });
 
 await test('Integration 1: Health check & security headers', async () => {
   const res = await api('/api/health', null, null, {}, 'GET');
