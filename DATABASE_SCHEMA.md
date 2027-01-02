@@ -1,4 +1,4 @@
-# SWADZY V5.0.0 — Firestore Database Architecture & Security Model
+# SWADZY V5.1.0 — Firestore Database Architecture & Security Model
 
 ## 1. Security-First Partitioning
 - **Zero Client Writes to Business Collections:** `firestore.rules` enforces `allow write: if false;` on all financial, order, catalog, profile, KYC, and settlement collections. All mutations pass through the Cloudflare Worker (`src/worker.js`) using the Firebase Admin Service Account.
@@ -12,7 +12,7 @@
 | `menuItems/{itemId}` | Public | Customer-facing catalog (`pricePaise`, `actualMarkupPaise`, `variants`, `addOns`, `veg`, `availability`, `stock`, `imageUrl`) |
 | `restaurantMenuItems/{itemId}` | Owner / Admin | Base restaurant pricing (`basePricePaise`, `variants`, `stock`) hidden from customers |
 | `restaurantOffers/{offerId}` | Public | Restaurant-created promotional offers linked to scoped coupons |
-| `customerProfiles/{uid}` | Owner / Admin | `fullName`, `displayName`, `email`, `emailVerified`, `phoneNumber`, `phone`, `phoneVerified`, `authProvider`, `role`, `accountStatus`, `walletBalancePaise`, `orderCount`, `savedAddresses`, `favorites`, `createdAt`, `updatedAt` |
+| `customerProfiles/{uid}` | Owner / Admin | `fullName`, `displayName`, `email`, `emailVerified`, `phoneNumber`, `phone`, `phoneVerified`, `authProvider`, `role`, `accountStatus`, `walletBalancePaise`, `orderCount`, `savedAddresses`, `favorites`, `allowRestaurantContact`, `createdAt`, `updatedAt` |
 | `customer_email_index/{sha256}` | Worker Only | `uid`, `email`, `authProvider` — atomic duplicate-email protection |
 | `customerOrders/{orderId}` | Customer / Admin | Full bill breakup, delivery OTP, payment/refund status (`refundId`, `refundAmountPaise`, `refundStatus`), assigned rider contact |
 | `restaurantOrders/{orderId}` | Restaurant/KDS/Admin | Base subtotal, commission, pickup OTP, KDS priority & prep estimate |

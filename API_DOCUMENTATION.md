@@ -6,7 +6,7 @@ Protected routes require `Authorization: Bearer <Firebase_ID_Token>` verified cr
 ## Public & Media Endpoints
 | Method | Endpoint | Auth | Purpose |
 | :--- | :--- | :--- | :--- |
-| `GET` | `/api/health` | Public | Health check (`version: "5.0.0"`, `razorpayEnabled`, `fcmEnabled`, `mediaUploadEnabled`) |
+| `GET` | `/api/health` | Public | Health check (`version: "5.1.0"`, `razorpayEnabled`, `fcmEnabled`, `mediaUploadEnabled`) |
 | `GET` | `/api/payments/config` | Public | Active payment methods (COD default; Razorpay gated by `ENABLE_ONLINE_PAYMENT`) |
 | `GET` | `/api/push/config` | Public | Returns FCM public VAPID key when configured |
 | `GET` | `/api/media/:mediaId` | Public | Serves uploaded JPEG/PNG/WebP assets with immutable cache headers |
@@ -20,8 +20,8 @@ Protected routes require `Authorization: Bearer <Firebase_ID_Token>` verified cr
 | `POST` | `/api/customer/auth/sync` | `customer` | Creates/syncs customer profile (`customerProfiles/{uid}`) & `customer_email_index`, prevents duplicate emails & role escalation |
 | `POST` | `/api/customer/profile` | `customer`, `superadmin` | Transactional update of `fullName`, `phoneNumber`, `savedAddresses`, `favorites`, `city`, `zone` |
 | `GET` | `/api/orders/my` | `customer`, `superadmin` | Scalable `:runQuery` fallback fetch of customer's orders & live rider locations |
-| `POST` | `/api/orders/quote` | `customer` | Server-authoritative bill breakdown (base delivery, distance surcharge, peak hour, platform fee, tax, coupon, wallet) |
-| `POST` | `/api/orders/create` | Verified `customer` | Atomic transactional order creation (blocks unverified Email/Password with `403 EMAIL_NOT_VERIFIED`), stock decrement, coupon budget, wallet debit, idempotency |
+| `POST` | `/api/orders/quote` | `customer` | Server-authoritative bill breakdown (base delivery, distance surcharge, eco discount if configured, delivery tip, peak hour, platform fee, tax, coupon, wallet) |
+| `POST` | `/api/orders/create` | Verified `customer` | Atomic transactional order creation (supports `deliveryTipPaise`, `deliveryType`, `cutleryRequested`, `deliveryInstructions`, `receiverDetails`; blocks unverified Email/Password with `403 EMAIL_NOT_VERIFIED`) |
 | `POST` | `/api/orders/cancel` | `customer`, `superadmin` | Cancels eligible orders, restores stock/coupon/orderCount/wallet once, frees assigned rider |
 | `POST` | `/api/reviews/create` | Verified `customer` | Transactional rating & review for delivered orders |
 | `POST` | `/api/payments/razorpay/create-order` | Verified `customer` | Creates Razorpay order (when `ENABLE_ONLINE_PAYMENT="true"`) |

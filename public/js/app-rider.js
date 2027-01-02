@@ -362,7 +362,7 @@ function render(mismatchInfo = null) {
           <td>${formatINR(c.balanceAfterPaise)}</td>
         </tr>`).join('') : '<tr><td colspan="5">No COD ledger entries yet.</td></tr>'}
       </tbody></table></div>`;
-  } else {
+  } else if (activeTab === 'history') {
     root.innerHTML = `
       <h2 style="margin:0 0 10px">Delivery History (${myHistory.length})</h2>
       ${tabsHtml}

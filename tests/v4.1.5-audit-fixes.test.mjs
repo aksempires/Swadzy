@@ -257,11 +257,11 @@ await test('AUDIT-07: /api/push/unregister removes device token cleanly on logou
   assert.deepEqual(getPlain('push_tokens/cust_v415').tokens, []);
 });
 
-await test('V4.1.5 Health Check: /api/health reports current package version 5.0.0 and keeps razorpayEnabled false by default', async () => {
+await test('V4.1.5 Health Check: /api/health reports current package version 5.1.0 and keeps razorpayEnabled false by default', async () => {
   const res = await worker.fetch(new Request('https://swadzy.v415/api/health'), env);
   const data = await res.json();
   assert.equal(res.status, 200);
-  assert.equal(data.version, '5.0.0');
+  assert.equal(data.version, '5.1.0');
   assert.equal(data.razorpayEnabled, false);
 });
 

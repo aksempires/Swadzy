@@ -843,6 +843,8 @@ function buildRiderJobDoc(orderId, { rOrd, cOrd, aOrd, rest = null, nowIso, assi
     customerPhone: sanitizePhoneForCall(cOrd?.deliveryAddressSnapshot?.phone || cOrd?.customerPhone || ''),
     deliveryAddressSnapshot: cOrd?.deliveryAddressSnapshot || { line1: 'Customer address pending' },
     customerInstructions: cOrd?.customerInstructions || rOrd?.customerInstructions || '',
+    deliveryInstructions: cOrd?.deliveryInstructions || '',
+    receiverDetails: cOrd?.receiverDetails || null,
     amountToCollectPaise: paymentMethod === 'COD' ? totalPaise : 0,
     paymentMethod,
     distanceKm: cOrd?.distanceKm ?? aOrd?.distanceKm ?? null,
@@ -1066,6 +1068,7 @@ async function handleCustomerProfileSave(request, env) {
     if (b.zone !== undefined) safePatch.zone = String(b.zone || '').trim().slice(0, 60);
     if (b.pushPermission !== undefined) safePatch.pushPermission = String(b.pushPermission).slice(0, 20);
     if (b.fcmToken !== undefined) safePatch.fcmToken = String(b.fcmToken || '').slice(0, 300);
+    if (typeof b.allowRestaurantContact === 'boolean') safePatch.allowRestaurantContact = b.allowRestaurantContact;
 
     if (Array.isArray(b.savedAddresses)) {
       const cityFallback = safePatch.city !== undefined ? safePatch.city : (existing?.city || '');
@@ -2774,7 +2777,9 @@ async function handleOrderQuote(request, env) {
     customerAddress: cleanAddress,
     customerOrderCount: Number(custProfile?.orderCount || 0),
     walletBalancePaise: Number(custProfile?.walletBalancePaise || 0),
-    useWallet: Boolean(b.useWallet)
+    useWallet: Boolean(b.useWallet),
+    deliveryTipPaise: b.deliveryTipPaise !== undefined ? b.deliveryTipPaise : 0,
+    deliveryType: b.deliveryType || 'STANDARD'
   });
 
   const shopLocationUnverified = isDefaultLegacyRewaCoords(rest?.lat, rest?.lng, rest?.locationVerified === true);
@@ -2793,6 +2798,9 @@ async function handleOrderQuote(request, env) {
       baseDeliveryFeePaise: pricing.baseDeliveryFeePaise,
       distanceSurchargePaise: pricing.distanceSurchargePaise,
       deliveryFeePaise: pricing.deliveryFeePaise,
+      deliveryType: pricing.deliveryType,
+      ecoDiscountPaise: pricing.ecoDiscountPaise,
+      deliveryTipPaise: pricing.deliveryTipPaise,
       peakHourChargePaise: pricing.peakHourChargePaise,
       platformFeePaise: pricing.platformFeePaise,
       taxBps: pricing.taxBps,
@@ -2849,6 +2857,12 @@ async function handleOrderCreate(request, env, ctx = null) {
   const uniqueItemIds = [...new Set(items.map((line) => assertValidDocId(line?.itemId, 'itemId')))];
   const cleanCouponCode = b.couponCode ? assertValidDocId(String(b.couponCode).trim().toUpperCase(), 'couponCode') : null;
   const instructions = String(b.customerInstructions || '').trim().slice(0, 300);
+  const deliveryInstructions = String(b.deliveryInstructions || '').trim().slice(0, 200);
+  const cutleryRequested = Boolean(b.cutleryRequested);
+  const rawRec = b.receiverDetails && typeof b.receiverDetails === 'object' ? b.receiverDetails : null;
+  const receiverName = rawRec ? String(rawRec.name || '').trim().slice(0, 80) : '';
+  const receiverPhone = rawRec ? sanitizePhoneForCall(rawRec.phone || '') : '';
+  const receiverDetails = (receiverName || receiverPhone) ? { name: receiverName, phone: receiverPhone } : null;
 
   const MAX_TX_ATTEMPTS = 3;
   for (let attempt = 0; attempt < MAX_TX_ATTEMPTS; attempt++) {
@@ -2895,7 +2909,9 @@ async function handleOrderCreate(request, env, ctx = null) {
         customerAddress: cleanAddress,
         customerOrderCount: Number(custProfile?.orderCount || 0),
         walletBalancePaise: Number(custProfile?.walletBalancePaise || 0),
-        useWallet: Boolean(b.useWallet)
+        useWallet: Boolean(b.useWallet),
+        deliveryTipPaise: b.deliveryTipPaise !== undefined ? b.deliveryTipPaise : 0,
+        deliveryType: b.deliveryType || 'STANDARD'
       });
 
       // Issue 2: If client supplied a quoted expectedTotalPaise, verify total still matches the quote
@@ -2917,6 +2933,9 @@ async function handleOrderCreate(request, env, ctx = null) {
               baseDeliveryFeePaise: pricing.baseDeliveryFeePaise,
               distanceSurchargePaise: pricing.distanceSurchargePaise,
               deliveryFeePaise: pricing.deliveryFeePaise,
+              deliveryType: pricing.deliveryType,
+              ecoDiscountPaise: pricing.ecoDiscountPaise,
+              deliveryTipPaise: pricing.deliveryTipPaise,
               peakHourChargePaise: pricing.peakHourChargePaise,
               platformFeePaise: pricing.platformFeePaise,
               taxBps: pricing.taxBps,
@@ -2955,10 +2974,12 @@ async function handleOrderCreate(request, env, ctx = null) {
           itemSnapshots: pricing.custItems,
           subtotalPaise: pricing.subtotalPaise, discountPaise: pricing.discountPaise, couponCode: pricing.appliedCoupon,
           distanceKm: pricing.distanceKm, baseDeliveryFeePaise: pricing.baseDeliveryFeePaise, distanceSurchargePaise: pricing.distanceSurchargePaise, deliveryFeePaise: pricing.deliveryFeePaise,
+          deliveryType: pricing.deliveryType, ecoDiscountPaise: pricing.ecoDiscountPaise, deliveryTipPaise: pricing.deliveryTipPaise,
           peakHourChargePaise: pricing.peakHourChargePaise, platformFeePaise: pricing.platformFeePaise,
           taxPaise: pricing.taxPaise, grossTotalPaise: pricing.grossTotalPaise,
           walletUsedPaise: pricing.walletUsedPaise, totalPaise: pricing.totalPaise,
           deliveryAddressSnapshot: finalAddressSnapshot, customerInstructions: instructions,
+          deliveryInstructions, cutleryRequested, receiverDetails,
           paymentMethod: pricing.totalPaise === 0 ? 'WALLET' : paymentMethod,
           paymentStatus: initialPayStatus, orderStatus: initialOrderStatus,
           inventoryRestored: false, walletRefunded: false,
@@ -2971,7 +2992,7 @@ async function handleOrderCreate(request, env, ctx = null) {
           restaurantLat: restLat, restaurantLng: restLng, restaurantPhone: restPhone,
           itemSnapshots: pricing.restItems, baseSubtotalPaise: pricing.baseSubtotalPaise,
           commissionPaise: pricing.commissionPaise, restaurantNetPayoutPaise: pricing.restaurantNetPayoutPaise,
-          customerInstructions: instructions, orderStatus: initialOrderStatus, priority: 'NORMAL',
+          customerInstructions: instructions, cutleryRequested, orderStatus: initialOrderStatus, priority: 'NORMAL',
           inventoryRestored: false,
           preparationEstimateMins: Number(rest.defaultPrepMins || 20),
           pickupOtp, pickupOtpExpiresAtMs: otpExpiresAtMs, pickupOtpAttempts: 0, pickupOtpUsed: false,
@@ -2982,7 +3003,7 @@ async function handleOrderCreate(request, env, ctx = null) {
           items: pricing.adminItems, baseSubtotalPaise: pricing.baseSubtotalPaise,
           sellingSubtotalPaise: pricing.subtotalPaise, discountPaise: pricing.discountPaise,
           couponCode: pricing.appliedCoupon, distanceKm: pricing.distanceKm,
-          baseDeliveryFeePaise: pricing.baseDeliveryFeePaise, distanceSurchargePaise: pricing.distanceSurchargePaise, deliveryFeePaise: pricing.deliveryFeePaise, peakHourChargePaise: pricing.peakHourChargePaise,
+          baseDeliveryFeePaise: pricing.baseDeliveryFeePaise, distanceSurchargePaise: pricing.distanceSurchargePaise, deliveryFeePaise: pricing.deliveryFeePaise, deliveryType: pricing.deliveryType, ecoDiscountPaise: pricing.ecoDiscountPaise, deliveryTipPaise: pricing.deliveryTipPaise, peakHourChargePaise: pricing.peakHourChargePaise,
           platformFeePaise: pricing.platformFeePaise, taxPaise: pricing.taxPaise,
           grossTotalPaise: pricing.grossTotalPaise, walletUsedPaise: pricing.walletUsedPaise,
           totalPaise: pricing.totalPaise, marginPaise: pricing.marginPaise,
@@ -3110,7 +3131,7 @@ async function handleOrderCreate(request, env, ctx = null) {
       return json({
         ok: true, orderId,
         subtotalPaise: pricing.subtotalPaise, discountPaise: pricing.discountPaise,
-        distanceKm: pricing.distanceKm, baseDeliveryFeePaise: pricing.baseDeliveryFeePaise, distanceSurchargePaise: pricing.distanceSurchargePaise, deliveryFeePaise: pricing.deliveryFeePaise, peakHourChargePaise: pricing.peakHourChargePaise,
+        distanceKm: pricing.distanceKm, baseDeliveryFeePaise: pricing.baseDeliveryFeePaise, distanceSurchargePaise: pricing.distanceSurchargePaise, deliveryFeePaise: pricing.deliveryFeePaise, deliveryType: pricing.deliveryType, ecoDiscountPaise: pricing.ecoDiscountPaise, deliveryTipPaise: pricing.deliveryTipPaise, peakHourChargePaise: pricing.peakHourChargePaise,
         platformFeePaise: pricing.platformFeePaise, taxPaise: pricing.taxPaise,
         walletUsedPaise: pricing.walletUsedPaise, totalPaise: pricing.totalPaise,
         paymentMethod: pricing.totalPaise === 0 ? 'WALLET' : paymentMethod,
@@ -5135,7 +5156,7 @@ export default {
         if (request.method === 'GET' && url.pathname === '/api/health') {
           return json({
             ok: true,
-            version: '5.0.0',
+            version: '5.1.0',
             razorpayEnabled: isOnlinePaymentEnabled(env),
             fcmEnabled: isFcmVapidConfigured(env),
             mediaUploadEnabled: true

@@ -390,6 +390,8 @@ export function calculateOrderPricing({
   customerOrderCount = 0,
   walletBalancePaise = 0,
   useWallet = false,
+  deliveryTipPaise = 0,
+  deliveryType = 'STANDARD',
   nowDate = new Date()
 }) {
   if (!rest || !rest.isOpen || rest.approvalStatus !== 'approved' || rest.suspended === true) {
@@ -562,12 +564,25 @@ export function calculateOrderPricing({
   }
 
   const deliveryCalc = computeDeliveryFeePaise({ rest, customerAddress, platformSettings });
+  const cleanDeliveryType = String(deliveryType || 'STANDARD').trim().toUpperCase() === 'ECO' ? 'ECO' : 'STANDARD';
+  const configuredEcoDiscount = Math.max(0, Math.round(Number(platformSettings?.ecoDeliveryDiscountPaise || 0)));
+  const ecoDiscountPaise = cleanDeliveryType === 'ECO'
+    ? Math.min(configuredEcoDiscount, deliveryCalc.deliveryFeePaise)
+    : 0;
+  const effectiveDeliveryFeePaise = Math.max(0, deliveryCalc.deliveryFeePaise - ecoDiscountPaise);
+
+  const rawTip = Number(deliveryTipPaise ?? 0);
+  if (!Number.isFinite(rawTip) || rawTip < 0 || rawTip > 50000) {
+    throw Object.assign(new Error('Delivery tip must be between ₹0 and ₹500.'), { status: 400 });
+  }
+  const cleanTipPaise = Math.round(rawTip);
+
   const peakHourChargePaise = computePeakHourChargePaise(platformSettings, nowDate);
   const platformFeePaise = Math.max(0, Math.round(Number(platformSettings?.platformFeePaise ?? 500)));
   const taxBps = Math.max(0, Math.min(5000, Math.round(Number(platformSettings?.taxBps ?? 500))));
   const taxablePaise = Math.max(0, custSub - discountPaise);
   const taxPaise = Math.round((taxablePaise * taxBps) / 10000);
-  const grossTotalPaise = taxablePaise + deliveryCalc.deliveryFeePaise + peakHourChargePaise + platformFeePaise + taxPaise;
+  const grossTotalPaise = taxablePaise + effectiveDeliveryFeePaise + peakHourChargePaise + platformFeePaise + taxPaise + cleanTipPaise;
 
   const availWallet = Math.max(0, Math.round(Number(walletBalancePaise || 0)));
   const walletUsedPaise = useWallet && availWallet > 0 ? Math.min(availWallet, grossTotalPaise) : 0;
@@ -590,8 +605,11 @@ export function calculateOrderPricing({
     appliedCoupon,
     distanceKm: deliveryCalc.distanceKm,
     baseDeliveryFeePaise: deliveryCalc.baseDeliveryFeePaise,
-    deliveryFeePaise: deliveryCalc.deliveryFeePaise,
+    deliveryFeePaise: effectiveDeliveryFeePaise,
     distanceSurchargePaise: deliveryCalc.distanceSurchargePaise,
+    deliveryType: cleanDeliveryType,
+    ecoDiscountPaise,
+    deliveryTipPaise: cleanTipPaise,
     peakHourChargePaise,
     platformFeePaise,
     taxBps,
@@ -604,6 +622,6 @@ export function calculateOrderPricing({
     commissionPaise: comm.commissionPaise,
     restaurantNetPayoutPaise: comm.restaurantNetPayoutPaise,
     platformRevenuePaise: comm.platformGrossRevenuePaise + platformFeePaise + peakHourChargePaise,
-    estimatedRiderPayPaise: riderPay.totalRiderPayPaise
+    estimatedRiderPayPaise: riderPay.totalRiderPayPaise + cleanTipPaise
   };
 }
