@@ -174,10 +174,11 @@ export function validateSafeImageUrl(url, label = 'Image URL') {
     throw Object.assign(new Error(`${label} contains invalid characters.`), { status: 400 });
   }
   if (/^https?:\/\//i.test(clean)) return clean;
+  if (/^\/api\/media\/[A-Za-z0-9_-]{4,96}$/.test(clean)) return clean;
   if (/^\/assets\/[A-Za-z0-9_./-]+$/.test(clean) && !clean.includes('..') && !clean.startsWith('//')) {
     return clean;
   }
-  throw Object.assign(new Error(`${label} must start with https://, http://, or /assets/`), { status: 400 });
+  throw Object.assign(new Error(`${label} must start with https://, http://, /assets/, or /api/media/`), { status: 400 });
 }
 
 export function generateSecureId(prefix = 'id') {
@@ -671,15 +672,17 @@ async function requireAuth(request, env, allowedRoles = []) {
 export function evaluateCustomerAuthClaims(claims) {
   const rawProvider = String(claims?.firebase?.sign_in_provider || '').toLowerCase();
   const isGoogle = rawProvider === 'google.com';
-  // Security Rule 1 & 2: Google identity is verified by Firebase; Email/Password requires email_verified === true
-  const emailVerified = isGoogle ? true : claims?.email_verified === true;
+  const isPhone = rawProvider === 'phone';
+  // Security Rule 1 & 2: Google & Firebase Phone OTP identities are verified by Firebase; Email/Password requires email_verified === true
+  const emailVerified = (isGoogle || isPhone) ? true : claims?.email_verified === true;
   const authProvider = isGoogle
     ? 'google'
-    : (rawProvider === 'password' ? 'password' : (rawProvider || 'password'));
+    : (isPhone ? 'phone' : (rawProvider === 'password' ? 'password' : (rawProvider || 'password')));
   const accountStatus = emailVerified ? 'ACTIVE' : 'PENDING_VERIFICATION';
   const email = String(claims?.email || '').trim().toLowerCase();
+  const phoneNumber = sanitizePhoneForCall(claims?.phone_number || '');
   const fullName = String(claims?.name || '').trim().slice(0, 80);
-  return { isGoogle, emailVerified, authProvider, accountStatus, email, fullName };
+  return { isGoogle, isPhone, emailVerified, phoneVerified: isPhone, phoneNumber, authProvider, accountStatus, email, fullName };
 }
 
 export function assertVerifiedCustomerForCommerce(claims, role = 'customer') {
@@ -1576,7 +1579,12 @@ async function handleRestaurantProfileUpdate(request, env) {
   if (b.logoUrl !== undefined) patch.logoUrl = checkUrl(b.logoUrl, 'Logo URL');
   if (b.bannerUrl !== undefined) { const u = checkUrl(b.bannerUrl, 'Banner URL'); patch.bannerUrl = u; patch.imageUrl = u; }
   if (b.imageUrl !== undefined) patch.imageUrl = checkUrl(b.imageUrl);
-  if (typeof b.isOpen === 'boolean') patch.isOpen = b.isOpen;
+  if (typeof b.isOpen === 'boolean') {
+    if (b.isOpen === true && role !== 'superadmin' && existing.approvalStatus !== 'approved') {
+      return json({ error: 'Your restaurant is pending Admin KYC verification and cannot go live yet.' }, 403, request, env);
+    }
+    patch.isOpen = b.isOpen;
+  }
   if (b.defaultPrepMins !== undefined) patch.defaultPrepMins = parseStrictFiniteNumber(b.defaultPrepMins, 'defaultPrepMins', { min: 5, max: 120 });
   if (b.deliveryRadiusKm !== undefined) patch.deliveryRadiusKm = parseStrictFiniteNumber(b.deliveryRadiusKm, 'deliveryRadiusKm', { min: 0, max: 50, round: false });
   if (b.minimumOrderPaise !== undefined) patch.minimumOrderPaise = parseStrictFiniteNumber(b.minimumOrderPaise, 'minimumOrderPaise', { min: 0, max: 10000000 });
@@ -3321,11 +3329,51 @@ async function handleOrderStatus(request, env, ctx = null) {
     const assignedRiderPhone = verifiedAutoRider ? sanitizePhoneForCall(verifiedAutoRider.phone || '') : null;
 
     let restoreResult = { writes: [], restoredInventory: false, walletRefundPaise: 0 };
+    let autoRefundId = null;
+    let autoRefundAmountPaise = 0;
+    let autoRefundMode = null;
+    let autoRefundStatus = null;
+    let gatewayRefundId = null;
+    let extraGatewayWalletCreditPaise = 0;
+
     if (nextStatus === 'REJECTED') {
       restoreResult = await buildOrderRestorationWrites({
         env, transaction, orderId, cOrd, rOrd, nowIso,
         refundReason: `Auto wallet refund for rejected Order #${orderId}`
       });
+
+      const isOnlinePaid = Boolean(
+        cOrd &&
+        cOrd.paymentStatus === 'PAID' &&
+        cOrd.paymentMethod === 'RAZORPAY' &&
+        Number(cOrd.totalPaise || 0) > 0 &&
+        !cOrd.refundId
+      );
+
+      if (isOnlinePaid) {
+        const paidAmt = Math.round(Number(cOrd.totalPaise || 0));
+        if (cOrd.razorpayPaymentId && isOnlinePaymentEnabled(env)) {
+          const rzpRef = await createRazorpayRefund(env, {
+            paymentId: cOrd.razorpayPaymentId,
+            amountPaise: paidAmt,
+            notes: { orderId, reason: 'Restaurant rejected order' }
+          });
+          gatewayRefundId = rzpRef.id || null;
+          autoRefundMode = 'RAZORPAY';
+          autoRefundStatus = 'PROCESSED';
+        } else {
+          extraGatewayWalletCreditPaise = paidAmt;
+          autoRefundMode = 'WALLET';
+          autoRefundStatus = 'PROCESSED';
+        }
+        autoRefundAmountPaise = paidAmt + restoreResult.walletRefundPaise;
+        autoRefundId = generateSecureId('ref');
+      } else if (restoreResult.walletRefundPaise > 0 && cOrd && !cOrd.refundId) {
+        autoRefundAmountPaise = restoreResult.walletRefundPaise;
+        autoRefundMode = 'WALLET';
+        autoRefundStatus = 'PROCESSED';
+        autoRefundId = generateSecureId('ref');
+      }
     }
 
     const rPatch = { orderStatus: effectiveStatus, updatedAt: nowIso };
@@ -3340,16 +3388,86 @@ async function handleOrderStatus(request, env, ctx = null) {
       const cPatch = { orderStatus: effectiveStatus, updatedAt: nowIso };
       if (prepMins !== null) cPatch.preparationEstimateMins = prepMins;
       if (assignedRiderUid) { cPatch.assignedRiderUid = assignedRiderUid; cPatch.assignedRiderName = assignedRiderName; cPatch.assignedRiderPhone = assignedRiderPhone; }
-      if (restoreResult.walletRefundPaise > 0) cPatch.walletRefunded = true;
+      if (restoreResult.walletRefundPaise > 0 || extraGatewayWalletCreditPaise > 0) cPatch.walletRefunded = true;
       if (restoreResult.restoredInventory) cPatch.inventoryRestored = true;
+      if (autoRefundId) {
+        cPatch.paymentStatus = 'REFUNDED';
+        cPatch.refundId = autoRefundId;
+        cPatch.refundAmountPaise = autoRefundAmountPaise;
+        cPatch.refundMode = autoRefundMode;
+        cPatch.refundStatus = autoRefundStatus;
+      }
       writes.push(makePatchWrite(env, `customerOrders/${orderId}`, cPatch, { updateTime: cDoc.updateTime }));
     }
     if (aOrd) {
       const aPatch = { orderStatus: effectiveStatus, updatedAt: nowIso };
       if (assignedRiderUid) aPatch.assignedRiderUid = assignedRiderUid;
+      if (nextStatus === 'REJECTED') {
+        aPatch.riderPayPaise = 0;
+        aPatch.estimatedRiderPayPaise = 0;
+      }
+      if (autoRefundId) {
+        aPatch.paymentStatus = 'REFUNDED';
+        aPatch.refundId = autoRefundId;
+        aPatch.refundAmountPaise = autoRefundAmountPaise;
+        aPatch.refundMode = autoRefundMode;
+        aPatch.refundStatus = autoRefundStatus;
+      }
       writes.push(makePatchWrite(env, `adminOrders/${orderId}`, aPatch));
     }
     writes.push(...restoreResult.writes);
+
+    if (nextStatus === 'REJECTED') {
+      writes.push(makeDeleteWrite(env, `riderJobs/${orderId}`));
+      if (extraGatewayWalletCreditPaise > 0 && cOrd?.customerUid) {
+        const profDocEx = await fsGetRaw(env, `customerProfiles/${cOrd.customerUid}`, transaction);
+        const profEx = profDocEx ? docToObj(profDocEx) : { uid: cOrd.customerUid, walletBalancePaise: 0, savedAddresses: [], favorites: [] };
+        const nextBalEx = Math.max(0, Math.round(Number(profEx.walletBalancePaise || 0))) + extraGatewayWalletCreditPaise;
+        const wIdEx = generateSecureId('wlt');
+        const existingProfWriteIdx = writes.findIndex((w) => w.update?.name === fsDocName(env, `customerProfiles/${cOrd.customerUid}`));
+        if (existingProfWriteIdx >= 0) {
+          const prevFields = fromFsValue({ mapValue: { fields: writes[existingProfWriteIdx].update.fields } }) || {};
+          const mergedBal = Math.max(0, Math.round(Number(prevFields.walletBalancePaise || 0))) + extraGatewayWalletCreditPaise;
+          writes[existingProfWriteIdx] = makeUpdateWrite(
+            env,
+            `customerProfiles/${cOrd.customerUid}`,
+            { ...prevFields, walletBalancePaise: mergedBal, updatedAt: nowIso },
+            writes[existingProfWriteIdx].currentDocument
+          );
+          writes.push(makeUpdateWrite(env, `walletLedger/${wIdEx}`, {
+            entryId: wIdEx, customerUid: cOrd.customerUid, type: 'REFUND_CREDIT',
+            amountPaise: extraGatewayWalletCreditPaise, balanceAfterPaise: mergedBal,
+            reason: `Auto refund for rejected paid Order #${orderId}`, orderId, createdAt: nowIso
+          }));
+        } else {
+          writes.push(makeUpdateWrite(
+            env,
+            `customerProfiles/${cOrd.customerUid}`,
+            { ...profEx, uid: cOrd.customerUid, walletBalancePaise: nextBalEx, updatedAt: nowIso },
+            profDocEx ? { updateTime: profDocEx.updateTime } : { exists: false }
+          ));
+          writes.push(makeUpdateWrite(env, `walletLedger/${wIdEx}`, {
+            entryId: wIdEx, customerUid: cOrd.customerUid, type: 'REFUND_CREDIT',
+            amountPaise: extraGatewayWalletCreditPaise, balanceAfterPaise: nextBalEx,
+            reason: `Auto refund for rejected paid Order #${orderId}`, orderId, createdAt: nowIso
+          }));
+        }
+      }
+      if (autoRefundId && cOrd?.customerUid) {
+        writes.push(makeUpdateWrite(env, `refunds/${autoRefundId}`, {
+          refundId: autoRefundId,
+          orderId,
+          customerUid: cOrd.customerUid,
+          mode: autoRefundMode,
+          amountPaise: autoRefundAmountPaise,
+          reason: 'Automatic refund: Restaurant rejected order',
+          gatewayRefundId,
+          status: autoRefundStatus,
+          createdBy: 'system_auto_reject',
+          createdAt: nowIso
+        }, { exists: false }));
+      }
+    }
 
     if (nextStatus === 'READY_FOR_PICKUP') {
       const restDoc = rOrd.restaurantId ? await fsGet(env, `restaurants/${rOrd.restaurantId}`, transaction) : null;
@@ -3415,7 +3533,11 @@ async function handleOrderStatus(request, env, ctx = null) {
     return json({
       ok: true, orderId, orderStatus: effectiveStatus,
       autoAssignedRiderUid: assignedRiderUid,
-      walletRefundedPaise: restoreResult.walletRefundPaise,
+      walletRefundedPaise: restoreResult.walletRefundPaise + extraGatewayWalletCreditPaise,
+      refundId: autoRefundId,
+      refundAmountPaise: autoRefundAmountPaise,
+      refundMode: autoRefundMode,
+      refundStatus: autoRefundStatus,
       inventoryRestored: restoreResult.restoredInventory
     }, 200, request, env);
   } catch (err) {
@@ -4339,6 +4461,669 @@ async function handleAdminDailyReport(request, env) {
   return json({ ok: true, report }, 200, request, env);
 }
 
+
+// ==================== SWADZY V5.0.0: SELF-SERVICE PARTNER ONBOARDING & KYC VERIFICATION ====================
+async function checkPublicRegisterRateLimit(request, env) {
+  const cfIp = String(request.headers.get('CF-Connecting-IP') || '').trim();
+  const fwdIp = String(request.headers.get('X-Forwarded-For') || '').split(',')[0].trim();
+  const clientIp = cfIp || fwdIp || 'local_unknown';
+  const ipHash = await sha256Hex(`reg:${clientIp}`);
+  const rlPath = `login_rate_limits/reg_${ipHash}`;
+  const doc = await fsGet(env, rlPath);
+  const nowMs = Date.now();
+  const count = (doc && doc.resetAtMs && nowMs < Number(doc.resetAtMs)) ? Number(doc.count || 0) : 0;
+  if (count >= 10) {
+    throw Object.assign(new Error('Too many registration attempts from this network. Please try again later.'), { status: 429 });
+  }
+  await fsBatchWrite(env, [
+    makeUpdateWrite(env, rlPath, {
+      count: count + 1,
+      resetAtMs: (doc && doc.resetAtMs && nowMs < Number(doc.resetAtMs)) ? Number(doc.resetAtMs) : (nowMs + 3600 * 1000)
+    })
+  ]);
+}
+
+async function handlePublicRestaurantRegister(request, env, ctx = null) {
+  await checkPublicRegisterRateLimit(request, env);
+  const b = await readJsonBody(request);
+  const name = String(b.name || '').trim().slice(0, 100);
+  const ownerName = String(b.ownerName || '').trim().slice(0, 80);
+  const address = String(b.address || '').trim().slice(0, 220);
+  const city = String(b.city || '').trim().slice(0, 60);
+  const phone = sanitizePhoneForCall(b.phone || '');
+  const email = String(b.email || '').trim().toLowerCase();
+  const password = String(b.password || '');
+  const fssaiNumber = String(b.fssaiNumber || '').trim().slice(0, 32);
+  const gstin = String(b.gstin || '').trim().toUpperCase().slice(0, 20);
+  const bankOrUpi = String(b.bankOrUpi || '').trim().slice(0, 120);
+  const cuisines = Array.isArray(b.cuisines)
+    ? b.cuisines.map((x) => String(x).trim()).filter(Boolean)
+    : String(b.cuisines || '').split(',').map((x) => x.trim()).filter(Boolean);
+
+  if (name.length < 2 || address.length < 3 || !email.includes('@') || password.length < 8 || !cuisines.length) {
+    return json({ error: 'Restaurant name, address, cuisines, valid email, and 8+ char password are required.' }, 400, request, env);
+  }
+  if (!phone) {
+    return json({ error: 'Valid contact phone number is required.' }, 400, request, env);
+  }
+  if (fssaiNumber.length < 6) {
+    return json({ error: 'Valid FSSAI license / registration number (min 6 chars) is required for verification.' }, 400, request, env);
+  }
+
+  const fssaiDocUrl = validateSafeImageUrl(b.fssaiDocUrl || '', 'FSSAI Document URL');
+  const idProofUrl = validateSafeImageUrl(b.idProofUrl || '', 'Owner ID Proof URL');
+  const logoUrl = validateSafeImageUrl(b.logoUrl || '', 'Logo URL');
+  const bannerUrl = validateSafeImageUrl(b.bannerUrl || '', 'Banner URL');
+
+  const emailKey = await sha256Hex(email);
+  if (await fsGet(env, `staff_credentials/${emailKey}`)) {
+    return json({ error: 'This email is already registered on SWADZY.' }, 409, request, env);
+  }
+
+  const slug = name.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '').slice(0, 20) || 'rest';
+  const restaurantId = generateSecureId(`rest_${slug}`);
+  const uid = `staff_${restaurantId}`;
+  const passwordHash = await hashPassword(password);
+  const nowIso = new Date().toISOString();
+
+  const restDoc = {
+    restaurantId, ownerUid: uid, ownerName, name, phone,
+    logoUrl, bannerUrl, imageUrl: bannerUrl,
+    description: String(b.description || '').trim().slice(0, 400),
+    address, city, zone: String(b.zone || '').trim().slice(0, 60),
+    loginEmail: email,
+    lat: null, lng: null, locationAccuracyMeters: null, locationVerified: false,
+    deliveryRadiusKm: 0,
+    cuisines: cuisines.slice(0, 12),
+    openingHours: String(b.openingHours || '10:00 AM - 11:00 PM').slice(0, 100),
+    isOpen: false,
+    approvalStatus: 'pending',
+    kycStatus: 'PENDING_VERIFICATION',
+    kycDocs: { fssaiNumber, gstin, bankOrUpi, fssaiDocUrl, idProofUrl, submittedAt: nowIso },
+    suspended: false,
+    featured: false,
+    markupEnabled: true,
+    markupBps: 1000,
+    commissionBps: 1500,
+    deliveryFeePaise: 2500,
+    minimumOrderPaise: 9900,
+    defaultPrepMins: 20,
+    ratingAvg: 4.5,
+    ratingCount: 0,
+    createdAt: nowIso,
+    updatedAt: nowIso
+  };
+
+  await fsBatchWrite(env, [
+    makeUpdateWrite(env, `staff_credentials/${emailKey}`, {
+      uid, email, role: 'restaurant', restaurantId, passwordHash, sessionVersion: 1, disabled: false, createdAt: nowIso
+    }, { exists: false }),
+    makeUpdateWrite(env, `staff_sessions/${uid}`, { role: 'restaurant', restaurantId, sessionVersion: 1, disabled: false }),
+    makeUpdateWrite(env, `restaurants/${restaurantId}`, restDoc, { exists: false }),
+    makeNotificationWrite(env, {
+      targetUid: 'superadmin_primary', targetRole: 'superadmin',
+      title: 'New Restaurant Registration',
+      body: `${name} (${city || 'New Partner'}) submitted FSSAI #${fssaiNumber} for KYC verification.`,
+      type: 'kyc_restaurant'
+    }),
+    makeAuditWrite(env, { actorUid: uid, actorRole: 'restaurant', action: 'RESTAURANT_SELF_REGISTERED', targetId: restaurantId, details: `${name} FSSAI:${fssaiNumber}` })
+  ].filter(Boolean));
+
+  const p = schedulePush(ctx, dispatchFcmPushToUids(env, ['superadmin_primary'], {
+    title: 'New Restaurant Registration',
+    body: `${name} is awaiting KYC approval.`,
+    url: '/admin.html',
+    tag: `kyc-rest-${restaurantId}`,
+    data: { type: 'kyc_restaurant', restaurantId }
+  }));
+  if (p) await p;
+
+  return json({
+    ok: true,
+    restaurantId,
+    uid,
+    approvalStatus: 'pending',
+    kycStatus: 'PENDING_VERIFICATION',
+    message: 'Registration submitted! Sign in to set up your menu while Admin verifies your documents.'
+  }, 201, request, env);
+}
+
+async function handlePublicRiderRegister(request, env, ctx = null) {
+  await checkPublicRegisterRateLimit(request, env);
+  const b = await readJsonBody(request);
+  const name = String(b.name || '').trim().slice(0, 80);
+  const phone = sanitizePhoneForCall(b.phone || '');
+  const vehicle = String(b.vehicle || '').trim().slice(0, 80);
+  const city = String(b.city || '').trim().slice(0, 60);
+  const email = String(b.email || '').trim().toLowerCase();
+  const password = String(b.password || '');
+  const licenseNumber = String(b.licenseNumber || '').trim().toUpperCase().slice(0, 40);
+  const upiId = String(b.upiId || '').trim().slice(0, 80);
+
+  if (name.length < 2 || !phone || !vehicle || !email.includes('@') || password.length < 8) {
+    return json({ error: 'Full name, phone, vehicle details, valid email, and 8+ char password are required.' }, 400, request, env);
+  }
+  if (licenseNumber.length < 5) {
+    return json({ error: 'Valid Driving License / Govt ID number (min 5 chars) is required.' }, 400, request, env);
+  }
+
+  const licenseDocUrl = validateSafeImageUrl(b.licenseDocUrl || '', 'License Document URL');
+  const idProofUrl = validateSafeImageUrl(b.idProofUrl || '', 'ID Proof URL');
+
+  const emailKey = await sha256Hex(email);
+  if (await fsGet(env, `staff_credentials/${emailKey}`)) {
+    return json({ error: 'This email is already registered on SWADZY.' }, 409, request, env);
+  }
+
+  const riderId = generateSecureId('rider');
+  const uid = `staff_${riderId}`;
+  const passwordHash = await hashPassword(password);
+  const nowIso = new Date().toISOString();
+
+  await fsBatchWrite(env, [
+    makeUpdateWrite(env, `staff_credentials/${emailKey}`, {
+      uid, email, role: 'rider', riderId, passwordHash, sessionVersion: 1, disabled: false, createdAt: nowIso
+    }, { exists: false }),
+    makeUpdateWrite(env, `staff_sessions/${uid}`, { role: 'rider', riderId, sessionVersion: 1, disabled: false }),
+    makeUpdateWrite(env, `riderProfiles/${uid}`, {
+      riderUid: uid, riderId, name, phone, vehicle, email, city, zone: String(b.zone || '').trim().slice(0, 60),
+      upiId,
+      approvalStatus: 'pending',
+      kycStatus: 'PENDING_VERIFICATION',
+      kycDocs: { licenseNumber, licenseDocUrl, idProofUrl, submittedAt: nowIso },
+      suspended: false,
+      availability: false,
+      completedDeliveries: 0, rejectedCount: 0,
+      totalEarningsPaise: 0, incentiveEarnedPaise: 0, paidOutPaise: 0, codHoldingPaise: 0,
+      createdAt: nowIso, updatedAt: nowIso
+    }, { exists: false }),
+    makeNotificationWrite(env, {
+      targetUid: 'superadmin_primary', targetRole: 'superadmin',
+      title: 'New Delivery Partner Registration',
+      body: `${name} (${vehicle}) submitted License #${licenseNumber} for verification.`,
+      type: 'kyc_rider'
+    }),
+    makeAuditWrite(env, { actorUid: uid, actorRole: 'rider', action: 'RIDER_SELF_REGISTERED', targetId: uid, details: `${name} DL:${licenseNumber}` })
+  ].filter(Boolean));
+
+  const p = schedulePush(ctx, dispatchFcmPushToUids(env, ['superadmin_primary'], {
+    title: 'New Delivery Partner Registration',
+    body: `${name} is awaiting KYC approval.`,
+    url: '/admin.html',
+    tag: `kyc-rider-${uid}`,
+    data: { type: 'kyc_rider', riderUid: uid }
+  }));
+  if (p) await p;
+
+  return json({
+    ok: true,
+    riderId,
+    uid,
+    approvalStatus: 'pending',
+    kycStatus: 'PENDING_VERIFICATION',
+    message: 'Delivery partner application submitted! Admin will verify your documents shortly.'
+  }, 201, request, env);
+}
+
+async function handleAdminVerifyRestaurant(request, env, ctx = null) {
+  const { uid: adminUid } = await requireAuth(request, env, ['superadmin']);
+  const b = await readJsonBody(request);
+  const restaurantId = assertValidDocId(b.restaurantId, 'restaurantId');
+  const decision = String(b.decision || '').trim().toUpperCase();
+  if (!['APPROVE', 'REJECT'].includes(decision)) {
+    return json({ error: 'decision must be APPROVE or REJECT.' }, 400, request, env);
+  }
+  const rest = await fsGet(env, `restaurants/${restaurantId}`);
+  if (!rest) return json({ error: 'Restaurant not found.' }, 404, request, env);
+
+  const note = String(b.note || '').trim().slice(0, 300);
+  const nowIso = new Date().toISOString();
+  const isApproved = decision === 'APPROVE';
+  const patch = {
+    approvalStatus: isApproved ? 'approved' : 'rejected',
+    kycStatus: isApproved ? 'VERIFIED' : 'REJECTED',
+    kycNote: note,
+    kycVerifiedAt: nowIso,
+    kycVerifiedBy: adminUid,
+    suspended: false,
+    ...(isApproved ? {} : { isOpen: false }),
+    updatedAt: nowIso
+  };
+
+  const writes = [
+    makePatchWrite(env, `restaurants/${restaurantId}`, patch),
+    ...(rest.ownerUid ? [makeNotificationWrite(env, {
+      targetUid: rest.ownerUid, targetRole: 'restaurant',
+      title: isApproved ? 'Restaurant KYC Approved!' : 'Restaurant Verification Rejected',
+      body: isApproved
+        ? `${rest.name} is now verified on SWADZY. You can open your store and accept live orders!`
+        : `Verification note: ${note || 'Please update your KYC documents and contact Swadzy Support.'}`,
+      type: 'kyc'
+    })] : []),
+    makeAuditWrite(env, { actorUid: adminUid, actorRole: 'superadmin', action: isApproved ? 'RESTAURANT_KYC_APPROVED' : 'RESTAURANT_KYC_REJECTED', targetId: restaurantId, details: note })
+  ].filter(Boolean);
+
+  await fsBatchWrite(env, writes);
+  if (rest.ownerUid) {
+    const p = schedulePush(ctx, dispatchFcmPushToUids(env, [rest.ownerUid], {
+      title: isApproved ? 'Restaurant Approved!' : 'Restaurant KYC Update',
+      body: isApproved ? `${rest.name} is now verified and ready to go live.` : (note || 'Please review your verification status.'),
+      url: '/restaurant.html',
+      tag: `kyc-rest-${restaurantId}`
+    }));
+    if (p) await p;
+  }
+  return json({ ok: true, restaurantId, ...patch }, 200, request, env);
+}
+
+async function handleAdminVerifyRider(request, env, ctx = null) {
+  const { uid: adminUid } = await requireAuth(request, env, ['superadmin']);
+  const b = await readJsonBody(request);
+  const riderUid = assertValidDocId(b.riderUid, 'riderUid');
+  const decision = String(b.decision || '').trim().toUpperCase();
+  if (!['APPROVE', 'REJECT'].includes(decision)) {
+    return json({ error: 'decision must be APPROVE or REJECT.' }, 400, request, env);
+  }
+  const rider = await fsGet(env, `riderProfiles/${riderUid}`);
+  if (!rider) return json({ error: 'Rider not found.' }, 404, request, env);
+
+  const note = String(b.note || '').trim().slice(0, 300);
+  const nowIso = new Date().toISOString();
+  const isApproved = decision === 'APPROVE';
+  const patch = {
+    approvalStatus: isApproved ? 'approved' : 'rejected',
+    kycStatus: isApproved ? 'VERIFIED' : 'REJECTED',
+    kycNote: note,
+    kycVerifiedAt: nowIso,
+    kycVerifiedBy: adminUid,
+    suspended: false,
+    ...(isApproved ? {} : { availability: false }),
+    updatedAt: nowIso
+  };
+
+  await fsBatchWrite(env, [
+    makePatchWrite(env, `riderProfiles/${riderUid}`, patch),
+    makeNotificationWrite(env, {
+      targetUid: riderUid, targetRole: 'rider',
+      title: isApproved ? 'Delivery Partner KYC Approved!' : 'Delivery Partner Verification Rejected',
+      body: isApproved
+        ? 'Your documents are verified! You can now go Online and accept Swadzy delivery jobs.'
+        : `Verification note: ${note || 'Please update your license/ID documents and contact Swadzy Support.'}`,
+      type: 'kyc'
+    }),
+    makeAuditWrite(env, { actorUid: adminUid, actorRole: 'superadmin', action: isApproved ? 'RIDER_KYC_APPROVED' : 'RIDER_KYC_REJECTED', targetId: riderUid, details: note })
+  ].filter(Boolean));
+
+  const p = schedulePush(ctx, dispatchFcmPushToUids(env, [riderUid], {
+    title: isApproved ? 'KYC Approved!' : 'KYC Update',
+    body: isApproved ? 'Go online now to start earning on Swadzy Delivery Partner.' : (note || 'Please review your verification status.'),
+    url: '/rider.html',
+    tag: `kyc-rider-${riderUid}`
+  }));
+  if (p) await p;
+
+  return json({ ok: true, riderUid, ...patch }, 200, request, env);
+}
+
+// ==================== SWADZY V5.0.0: MEDIA IMAGE UPLOAD & SERVING ====================
+const ALLOWED_IMAGE_MIME = new Set(['image/jpeg', 'image/png', 'image/webp']);
+const MAX_MEDIA_BYTES = 260 * 1024;
+
+export function verifyImageMagicBytes(bytes, mimeType) {
+  if (!(bytes instanceof Uint8Array) || bytes.length < 12) return false;
+  if (mimeType === 'image/jpeg') {
+    return bytes[0] === 0xFF && bytes[1] === 0xD8 && bytes[2] === 0xFF;
+  }
+  if (mimeType === 'image/png') {
+    return bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4E && bytes[3] === 0x47;
+  }
+  if (mimeType === 'image/webp') {
+    return bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46
+      && bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50;
+  }
+  return false;
+}
+
+async function handleMediaUpload(request, env) {
+  const { uid, role } = await requireAuth(request, env, ['restaurant', 'rider', 'superadmin']);
+  const b = await readJsonBody(request);
+  const rawDataUrl = String(b.dataUrl || '').trim();
+  const m = rawDataUrl.match(/^data:(image\/(?:jpeg|png|webp));base64,([A-Za-z0-9+/=]+)$/);
+  if (!m) {
+    return json({ error: 'Only JPEG, PNG, or WebP base64 image uploads are supported.' }, 400, request, env);
+  }
+  const mimeType = m[1].toLowerCase();
+  const base64Data = m[2];
+  if (!ALLOWED_IMAGE_MIME.has(mimeType)) {
+    return json({ error: 'Unsupported image MIME type.' }, 400, request, env);
+  }
+  let bin;
+  try {
+    const rawStr = atob(base64Data);
+    bin = new Uint8Array(rawStr.length);
+    for (let i = 0; i < rawStr.length; i++) bin[i] = rawStr.charCodeAt(i);
+  } catch (_) {
+    return json({ error: 'Invalid base64 image encoding.' }, 400, request, env);
+  }
+  if (bin.length === 0 || bin.length > MAX_MEDIA_BYTES) {
+    return json({ error: `Image must be between 1 byte and ${Math.round(MAX_MEDIA_BYTES / 1024)} KB after compression.` }, 400, request, env);
+  }
+  if (!verifyImageMagicBytes(bin, mimeType)) {
+    return json({ error: 'File content does not match declared image format.' }, 400, request, env);
+  }
+
+  const mediaId = generateSecureId('img');
+  const nowIso = new Date().toISOString();
+
+  if (env.MEDIA_BUCKET && typeof env.MEDIA_BUCKET.put === 'function') {
+    await env.MEDIA_BUCKET.put(mediaId, bin, {
+      httpMetadata: { contentType: mimeType },
+      customMetadata: { uploadedBy: uid, role, createdAt: nowIso }
+    });
+  } else {
+    await fsBatchWrite(env, [
+      makeUpdateWrite(env, `mediaAssets/${mediaId}`, {
+        mediaId, mimeType, base64Data, sizeBytes: bin.length,
+        uploadedBy: uid, role, purpose: String(b.purpose || 'general').slice(0, 40),
+        createdAt: nowIso
+      }, { exists: false })
+    ]);
+  }
+
+  return json({
+    ok: true,
+    mediaId,
+    url: `/api/media/${mediaId}`,
+    mimeType,
+    sizeBytes: bin.length,
+    storage: (env.MEDIA_BUCKET && typeof env.MEDIA_BUCKET.put === 'function') ? 'R2' : 'FIRESTORE'
+  }, 201, request, env);
+}
+
+async function handleMediaServe(request, env, mediaIdRaw) {
+  const mediaId = assertValidDocId(mediaIdRaw, 'mediaId');
+  if (env.MEDIA_BUCKET && typeof env.MEDIA_BUCKET.get === 'function') {
+    const obj = await env.MEDIA_BUCKET.get(mediaId);
+    if (obj) {
+      return new Response(obj.body, {
+        status: 200,
+        headers: {
+          'Content-Type': obj.httpMetadata?.contentType || 'image/webp',
+          'Cache-Control': 'public, max-age=31536000, immutable',
+          'X-Content-Type-Options': 'nosniff'
+        }
+      });
+    }
+  }
+  const doc = await fsGet(env, `mediaAssets/${mediaId}`);
+  if (!doc || !doc.base64Data || !ALLOWED_IMAGE_MIME.has(doc.mimeType)) {
+    return json({ error: 'Media asset not found.' }, 404, request, env);
+  }
+  const rawStr = atob(doc.base64Data);
+  const bin = new Uint8Array(rawStr.length);
+  for (let i = 0; i < rawStr.length; i++) bin[i] = rawStr.charCodeAt(i);
+  return new Response(bin, {
+    status: 200,
+    headers: {
+      'Content-Type': doc.mimeType,
+      'Cache-Control': 'public, max-age=31536000, immutable',
+      'X-Content-Type-Options': 'nosniff'
+    }
+  });
+}
+
+// ==================== SWADZY V5.0.0: RESTAURANT OFFERS, RIDER PROFILE/PAYOUT & ADMIN CRUD ====================
+async function handleRestaurantOfferSave(request, env) {
+  const { uid, role, claims } = await requireAuth(request, env, ['restaurant', 'superadmin']);
+  const b = await readJsonBody(request);
+  const restaurantId = role === 'restaurant' ? claims.restaurantId : String(b.restaurantId || '');
+  assertValidDocId(restaurantId, 'restaurantId');
+  const rest = await fsGet(env, `restaurants/${restaurantId}`);
+  if (!rest) return json({ error: 'Restaurant not found.' }, 404, request, env);
+
+  const code = assertValidDocId(String(b.code || '').trim().toUpperCase(), 'offer code');
+  const discountType = String(b.discountType || 'PERCENT').toUpperCase() === 'FLAT' ? 'FLAT' : 'PERCENT';
+  const discountValue = parseStrictFiniteNumber(b.discountValue, 'discountValue', { min: 1, max: discountType === 'PERCENT' ? 50 : 50000 });
+  const minimumOrderPaise = b.minimumOrderPaise !== undefined && b.minimumOrderPaise !== '' ? parseStrictFiniteNumber(b.minimumOrderPaise, 'minimumOrderPaise', { min: 0 }) : 14900;
+  const maxDiscountPaise = b.maxDiscountPaise !== undefined && b.maxDiscountPaise !== '' && Number(b.maxDiscountPaise) > 0
+    ? parseStrictFiniteNumber(b.maxDiscountPaise, 'maxDiscountPaise', { min: 1 })
+    : null;
+  const title = String(b.title || `${discountType === 'PERCENT' ? `${discountValue}% OFF` : `₹${(discountValue / 100).toFixed(0)} OFF`} at ${rest.name}`).trim().slice(0, 120);
+
+  const existingCoupon = await fsGet(env, `coupons/${code}`);
+  if (existingCoupon && (!Array.isArray(existingCoupon.allowedRestaurantIds) || !existingCoupon.allowedRestaurantIds.includes(restaurantId)) && role !== 'superadmin') {
+    return json({ error: 'This coupon code is already used by platform or another restaurant.' }, 409, request, env);
+  }
+
+  const nowIso = new Date().toISOString();
+  const offerId = `off_${restaurantId}_${code}`.slice(0, 96);
+  const couponDoc = {
+    couponId: code, code, discountType, discountValue, minimumOrderPaise, maxDiscountPaise,
+    budgetPaise: null, spentPaise: Number(existingCoupon?.spentPaise || 0),
+    allowedRestaurantIds: [restaurantId],
+    firstOrderOnly: Boolean(b.firstOrderOnly),
+    expiresAt: b.expiresAt || null,
+    active: b.active !== false,
+    usageLimit: existingCoupon?.usageLimit ?? null,
+    usedCount: Number(existingCoupon?.usedCount || 0),
+    ownerRestaurantId: restaurantId,
+    updatedAt: nowIso
+  };
+  const offerDoc = {
+    offerId, restaurantId, restaurantName: rest.name, code, title,
+    discountType, discountValue, minimumOrderPaise, maxDiscountPaise,
+    active: b.active !== false, createdBy: uid, updatedAt: nowIso
+  };
+
+  await fsBatchWrite(env, [
+    makeUpdateWrite(env, `coupons/${code}`, couponDoc),
+    makeUpdateWrite(env, `restaurantOffers/${offerId}`, offerDoc),
+    makeAuditWrite(env, { actorUid: uid, actorRole: role, action: 'RESTAURANT_OFFER_SAVED', targetId: code, details: `${restaurantId} ${title}` })
+  ]);
+  return json({ ok: true, offer: offerDoc, coupon: couponDoc }, 200, request, env);
+}
+
+async function handleRestaurantOfferDelete(request, env) {
+  const { uid, role, claims } = await requireAuth(request, env, ['restaurant', 'superadmin']);
+  const b = await readJsonBody(request);
+  const offerId = assertValidDocId(b.offerId, 'offerId');
+  const offer = await fsGet(env, `restaurantOffers/${offerId}`);
+  if (!offer) return json({ error: 'Offer not found.' }, 404, request, env);
+  if (role === 'restaurant' && offer.restaurantId !== claims.restaurantId) {
+    return json({ error: 'Forbidden.' }, 403, request, env);
+  }
+  const writes = [
+    makeDeleteWrite(env, `restaurantOffers/${offerId}`),
+    ...(offer.code ? [makeDeleteWrite(env, `coupons/${offer.code}`)] : []),
+    makeAuditWrite(env, { actorUid: uid, actorRole: role, action: 'RESTAURANT_OFFER_DELETED', targetId: offerId, details: offer.code || '' })
+  ];
+  await fsBatchWrite(env, writes);
+  return json({ ok: true, offerId, deleted: true }, 200, request, env);
+}
+
+async function handleRiderProfileUpdate(request, env) {
+  const { uid } = await requireAuth(request, env, ['rider']);
+  const b = await readJsonBody(request);
+  const existing = await fsGet(env, `riderProfiles/${uid}`);
+  if (!existing) return json({ error: 'Rider profile not found.' }, 404, request, env);
+
+  const patch = { updatedAt: new Date().toISOString() };
+  if (b.phone !== undefined) {
+    const p = sanitizePhoneForCall(b.phone);
+    if (!p) return json({ error: 'Valid phone number required.' }, 400, request, env);
+    patch.phone = p;
+  }
+  if (b.vehicle !== undefined) patch.vehicle = String(b.vehicle || '').trim().slice(0, 80);
+  if (b.upiId !== undefined) patch.upiId = String(b.upiId || '').trim().slice(0, 80);
+  if (b.city !== undefined) patch.city = String(b.city || '').trim().slice(0, 60);
+  if (b.licenseDocUrl !== undefined || b.idProofUrl !== undefined) {
+    const nextKyc = { ...(existing.kycDocs || {}) };
+    if (b.licenseDocUrl !== undefined) nextKyc.licenseDocUrl = validateSafeImageUrl(b.licenseDocUrl, 'License Document URL');
+    if (b.idProofUrl !== undefined) nextKyc.idProofUrl = validateSafeImageUrl(b.idProofUrl, 'ID Proof URL');
+    nextKyc.updatedAt = patch.updatedAt;
+    patch.kycDocs = nextKyc;
+  }
+  await fsBatchWrite(env, [makePatchWrite(env, `riderProfiles/${uid}`, patch)]);
+  return json({ ok: true, riderUid: uid, patch }, 200, request, env);
+}
+
+async function handleAdminRiderPayout(request, env) {
+  const { uid: adminUid } = await requireAuth(request, env, ['superadmin']);
+  const b = await readJsonBody(request);
+  const riderUid = assertValidDocId(b.riderUid, 'riderUid');
+  const amountPaise = parseStrictFiniteNumber(b.amountPaise, 'amountPaise', { min: 100 });
+  const referenceNo = String(b.referenceNo || '').trim().slice(0, 80);
+  const note = String(b.note || 'Rider earnings payout').trim().slice(0, 200);
+
+  const transaction = await fsBeginTransaction(env);
+  try {
+    const riderDoc = await fsGetRaw(env, `riderProfiles/${riderUid}`, transaction);
+    if (!riderDoc) {
+      await fsRollback(env, transaction);
+      return json({ error: 'Rider not found.' }, 404, request, env);
+    }
+    const rider = docToObj(riderDoc);
+    const totalEarned = Math.max(0, Math.round(Number(rider.totalEarningsPaise || 0)));
+    const prevPaidOut = Math.max(0, Math.round(Number(rider.paidOutPaise || 0)));
+    const pendingPayable = Math.max(0, totalEarned - prevPaidOut);
+    if (amountPaise > pendingPayable) {
+      await fsRollback(env, transaction);
+      return json({ error: `Cannot pay more than pending earnings (₹${(pendingPayable / 100).toFixed(2)}).` }, 400, request, env);
+    }
+    const nextPaidOut = prevPaidOut + amountPaise;
+    const payoutId = generateSecureId('rpay');
+    const nowIso = new Date().toISOString();
+
+    await fsBatchWrite(env, [
+      makePatchWrite(env, `riderProfiles/${riderUid}`, { paidOutPaise: nextPaidOut, updatedAt: nowIso }, { updateTime: riderDoc.updateTime }),
+      makeUpdateWrite(env, `riderPayouts/${payoutId}`, {
+        payoutId, riderUid, riderName: rider.name || riderUid,
+        amountPaise, referenceNo, note, status: 'PAID',
+        paidBy: adminUid, createdAt: nowIso
+      }, { exists: false }),
+      makeNotificationWrite(env, {
+        targetUid: riderUid, targetRole: 'rider',
+        title: 'Earnings Payout Sent!',
+        body: `₹${(amountPaise / 100).toFixed(2)} settled (${referenceNo || 'Manual transfer'}).`,
+        type: 'payout'
+      }),
+      makeAuditWrite(env, { actorUid: adminUid, actorRole: 'superadmin', action: 'RIDER_PAYOUT_RECORDED', targetId: riderUid, details: `${amountPaise} paise ref=${referenceNo}` })
+    ].filter(Boolean), transaction);
+
+    return json({ ok: true, payoutId, riderUid, amountPaise, paidOutPaise: nextPaidOut, pendingPayablePaise: Math.max(0, totalEarned - nextPaidOut) }, 201, request, env);
+  } catch (err) {
+    await fsRollback(env, transaction);
+    if (err.status === 409) return json({ error: 'Rider earnings changed concurrently. Please retry.' }, 409, request, env);
+    throw err;
+  }
+}
+
+async function handleAdminDeleteCoupon(request, env) {
+  const { uid: adminUid } = await requireAuth(request, env, ['superadmin']);
+  const b = await readJsonBody(request);
+  const code = assertValidDocId(String(b.code || '').trim().toUpperCase(), 'coupon code');
+  await fsBatchWrite(env, [
+    makeDeleteWrite(env, `coupons/${code}`),
+    makeAuditWrite(env, { actorUid: adminUid, actorRole: 'superadmin', action: 'COUPON_DELETED', targetId: code })
+  ]);
+  return json({ ok: true, code, deleted: true }, 200, request, env);
+}
+
+async function handleAdminZoneDelete(request, env) {
+  const { uid: adminUid } = await requireAuth(request, env, ['superadmin']);
+  const b = await readJsonBody(request);
+  const zoneId = assertValidDocId(b.zoneId, 'zoneId');
+  await fsBatchWrite(env, [
+    makeDeleteWrite(env, `serviceZones/${zoneId}`),
+    makeAuditWrite(env, { actorUid: adminUid, actorRole: 'superadmin', action: 'ZONE_DELETED', targetId: zoneId })
+  ]);
+  return json({ ok: true, zoneId, deleted: true }, 200, request, env);
+}
+
+async function handleAdminDeleteReview(request, env) {
+  const { uid: adminUid } = await requireAuth(request, env, ['superadmin']);
+  const b = await readJsonBody(request);
+  const reviewId = assertValidDocId(b.reviewId, 'reviewId');
+  const rev = await fsGet(env, `reviews/${reviewId}`);
+  if (!rev) return json({ error: 'Review not found.' }, 404, request, env);
+
+  const restId = rev.restaurantId;
+  const allReviews = restId ? await fsList(env, 'reviews') : [];
+  const remaining = allReviews.filter((r) => r.restaurantId === restId && (r.reviewId || r._id) !== reviewId);
+  const nextCount = remaining.length;
+  const nextAvg = nextCount > 0
+    ? Number((remaining.reduce((s, r) => s + Number(r.rating || 5), 0) / nextCount).toFixed(2))
+    : 4.5;
+  const nowIso = new Date().toISOString();
+
+  const writes = [
+    makeDeleteWrite(env, `reviews/${reviewId}`),
+    ...(restId ? [makePatchWrite(env, `restaurants/${restId}`, { ratingAvg: nextAvg, ratingCount: nextCount, updatedAt: nowIso })] : []),
+    makeAuditWrite(env, { actorUid: adminUid, actorRole: 'superadmin', action: 'REVIEW_DELETED', targetId: reviewId, details: `rest=${restId || ''}` })
+  ];
+  await fsBatchWrite(env, writes);
+  return json({ ok: true, reviewId, deleted: true, restaurantRatingAvg: nextAvg, restaurantRatingCount: nextCount }, 200, request, env);
+}
+
+async function handleAdminCustomerStatus(request, env) {
+  const { uid: adminUid } = await requireAuth(request, env, ['superadmin']);
+  const b = await readJsonBody(request);
+  const customerUid = assertValidDocId(b.customerUid, 'customerUid');
+  const nextStatus = String(b.accountStatus || '').trim().toUpperCase();
+  if (!['ACTIVE', 'SUSPENDED'].includes(nextStatus)) {
+    return json({ error: 'accountStatus must be ACTIVE or SUSPENDED.' }, 400, request, env);
+  }
+  const existing = await fsGet(env, `customerProfiles/${customerUid}`);
+  if (!existing) return json({ error: 'Customer profile not found.' }, 404, request, env);
+  const nowIso = new Date().toISOString();
+  await fsBatchWrite(env, [
+    makePatchWrite(env, `customerProfiles/${customerUid}`, { accountStatus: nextStatus, updatedAt: nowIso }),
+    makeAuditWrite(env, { actorUid: adminUid, actorRole: 'superadmin', action: 'CUSTOMER_STATUS_UPDATED', targetId: customerUid, details: nextStatus })
+  ]);
+  return json({ ok: true, customerUid, accountStatus: nextStatus }, 200, request, env);
+}
+
+async function handleAdminBackupExport(request, env) {
+  const { uid: adminUid } = await requireAuth(request, env, ['superadmin']);
+  const [
+    platformSettings, restaurants, menuItems, coupons, banners, categories,
+    serviceZones, customerProfiles, riderProfiles, adminOrders, settlements, refunds, reviews, supportTickets
+  ] = await Promise.all([
+    fsGet(env, 'platformSettings/public'),
+    fsList(env, 'restaurants'),
+    fsList(env, 'menuItems'),
+    fsList(env, 'coupons'),
+    fsList(env, 'banners'),
+    fsList(env, 'categories'),
+    fsList(env, 'serviceZones'),
+    fsList(env, 'customerProfiles'),
+    fsList(env, 'riderProfiles'),
+    fsList(env, 'adminOrders'),
+    fsList(env, 'settlements'),
+    fsList(env, 'refunds'),
+    fsList(env, 'reviews'),
+    fsList(env, 'supportTickets')
+  ]);
+
+  const exportedAt = new Date().toISOString();
+  await fsBatchWrite(env, [
+    makeAuditWrite(env, { actorUid: adminUid, actorRole: 'superadmin', action: 'PLATFORM_BACKUP_EXPORTED', targetId: 'snapshot', details: `orders=${adminOrders.length}` })
+  ]);
+
+  return json({
+    ok: true,
+    backup: {
+      schemaVersion: '5.0.0',
+      exportedAt,
+      note: 'Sensitive staff_credentials password hashes are intentionally excluded from backups.',
+      collections: {
+        platformSettings, restaurants, menuItems, coupons, banners, categories,
+        serviceZones, customerProfiles, riderProfiles, adminOrders, settlements, refunds, reviews, supportTickets
+      }
+    }
+  }, 200, request, env);
+}
+
 export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
@@ -4350,11 +5135,18 @@ export default {
         if (request.method === 'GET' && url.pathname === '/api/health') {
           return json({
             ok: true,
-            version: '4.2.0',
+            version: '5.0.0',
             razorpayEnabled: isOnlinePaymentEnabled(env),
-            fcmEnabled: isFcmVapidConfigured(env)
+            fcmEnabled: isFcmVapidConfigured(env),
+            mediaUploadEnabled: true
           }, 200, request, env);
         }
+        if (request.method === 'GET' && url.pathname.startsWith('/api/media/')) {
+          return await handleMediaServe(request, env, url.pathname.slice('/api/media/'.length));
+        }
+        if (request.method === 'POST' && url.pathname === '/api/media/upload') return await handleMediaUpload(request, env);
+        if (request.method === 'POST' && url.pathname === '/api/public/restaurant/register') return await handlePublicRestaurantRegister(request, env, ctx);
+        if (request.method === 'POST' && url.pathname === '/api/public/rider/register') return await handlePublicRiderRegister(request, env, ctx);
         if (request.method === 'GET' && url.pathname === '/api/payments/config') return await handlePaymentConfig(request, env);
         if (request.method === 'GET' && url.pathname === '/api/push/config') return await handlePushConfig(request, env);
         if (request.method === 'POST' && url.pathname === '/api/push/register') return await handlePushRegister(request, env);
@@ -4378,6 +5170,8 @@ export default {
 
         // Restaurant & Kitchen KDS endpoints
         if (request.method === 'POST' && url.pathname === '/api/restaurant/profile') return await handleRestaurantProfileUpdate(request, env);
+        if (request.method === 'POST' && url.pathname === '/api/restaurant/offers/save') return await handleRestaurantOfferSave(request, env);
+        if (request.method === 'POST' && url.pathname === '/api/restaurant/offers/delete') return await handleRestaurantOfferDelete(request, env);
         if (request.method === 'POST' && url.pathname === '/api/restaurant/staff/create') return await handleRestaurantStaffCreate(request, env);
         if (request.method === 'POST' && url.pathname === '/api/restaurant/staff/toggle') return await handleRestaurantStaffToggle(request, env);
         if (request.method === 'POST' && url.pathname === '/api/menu/save') return await handleMenuSave(request, env);
@@ -4388,6 +5182,7 @@ export default {
 
         // Rider endpoints
         if (request.method === 'POST' && url.pathname === '/api/rider/availability') return await handleRiderAvailability(request, env);
+        if (request.method === 'POST' && url.pathname === '/api/rider/profile') return await handleRiderProfileUpdate(request, env);
         if (request.method === 'POST' && url.pathname === '/api/rider/claim') return await handleRiderClaim(request, env, ctx);
         if (request.method === 'POST' && url.pathname === '/api/rider/reject') return await handleRiderReject(request, env);
         if (request.method === 'POST' && url.pathname === '/api/rider/pickup') return await handleRiderPickup(request, env, ctx);
@@ -4422,6 +5217,14 @@ export default {
         if (request.method === 'POST' && url.pathname === '/api/admin/notifications/broadcast') return await handleAdminBroadcastNotification(request, env, ctx);
         if (request.method === 'POST' && url.pathname === '/api/admin/alerts/check-unaccepted') return await handleAdminCheckUnaccepted(request, env, ctx);
         if (request.method === 'POST' && url.pathname === '/api/admin/reports/daily') return await handleAdminDailyReport(request, env);
+        if (request.method === 'POST' && url.pathname === '/api/admin/restaurant/verify') return await handleAdminVerifyRestaurant(request, env, ctx);
+        if (request.method === 'POST' && url.pathname === '/api/admin/rider/verify') return await handleAdminVerifyRider(request, env, ctx);
+        if (request.method === 'POST' && url.pathname === '/api/admin/rider/payout') return await handleAdminRiderPayout(request, env);
+        if (request.method === 'POST' && url.pathname === '/api/admin/coupons/delete') return await handleAdminDeleteCoupon(request, env);
+        if (request.method === 'POST' && url.pathname === '/api/admin/zones/delete') return await handleAdminZoneDelete(request, env);
+        if (request.method === 'POST' && url.pathname === '/api/admin/reviews/delete') return await handleAdminDeleteReview(request, env);
+        if (request.method === 'POST' && url.pathname === '/api/admin/customer/status') return await handleAdminCustomerStatus(request, env);
+        if (request.method === 'POST' && url.pathname === '/api/admin/backup/export') return await handleAdminBackupExport(request, env);
 
         return json({ error: 'Not found' }, 404, request, env);
       } catch (err) {

@@ -1,7 +1,7 @@
 {
   "id": "/kitchen.html",
-  "name": "Swadzy Kitchen \u2013 KDS",
-  "short_name": "Swadzy KDS",
+  "name": "Swadzy Dinning Partner",
+  "short_name": "Swadzy Dinning",
   "description": "Live Kitchen Display System for order preparation timers and dispatch readiness.",
   "start_url": "/kitchen.html",
   "scope": "/",

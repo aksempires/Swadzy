@@ -227,11 +227,11 @@ await test('V4.1.4 Test 5 (BUG-6): Removing coupon clears couponInput while keep
   assert.equal(s.line1, 'Ward 09');
 });
 
-await test('V4.1.4 Test 6: /api/health reports current package version 4.2.0', async () => {
+await test('V4.1.4 Test 6: /api/health reports current package version 5.0.0', async () => {
   const res = await worker.fetch(new Request('https://swadzy.v414/api/health'), env);
   const data = await res.json();
   assert.equal(res.status, 200);
-  assert.equal(data.version, '4.2.0');
+  assert.equal(data.version, '5.0.0');
 });
 
 console.log(`\n=== V4.1.4 SUMMARY: ${passed} PASSED, ${failed} FAILED ===`);

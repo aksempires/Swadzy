@@ -20,6 +20,9 @@ let categories = [];
 let zones = [];
 let settlements = [];
 let refunds = [];
+let payments = [];
+let reviews = [];
+let riderPayouts = [];
 let platformSettings = {
   brandName: 'Swadzy – Food Delivery', taxBps: 500, platformFeePaise: 500,
   defaultCommissionBps: 1500, baseDeliveryFeePaise: 2500, deliveryBaseKm: 3, deliveryPerKmPaise: 0,
@@ -84,6 +87,7 @@ function safeAdminPreviewUrl(url) {
   const raw = String(url || '').trim();
   if (!raw || /[\s"'()<>\\]/.test(raw)) return '';
   if (/^https?:\/\//i.test(raw)) return raw;
+  if (/^\/api\/media\/[A-Za-z0-9_-]{4,96}$/.test(raw)) return raw;
   if (/^\/assets\/[A-Za-z0-9_./-]+$/.test(raw) && !raw.includes('..') && !raw.startsWith('//')) return raw;
   return '';
 }
@@ -434,8 +438,27 @@ function render(mismatchInfo = null) {
         ${missingLocRests.length ? `<div style="font-size:0.84rem;margin-top:4px"><strong>${missingLocRests.length}</strong> restaurant(s) ka shop GPS abhi set nahi hai (${escapeHtml(missingLocRests.map((r) => r.name).join(', '))}).</div>` : ''}
       </div>` : '';
 
+    const pendingRests = restaurants.filter((r) => r.approvalStatus === 'pending');
+    const pendingRestHtml = pendingRests.length ? `
+      <div class="card" style="background:var(--warning-bg);border:2px solid var(--warning);margin-bottom:14px">
+        <h3 style="margin:0 0 8px">Pending Restaurant KYC Verifications (${pendingRests.length})</h3>
+        ${pendingRests.map((r) => `
+          <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;background:#FFF;padding:10px;border-radius:10px;margin-bottom:6px;font-size:0.86rem">
+            <div>
+              <strong>${escapeHtml(r.name)}</strong> (${escapeHtml(r.city || '-')}) • Owner: ${escapeHtml(r.ownerName || '-')} • ${escapeHtml(r.phone || '-')}<br/>
+              FSSAI: <code>${escapeHtml(r.kycDocs?.fssaiNumber || '-')}</code> ${r.kycDocs?.gstin ? `• GSTIN: <code>${escapeHtml(r.kycDocs.gstin)}</code>` : ''}
+              ${r.kycDocs?.fssaiDocUrl ? ` • <a href="${escapeHtml(r.kycDocs.fssaiDocUrl)}" target="_blank" rel="noopener" style="color:var(--info);text-decoration:underline">View FSSAI Doc</a>` : ''}
+              ${r.kycDocs?.idProofUrl ? ` • <a href="${escapeHtml(r.kycDocs.idProofUrl)}" target="_blank" rel="noopener" style="color:var(--info);text-decoration:underline">View ID</a>` : ''}
+            </div>
+            <div style="display:flex;gap:6px">
+              <button class="btn btn-sm btn-success" data-rkyc="${escapeHtml(r.restaurantId)}" data-dec="APPROVE">Approve KYC</button>
+              <button class="btn btn-sm btn-danger" data-rkyc="${escapeHtml(r.restaurantId)}" data-dec="REJECT">Reject</button>
+            </div>
+          </div>`).join('')}
+      </div>` : '';
     root.innerHTML = `
       ${errBanner}
+      ${pendingRestHtml}
       ${locWarnBanner}
       <h2 style="margin-top:0">Restaurants &amp; Partner Controls (${restaurants.length})</h2>
       <form class="card" id="adm-rest-form" style="margin-bottom:16px">
@@ -617,6 +640,16 @@ function render(mismatchInfo = null) {
       try { await workerApi('/api/admin/restaurant/update', { restaurantId: b.dataset.rfeat, featured: b.dataset.f === '1' }); showToast('Featured updated', 'success'); scheduleRender(true); }
       catch (err) { showToast(err.message, 'error'); b.disabled = false; }
     }));
+    root.querySelectorAll('[data-rkyc]').forEach((b) => b.addEventListener('click', async () => {
+      if (b.disabled) return;
+      const dec = b.dataset.dec;
+      const note = dec === 'REJECT' ? (prompt('Enter rejection note for restaurant:') || 'Documents incomplete') : 'Verified by Admin';
+      b.disabled = true;
+      try {
+        await workerApi('/api/admin/restaurant/verify', { restaurantId: b.dataset.rkyc, decision: dec, note });
+        showToast(dec === 'APPROVE' ? 'Restaurant approved & notified!' : 'Restaurant KYC rejected.', 'info');
+      } catch (err) { showToast(err.message, 'error'); b.disabled = false; }
+    }));
     root.querySelectorAll('[data-rsus]').forEach((b) => b.addEventListener('click', async () => {
       if (b.disabled) return;
       const sus = b.dataset.s === '1';
@@ -626,9 +659,28 @@ function render(mismatchInfo = null) {
       catch (err) { showToast(err.message, 'error'); b.disabled = false; }
     }));
   } else if (activeTab === 'riders') {
+    const pendingRiders = riders.filter((r) => r.approvalStatus === 'pending');
+    const pendingRidersHtml = pendingRiders.length ? `
+      <div class="card" style="background:var(--warning-bg);border:2px solid var(--warning);margin-bottom:14px">
+        <h3 style="margin:0 0 8px">Pending Delivery Partner KYC Verifications (${pendingRiders.length})</h3>
+        ${pendingRiders.map((r) => `
+          <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;background:#FFF;padding:10px;border-radius:10px;margin-bottom:6px;font-size:0.86rem">
+            <div>
+              <strong>${escapeHtml(r.name)}</strong> (${escapeHtml(r.vehicle || '-')}) • ${escapeHtml(r.phone || '-')} • ${escapeHtml(r.city || '-')}<br/>
+              License/ID: <code>${escapeHtml(r.kycDocs?.licenseNumber || '-')}</code>
+              ${r.kycDocs?.licenseDocUrl ? ` • <a href="${escapeHtml(r.kycDocs.licenseDocUrl)}" target="_blank" rel="noopener" style="color:var(--info);text-decoration:underline">View License</a>` : ''}
+              ${r.kycDocs?.idProofUrl ? ` • <a href="${escapeHtml(r.kycDocs.idProofUrl)}" target="_blank" rel="noopener" style="color:var(--info);text-decoration:underline">View ID</a>` : ''}
+            </div>
+            <div style="display:flex;gap:6px">
+              <button class="btn btn-sm btn-success" data-ridkyc="${escapeHtml(r.riderUid)}" data-dec="APPROVE">Approve KYC</button>
+              <button class="btn btn-sm btn-danger" data-ridkyc="${escapeHtml(r.riderUid)}" data-dec="REJECT">Reject</button>
+            </div>
+          </div>`).join('')}
+      </div>` : '';
     root.innerHTML = `
       ${errBanner}
-      <h2 style="margin-top:0">Riders, COD Reconciliation &amp; Incentives (${riders.length})</h2>
+      ${pendingRidersHtml}
+      <h2 style="margin-top:0">Delivery Partners, KYC, COD &amp; Payouts (${riders.length})</h2>
       <form class="card" id="adm-rider-form" style="margin-bottom:16px">
         <h3 style="margin-top:0">Create Rider Account</h3>
         <div class="grid-3">
@@ -651,6 +703,7 @@ function render(mismatchInfo = null) {
           <td><strong>${formatINR(r.codHoldingPaise || 0)}</strong></td>
           <td style="display:flex;gap:6px;flex-wrap:wrap">
             ${(r.codHoldingPaise || 0) > 0 ? `<button class="btn btn-sm btn-secondary" data-codrec="${escapeHtml(r.riderUid)}" data-amt="${r.codHoldingPaise}">Settle COD</button>` : ''}
+            ${Math.max(0, Number(r.totalEarningsPaise || 0) - Number(r.paidOutPaise || 0)) >= 100 ? `<button class="btn btn-sm btn-success" data-rpayout="${escapeHtml(r.riderUid)}" data-pamt="${Math.max(0, Number(r.totalEarningsPaise || 0) - Number(r.paidOutPaise || 0))}">Pay ${formatINR(Math.max(0, Number(r.totalEarningsPaise || 0) - Number(r.paidOutPaise || 0)))}</button>` : ''}
             <button class="btn btn-sm btn-outline" data-inc="${escapeHtml(r.riderUid)}">+₹50 Bonus</button>
             <button class="btn btn-sm ${r.suspended ? 'btn-success' : 'btn-danger'}" data-ridsus="${escapeHtml(r.riderUid)}" data-s="${r.suspended ? '0' : '1'}">${r.suspended ? 'Reactivate' : 'Suspend'}</button>
           </td>
@@ -678,6 +731,26 @@ function render(mismatchInfo = null) {
       catch (err) { showToast(err.message, 'error'); }
       finally { b.disabled = false; }
     }));
+    root.querySelectorAll('[data-ridkyc]').forEach((b) => b.addEventListener('click', async () => {
+      if (b.disabled) return;
+      const dec = b.dataset.dec;
+      const note = dec === 'REJECT' ? (prompt('Enter rejection note for rider:') || 'Documents incomplete') : 'Verified by Admin';
+      b.disabled = true;
+      try {
+        await workerApi('/api/admin/rider/verify', { riderUid: b.dataset.ridkyc, decision: dec, note });
+        showToast(dec === 'APPROVE' ? 'Rider KYC approved!' : 'Rider KYC rejected.', 'info');
+      } catch (err) { showToast(err.message, 'error'); b.disabled = false; }
+    }));
+    root.querySelectorAll('[data-rpayout]').forEach((b) => b.addEventListener('click', async () => {
+      if (b.disabled) return;
+      const amt = Number(b.dataset.pamt || 0);
+      if (!(await confirmDialog('Record Rider Payout?', `Record manual bank/UPI transfer of ${formatINR(amt)} to this rider?`, 'Mark Paid'))) return;
+      b.disabled = true;
+      try {
+        await workerApi('/api/admin/rider/payout', { riderUid: b.dataset.rpayout, amountPaise: amt, referenceNo: 'MANUAL_UPI_SETTLEMENT' });
+        showToast('Rider payout recorded!', 'success');
+      } catch (err) { showToast(err.message, 'error'); b.disabled = false; }
+    }));
     root.querySelectorAll('[data-ridsus]').forEach((b) => b.addEventListener('click', async () => {
       if (b.disabled) return;
       const sus = b.dataset.s === '1';
@@ -699,13 +772,23 @@ function render(mismatchInfo = null) {
         </div>
         <button class="btn btn-primary btn-sm" style="margin-top:10px" type="submit">Update Wallet</button>
       </form>
-      <div class="table-wrap card"><table class="data-table"><thead><tr><th>Customer UID</th><th>Name / Email</th><th>Orders</th><th>Wallet Balance</th><th>City</th></tr></thead><tbody>
+      <div class="table-wrap card"><table class="data-table"><thead><tr><th>Customer UID</th><th>Name / Email / Auth</th><th>Status</th><th>Orders</th><th>Wallet</th><th>Action</th></tr></thead><tbody>
         ${customers.length ? customers.map((c) => `<tr>
           <td><code>${escapeHtml(c.uid)}</code></td>
-          <td><strong>${escapeHtml(c.displayName || '-')}</strong><br/><span style="font-size:0.78rem;color:var(--text-secondary)">${escapeHtml(c.email || '')}</span></td>
-          <td>${c.orderCount || 0}</td><td><strong>${formatINR(c.walletBalancePaise || 0)}</strong></td><td>${escapeHtml(c.city || '-')}</td>
-        </tr>`).join('') : '<tr><td colspan="5">No customer profiles recorded yet.</td></tr>'}
+          <td><strong>${escapeHtml(c.fullName || c.displayName || '-')}</strong><br/><span style="font-size:0.78rem;color:var(--text-secondary)">${escapeHtml(c.email || '')} • ${escapeHtml(c.authProvider || 'email')}</span></td>
+          <td><span class="badge ${c.accountStatus === 'SUSPENDED' ? 'badge-danger' : (c.accountStatus === 'PENDING_VERIFICATION' ? 'badge-warning' : 'badge-success')}">${escapeHtml(c.accountStatus || 'ACTIVE')}</span></td>
+          <td>${c.orderCount || 0}</td><td><strong>${formatINR(c.walletBalancePaise || 0)}</strong></td>
+          <td><button class="btn btn-sm ${c.accountStatus === 'SUSPENDED' ? 'btn-success' : 'btn-danger'}" data-custst="${escapeHtml(c.uid)}" data-next="${c.accountStatus === 'SUSPENDED' ? 'ACTIVE' : 'SUSPENDED'}">${c.accountStatus === 'SUSPENDED' ? 'Activate' : 'Suspend'}</button></td>
+        </tr>`).join('') : '<tr><td colspan="6">No customer profiles recorded yet.</td></tr>'}
       </tbody></table></div>`;
+    root.querySelectorAll('[data-custst]').forEach((b) => b.addEventListener('click', async () => {
+      if (b.disabled) return;
+      b.disabled = true;
+      try {
+        await workerApi('/api/admin/customer/status', { customerUid: b.dataset.custst, accountStatus: b.dataset.next });
+        showToast(`Customer set to ${b.dataset.next}`, 'info');
+      } catch (err) { showToast(err.message, 'error'); b.disabled = false; }
+    }));
     root.querySelector('#adm-wallet-form').addEventListener('submit', async (e) => {
       e.preventDefault(); const f = e.target;
       if (!(await confirmDialog('Adjust Customer Wallet?', `Apply ₹${f.amountInr.value} to ${f.customerUid.value}?`, 'Confirm'))) return;
@@ -840,6 +923,15 @@ function render(mismatchInfo = null) {
           <td>${s.status !== 'PAID' ? `<button class="btn btn-sm btn-success" data-spaid="${escapeHtml(s.settlementId)}">Mark Paid</button>` : 'Paid'}</td>
         </tr>`).join('') : '<tr><td colspan="8">No settlements generated yet.</td></tr>'}
       </tbody></table></div>
+      <h3 style="margin-top:20px">Online Payments Log (${payments.length})</h3>
+      <div class="table-wrap card" style="margin-bottom:16px"><table class="data-table"><thead><tr><th>Payment ID</th><th>Order</th><th>Gateway</th><th>Amount</th><th>Status</th><th>Time</th></tr></thead><tbody>
+        ${payments.length ? payments.slice(0, 40).map((pm) => `<tr>
+          <td><code>${escapeHtml(pm.paymentId)}</code></td><td><strong>#${escapeHtml(pm.orderId || '-')}</strong></td>
+          <td>${escapeHtml(pm.gateway || 'RAZORPAY')}</td><td><strong>${formatINR(pm.amountPaise || 0)}</strong></td>
+          <td><span class="badge ${pm.status === 'PAID' ? 'badge-success' : 'badge-warning'}">${escapeHtml(pm.status || '-')}</span></td>
+          <td>${formatTimeAgo(pm.createdAt)}</td>
+        </tr>`).join('') : '<tr><td colspan="6">No online payment records yet.</td></tr>'}
+      </tbody></table></div>
       <h3 style="margin-top:20px">Refunds History (${refunds.length})</h3>
       <div class="table-wrap card"><table class="data-table"><thead><tr><th>Refund ID</th><th>Order</th><th>Mode</th><th>Amount</th><th>Reason</th><th>Status</th><th>Time</th></tr></thead><tbody>
         ${refunds.length ? refunds.map((rf) => `<tr>
@@ -919,7 +1011,7 @@ function render(mismatchInfo = null) {
             <td>${formatINR(c.minimumOrderPaise)}</td>
             <td>${formatINR(c.spentPaise || 0)} / ${c.budgetPaise ? formatINR(c.budgetPaise) : 'Unlimited'}</td>
             <td><span class="badge ${c.active ? 'badge-success' : 'badge-danger'}">${c.active ? 'Active' : 'Inactive'}</span></td>
-            <td><button class="btn btn-sm btn-outline" data-ctog="${escapeHtml(c.code)}" data-active="${c.active ? '0' : '1'}">${c.active ? 'Disable' : 'Enable'}</button></td>
+            <td style="display:flex;gap:6px"><button class="btn btn-sm btn-outline" data-ctog="${escapeHtml(c.code)}" data-active="${c.active ? '0' : '1'}">${c.active ? 'Disable' : 'Enable'}</button><button class="btn btn-sm btn-danger" data-cdelcpn="${escapeHtml(c.code)}">&times;</button></td>
           </tr>`).join('')}
         </tbody></table></div>
       </div>
@@ -931,7 +1023,7 @@ function render(mismatchInfo = null) {
             <input class="input" name="zoneName" required placeholder="Zone (e.g. Govindgarh)" />
           </div>
           <button class="btn btn-secondary btn-sm" style="margin-top:10px" type="submit">+ Add Service Zone</button>
-          <div style="margin-top:10px;display:flex;gap:6px;flex-wrap:wrap">${zones.map((z) => `<span class="badge badge-info">${escapeHtml(z.city)} — ${escapeHtml(z.zoneName)}</span>`).join('')}</div>
+          <div style="margin-top:10px;display:flex;gap:6px;flex-wrap:wrap">${zones.map((z) => `<span class="badge badge-info">${escapeHtml(z.city)} — ${escapeHtml(z.zoneName)} <button type="button" style="border:none;background:none;cursor:pointer;color:inherit;font-weight:800" data-zdel="${escapeHtml(z.zoneId)}">&times;</button></span>`).join('')}</div>
         </form>
         <form class="card" id="adm-bcast-form">
           <h3 style="margin-top:0">Send In-App Notification Broadcast</h3>
@@ -975,6 +1067,13 @@ function render(mismatchInfo = null) {
     });
     root.querySelectorAll('[data-ctog]').forEach((b) => b.addEventListener('click', async () => {
       try { await workerApi('/api/admin/coupons/toggle', { code: b.dataset.ctog, active: b.dataset.active === '1' }); showToast('Coupon toggled', 'success'); } catch (err) { showToast(err.message, 'error'); }
+    }));
+    root.querySelectorAll('[data-cdelcpn]').forEach((b) => b.addEventListener('click', async () => {
+      if (!(await confirmDialog('Delete Coupon?', `Permanently delete coupon ${b.dataset.cdelcpn}?`, 'Delete'))) return;
+      try { await workerApi('/api/admin/coupons/delete', { code: b.dataset.cdelcpn }); showToast('Coupon deleted', 'info'); } catch (err) { showToast(err.message, 'error'); }
+    }));
+    root.querySelectorAll('[data-zdel]').forEach((b) => b.addEventListener('click', async () => {
+      try { await workerApi('/api/admin/zones/delete', { zoneId: b.dataset.zdel }); showToast('Zone deleted', 'info'); } catch (err) { showToast(err.message, 'error'); }
     }));
     root.querySelector('#adm-zone-form').addEventListener('submit', async (e) => {
       e.preventDefault(); const f = e.target;
@@ -1070,7 +1169,20 @@ function render(mismatchInfo = null) {
   } else if (activeTab === 'security') {
     root.innerHTML = `
       ${errBanner}
-      <h2 style="margin-top:0">Support Tickets, Audit Trail &amp; Login History</h2>
+      <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:14px">
+        <h2 style="margin:0">Reviews, Support, Audit Trail &amp; Backup</h2>
+        <button class="btn btn-sm btn-primary" id="btn-export-backup">Download Platform Backup (JSON)</button>
+      </div>
+      <h3>Ratings &amp; Reviews Moderation (${reviews.length})</h3>
+      <div class="table-wrap card" style="margin-bottom:18px"><table class="data-table"><thead><tr><th>Customer</th><th>Order / Restaurant</th><th>Rating</th><th>Comment</th><th>Action</th></tr></thead><tbody>
+        ${reviews.length ? reviews.slice(0, 40).map((rv) => `<tr>
+          <td><strong>${escapeHtml(rv.customerName || '-')}</strong></td>
+          <td>#${escapeHtml(rv.orderId || '-')}<br/><span style="font-size:0.75rem;color:var(--text-secondary)">${escapeHtml(rv.restaurantId || '')}</span></td>
+          <td><span class="badge badge-orange">&#9733; ${escapeHtml(rv.rating)}</span></td>
+          <td style="font-size:0.84rem">${escapeHtml(rv.comment || '-')}</td>
+          <td><button class="btn btn-sm btn-danger" data-delrev="${escapeHtml(rv.reviewId)}">Delete</button></td>
+        </tr>`).join('') : '<tr><td colspan="5">No customer reviews yet.</td></tr>'}
+      </tbody></table></div>
       <h3>Support Tickets (${supportTickets.length})</h3>
       <div class="table-wrap card" style="margin-bottom:18px"><table class="data-table"><thead><tr><th>Ticket</th><th>Subject &amp; Message</th><th>Status</th><th>Action</th></tr></thead><tbody>
         ${supportTickets.length ? supportTickets.map((t) => `<tr>
@@ -1097,6 +1209,25 @@ function render(mismatchInfo = null) {
           <td style="font-size:0.82rem;color:var(--text-secondary)">${escapeHtml(l.details || '')}</td>
         </tr>`).join('') : '<tr><td colspan="5">No audit logs yet.</td></tr>'}
       </tbody></table></div>`;
+    root.querySelector('#btn-export-backup')?.addEventListener('click', async (e) => {
+      const btn = e.currentTarget; btn.disabled = true; btn.textContent = 'Exporting...';
+      try {
+        const res = await workerApi('/api/admin/backup/export', {});
+        const blob = new Blob([JSON.stringify(res.backup, null, 2)], { type: 'application/json' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url; a.download = `swadzy_backup_${todayIstStr()}.json`; a.click();
+        URL.revokeObjectURL(url);
+        showToast('Platform JSON backup downloaded!', 'success');
+      } catch (err) { showToast(err.message, 'error'); }
+      finally { btn.disabled = false; btn.textContent = 'Download Platform Backup (JSON)'; }
+    });
+    root.querySelectorAll('[data-delrev]').forEach((b) => b.addEventListener('click', async () => {
+      if (!(await confirmDialog('Delete Review?', 'Remove this review and recalculate restaurant rating?', 'Delete'))) return;
+      b.disabled = true;
+      try { await workerApi('/api/admin/reviews/delete', { reviewId: b.dataset.delrev }); showToast('Review deleted & rating updated.', 'info'); }
+      catch (err) { showToast(err.message, 'error'); b.disabled = false; }
+    }));
     root.querySelectorAll('[data-tkt]').forEach((b) => b.addEventListener('click', async () => {
       try { await workerApi('/api/admin/support/update', { ticketId: b.dataset.tkt, status: b.dataset.next }); showToast('Ticket updated', 'success'); }
       catch (err) { showToast(err.message, 'error'); }
@@ -1129,7 +1260,10 @@ async function startSession(sess) {
       settlements = s.docs.map((d) => ({ settlementId: d.id, ...d.data() })).sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
       scheduleRender();
     }, () => {}),
-    fsMod.onSnapshot(fsMod.collection(db, 'refunds'), (s) => { refunds = s.docs.map((d) => ({ refundId: d.id, ...d.data() })); scheduleRender(); }, () => {}),
+    fsMod.onSnapshot(fsMod.collection(db, 'refunds'), (s) => { refunds = s.docs.map((d) => ({ refundId: d.id, ...d.data() })).sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || ''))); scheduleRender(); }, () => {}),
+    fsMod.onSnapshot(fsMod.collection(db, 'payments'), (s) => { payments = s.docs.map((d) => ({ paymentId: d.id, ...d.data() })).sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || ''))); scheduleRender(); }, () => {}),
+    fsMod.onSnapshot(fsMod.collection(db, 'reviews'), (s) => { reviews = s.docs.map((d) => ({ reviewId: d.id, ...d.data() })).sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || ''))); scheduleRender(); }, () => {}),
+    fsMod.onSnapshot(fsMod.collection(db, 'riderPayouts'), (s) => { riderPayouts = s.docs.map((d) => ({ payoutId: d.id, ...d.data() })).sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || ''))); scheduleRender(); }, () => {}),
     fsMod.onSnapshot(fsMod.doc(db, 'platformSettings', 'public'), (s) => { if (s.exists()) { platformSettings = { ...platformSettings, ...s.data() }; scheduleRender(); } }, () => {}),
     fsMod.onSnapshot(fsMod.collection(db, 'supportTickets'), (s) => {
       supportTickets = s.docs.map((d) => ({ ticketId: d.id, ...d.data() })).sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));

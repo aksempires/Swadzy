@@ -1,8 +1,8 @@
 {
   "id": "/restaurant.html",
-  "name": "Swadzy Partner \u2013 Restaurant",
+  "name": "Swadzy Restaurant Partner",
   "short_name": "Swadzy Partner",
-  "description": "Manage incoming orders, menu, stock, staff, and settlements for your restaurant.",
+  "description": "Manage incoming orders, menu, offers, staff, and settlements for your restaurant.",
   "start_url": "/restaurant.html",
   "scope": "/",
   "display": "standalone",

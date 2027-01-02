@@ -50,6 +50,7 @@ export function deriveAuthProvider(firebaseUser) {
     : [];
   if (providers.includes('google.com') && providers.includes('password')) return 'google+password';
   if (providers.includes('google.com')) return 'google';
+  if (providers.includes('phone')) return 'phone';
   if (providers.includes('password')) return 'password';
   return providers[0] || 'password';
 }
@@ -57,7 +58,7 @@ export function deriveAuthProvider(firebaseUser) {
 export function isCustomerVerifiedUser(user) {
   if (!user || user.isGuest || !user.uid) return false;
   if (user.role && user.role !== 'customer' && user.role !== 'guest') return true;
-  if (user.authProvider === 'google' || user.authProvider === 'google+password' || user.authProvider === 'demo') return true;
+  if (user.authProvider === 'google' || user.authProvider === 'google+password' || user.authProvider === 'phone' || user.authProvider === 'demo') return true;
   return user.emailVerified === true;
 }
 
@@ -77,7 +78,12 @@ export function mapAuthErrorMessage(err) {
     'auth/unauthorized-domain': 'This domain is not authorized in Firebase Console -> Authentication -> Authorized domains.',
     'auth/account-exists-with-different-credential': 'An account with this email already exists using a different sign-in method. Sign in with your original method first.',
     'auth/network-request-failed': 'Network error. Please check your internet connection and try again.',
-    'auth/user-disabled': 'This account has been disabled. Please contact Swadzy Support.'
+    'auth/user-disabled': 'This account has been disabled. Please contact Swadzy Support.',
+    'auth/billing-not-enabled': 'Mobile SMS OTP requires Firebase Blaze plan (Phone Auth). Use Continue with Google or Email/Password for free.',
+    'auth/operation-not-allowed': 'Phone OTP sign-in is not enabled in Firebase Console -> Authentication -> Sign-in method.',
+    'auth/invalid-phone-number': 'Enter a valid mobile number with country code (e.g. +919876543210).',
+    'auth/invalid-verification-code': 'Incorrect OTP code. Please check the SMS and try again.',
+    'auth/code-expired': 'OTP has expired. Please request a fresh OTP.'
   };
   return map[code] || err?.message || 'Authentication failed. Please try again.';
 }
@@ -94,9 +100,9 @@ async function buildNormalizedUser(firebaseUser, forceRefresh = false) {
     signInProvider = String(tk.claims?.firebase?.sign_in_provider || '').toLowerCase();
   } catch (_) {}
 
-  const authProvider = signInProvider === 'google.com' ? 'google' : deriveAuthProvider(firebaseUser);
-  const isGoogle = authProvider === 'google' || authProvider === 'google+password' || signInProvider === 'google.com';
-  const emailVerified = isGoogle ? true : Boolean(firebaseUser.emailVerified && tokenEmailVerified);
+  const authProvider = signInProvider === 'google.com' ? 'google' : (signInProvider === 'phone' ? 'phone' : deriveAuthProvider(firebaseUser));
+  const isTrustedProvider = authProvider === 'google' || authProvider === 'google+password' || authProvider === 'phone' || signInProvider === 'google.com' || signInProvider === 'phone';
+  const emailVerified = isTrustedProvider ? true : Boolean(firebaseUser.emailVerified && tokenEmailVerified);
   const fullName = (firebaseUser.displayName || (firebaseUser.email ? firebaseUser.email.split('@')[0] : 'Account')).trim();
 
   return {
@@ -295,7 +301,7 @@ function shouldPreferRedirectForGoogle() {
 }
 
 export function openAuthModal(onSuccess, options = {}) {
-  const initialMode = options.mode === 'register' || options.mode === 'forgot' || options.mode === 'verify'
+  const initialMode = ['register', 'forgot', 'verify', 'phone'].includes(options.mode)
     ? options.mode
     : 'login';
 
@@ -307,7 +313,9 @@ export function openAuthModal(onSuccess, options = {}) {
     busy: false,
     feedbackType: '',
     feedbackMsg: '',
-    pendingEmail: options.email || ''
+    pendingEmail: options.email || '',
+    pendingPhone: '',
+    otpConfirmation: null
   };
 
   const googleSvg = `<svg width="18" height="18" viewBox="0 0 48 48" aria-hidden="true"><path fill="#FFC107" d="M43.611 20.083H42V20H24v8h11.303C33.655 32.657 29.215 36 24 36c-6.627 0-12-5.373-12-12s5.373-12 12-12c3.059 0 5.842 1.154 7.961 3.039l5.657-5.657C34.046 6.053 29.268 4 24 4 12.955 4 4 12.955 4 24s8.955 20 20 20 20-8.955 20-20c0-1.341-.138-2.65-.389-3.917z"/><path fill="#FF3D00" d="M6.306 14.691l6.571 4.819C14.655 15.108 18.961 12 24 12c3.059 0 5.842 1.154 7.961 3.039l5.657-5.657C34.046 6.053 29.268 4 24 4 16.318 4 9.656 8.337 6.306 14.691z"/><path fill="#4CAF50" d="M24 44c5.166 0 9.86-1.977 13.409-5.192l-6.19-5.238A11.91 11.91 0 0 1 24 36c-5.202 0-9.619-3.317-11.283-7.946l-6.522 5.025C9.505 39.556 16.227 44 24 44z"/><path fill="#1976D2" d="M43.611 20.083H42V20H24v8h11.303a12.04 12.04 0 0 1-4.087 5.571l.003-.002 6.19 5.238C36.971 39.205 44 34 44 24c0-1.341-.138-2.65-.389-3.917z"/></svg>`;
@@ -331,8 +339,9 @@ export function openAuthModal(onSuccess, options = {}) {
 
   const renderModal = () => {
     const titleMap = {
-      login: 'Sign In to Swadzy',
-      register: 'Create Swadzy Account',
+      login: 'Sign In to Swazy',
+      register: 'Create Swazy Account',
+      phone: 'Mobile Number & OTP',
       forgot: 'Reset Your Password',
       verify: 'Verify Your Email'
     };
@@ -359,6 +368,36 @@ export function openAuthModal(onSuccess, options = {}) {
           </div>
         </div>
       `;
+    } else if (state.mode === 'phone') {
+      bodyHtml = `
+        <div class="auth-tabs auth-tabs-3" role="tablist">
+          <button type="button" role="tab" aria-selected="false" class="auth-tab" data-mode="login">Sign In</button>
+          <button type="button" role="tab" aria-selected="false" class="auth-tab" data-mode="register">Create Account</button>
+          <button type="button" role="tab" aria-selected="true" class="auth-tab active" data-mode="phone">Mobile OTP</button>
+        </div>
+        <form id="sw-phone-form" novalidate>
+          <p style="margin:0 0 12px;font-size:0.84rem;color:var(--text-secondary)">
+            Sign in with your mobile number via Firebase Phone OTP (requires Firebase Phone Auth enabled).
+          </p>
+          <div class="form-group">
+            <label for="sw-phone-input">Mobile Number (with +91)</label>
+            <input class="input" id="sw-phone-input" type="tel" name="phone" required value="${escapeHtml(state.pendingPhone || '+91')}" placeholder="+919876543210" />
+          </div>
+          ${state.otpConfirmation ? `
+            <div class="form-group">
+              <label for="sw-otp-code">Enter 6-Digit SMS OTP</label>
+              <input class="input" id="sw-otp-code" type="text" inputmode="numeric" maxlength="6" name="otp" required placeholder="123456" />
+            </div>
+            <button type="submit" id="sw-verify-otp" class="btn btn-primary btn-block">Verify OTP &amp; Continue</button>
+          ` : `
+            <div id="sw-recaptcha-box" style="margin-bottom:10px"></div>
+            <button type="submit" id="sw-send-otp" class="btn btn-primary btn-block">Send OTP via Firebase</button>
+          `}
+          <div class="auth-footer-links">
+            <button type="button" class="auth-link-btn" data-mode="login">&larr; Use Google or Email instead</button>
+          </div>
+        </form>
+      `;
     } else if (state.mode === 'forgot') {
       bodyHtml = `
         <form id="sw-forgot-form" novalidate>
@@ -378,9 +417,10 @@ export function openAuthModal(onSuccess, options = {}) {
     } else {
       const isReg = state.mode === 'register';
       bodyHtml = `
-        <div class="auth-tabs" role="tablist">
+        <div class="auth-tabs auth-tabs-3" role="tablist">
           <button type="button" role="tab" aria-selected="${!isReg}" class="auth-tab ${!isReg ? 'active' : ''}" data-mode="login">Sign In</button>
           <button type="button" role="tab" aria-selected="${isReg}" class="auth-tab ${isReg ? 'active' : ''}" data-mode="register">Create Account</button>
+          <button type="button" role="tab" aria-selected="false" class="auth-tab" data-mode="phone">Mobile OTP</button>
         </div>
 
         <button type="button" id="sw-google-btn" class="btn btn-google btn-block">
@@ -619,6 +659,57 @@ export function openAuthModal(onSuccess, options = {}) {
 
           b.remove();
           showToast(`Signed in as ${normalized.fullName}`, 'success');
+          onSuccess && onSuccess(normalized);
+        }
+      } catch (err) {
+        const msg = mapAuthErrorMessage(err);
+        setFeedback('error', msg);
+        showToast(msg, 'error');
+      } finally {
+        setBusy(false);
+      }
+    });
+
+    // METHOD 3: MOBILE NUMBER + FIREBASE PHONE OTP (REAL FIREBASE AUTH — ZERO FAKE OTP)
+    b.querySelector('#sw-phone-form')?.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const f = e.target;
+      const rawPhone = String(f.phone?.value || '').trim().replace(/[\s-]/g, '');
+      const phone = rawPhone.startsWith('+') ? rawPhone : (rawPhone.length === 10 ? `+91${rawPhone}` : rawPhone);
+      if (!/^\+\d{10,15}$/.test(phone)) {
+        return setFeedback('error', 'Enter a valid mobile number with country code (e.g. +919876543210).');
+      }
+      state.pendingPhone = phone;
+      setFeedback('', '');
+      setBusy(true);
+      try {
+        if (!isFirebaseConfigured()) {
+          setFeedback('info', 'Firebase Phone OTP requires live Firebase configuration.');
+          return;
+        }
+        const fb = await getFirebaseServices();
+        if (!state.otpConfirmation) {
+          if (!fb.authMod.RecaptchaVerifier || !fb.authMod.signInWithPhoneNumber) {
+            throw new Error('Firebase Phone Auth SDK unavailable.');
+          }
+          const recaptchaContainer = b.querySelector('#sw-recaptcha-box');
+          if (recaptchaContainer) recaptchaContainer.innerHTML = '';
+          const verifier = new fb.authMod.RecaptchaVerifier(fb.auth, recaptchaContainer, { size: 'invisible' });
+          state.otpConfirmation = await fb.authMod.signInWithPhoneNumber(fb.auth, phone, verifier);
+          state.feedbackType = 'success';
+          state.feedbackMsg = `OTP sent to ${phone}. Enter the 6-digit SMS code below.`;
+          renderModal();
+        } else {
+          const code = String(f.otp?.value || '').trim();
+          if (!/^\d{6}$/.test(code)) {
+            setFeedback('error', 'Please enter the 6-digit OTP code.');
+            return;
+          }
+          const cred = await state.otpConfirmation.confirm(code);
+          await syncCustomerProfileWithBackend(cred.user, { phoneNumber: phone });
+          const normalized = await buildNormalizedUser(cred.user, true);
+          b.remove();
+          showToast(`Signed in as ${normalized.phoneNumber || normalized.fullName}`, 'success');
           onSuccess && onSuccess(normalized);
         }
       } catch (err) {

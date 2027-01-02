@@ -1,7 +1,7 @@
 {
   "id": "/rider.html",
-  "name": "Swadzy Rider \u2013 Delivery",
-  "short_name": "Swadzy Rider",
+  "name": "Swadzy Delivery Partner",
+  "short_name": "Swadzy Delivery",
   "description": "Accept delivery jobs, navigate routes, verify OTPs, and track rider earnings.",
   "start_url": "/rider.html",
   "scope": "/",

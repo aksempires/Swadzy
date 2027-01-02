@@ -119,7 +119,7 @@ export const SwadzyAPI = {
       platformSettings: { brandName: 'Swadzy – Food Delivery', taxBps: 500, platformFeePaise: 500 },
       banners: [], categories: [], serviceZones: [], coupons: [], restaurants: [], menuItems: [],
       orders: [], riders: [], riderLocations: {}, reviews: [], supportTickets: [], auditLogs: [],
-      customerProfile: null, walletLedger: [], notifications: [],
+      customerProfile: null, walletLedger: [], notifications: [], refunds: [], restaurantOffers: [],
       ordersError: '', ordersListenerDead: false, ordersLastSyncMs: 0
     };
     const emit = () => active && callback({ ...state });
@@ -171,6 +171,10 @@ export const SwadzyAPI = {
         fsMod.onSnapshot(fsMod.collection(db, 'reviews'), (snap) => {
           state.reviews = snap.docs.map((d) => ({ reviewId: d.id, ...d.data() }));
           emit();
+        }, () => {}),
+        fsMod.onSnapshot(fsMod.collection(db, 'restaurantOffers'), (snap) => {
+          state.restaurantOffers = snap.docs.map((d) => ({ offerId: d.id, ...d.data() }));
+          emit();
         }, () => {})
       ];
 
@@ -178,7 +182,7 @@ export const SwadzyAPI = {
         clearDataUnsubs();
         if (!user) {
           state.orders = []; state.riders = []; state.riderLocations = {}; state.supportTickets = [];
-          state.auditLogs = []; state.customerProfile = null; state.walletLedger = []; state.notifications = [];
+          state.auditLogs = []; state.customerProfile = null; state.walletLedger = []; state.notifications = []; state.refunds = [];
           emit();
           return;
         }
@@ -277,6 +281,14 @@ export const SwadzyAPI = {
             fsMod.query(fsMod.collection(db, 'walletLedger'), fsMod.where('customerUid', '==', user.uid)),
             (snap) => {
               state.walletLedger = snap.docs.map((d) => ({ entryId: d.id, ...d.data() }))
+                .sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
+              emit();
+            }, () => {}
+          ));
+          dataUnsubs.push(fsMod.onSnapshot(
+            fsMod.query(fsMod.collection(db, 'refunds'), fsMod.where('customerUid', '==', user.uid)),
+            (snap) => {
+              state.refunds = snap.docs.map((d) => ({ refundId: d.id, ...d.data() }))
                 .sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
               emit();
             }, () => {}

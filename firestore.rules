@@ -50,6 +50,7 @@ service cloud.firestore {
     match /order_idempotency/{docId} { allow read, write: if false; }
     match /push_tokens/{uid} { allow read, write: if false; }
     match /customer_email_index/{emailHash} { allow read, write: if false; }
+    match /mediaAssets/{mediaId} { allow read, write: if false; }
 
     match /staff_sessions/{uid} {
       allow read: if isSignedIn() && request.auth.uid == uid;
@@ -86,6 +87,10 @@ service cloud.firestore {
       allow write: if false;
     }
     match /reviews/{docId} {
+      allow read: if true;
+      allow write: if false;
+    }
+    match /restaurantOffers/{offerId} {
       allow read: if true;
       allow write: if false;
     }
@@ -154,6 +159,10 @@ service cloud.firestore {
       allow read: if (isRider() && resource.data.riderUid == request.auth.uid) || isSuperAdmin();
       allow write: if false;
     }
+    match /riderPayouts/{payoutId} {
+      allow read: if (isRider() && resource.data.riderUid == request.auth.uid) || isSuperAdmin();
+      allow write: if false;
+    }
 
     // Admin, Support & Security Audit
     match /adminOrders/{orderId} {
@@ -170,7 +179,7 @@ service cloud.firestore {
     }
     match /supportTickets/{docId} {
       allow read: if (isSignedIn() && resource.data.userUid == request.auth.uid) || isSuperAdmin();
-      allow create: if (isVerifiedCustomer() || isSuperAdmin())
+      allow create: if (isVerifiedCustomer() || isRider() || validStaffSession('restaurant') || validStaffSession('kitchen') || isSuperAdmin())
         && request.resource.data.userUid == request.auth.uid
         && request.resource.data.status == 'open'
         && request.resource.data.subject is string

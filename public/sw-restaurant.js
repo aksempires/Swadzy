@@ -1,4 +1,4 @@
-const CACHE_NAME = 'swadzy-restaurant-v4.1.6';
+const CACHE_NAME = 'swadzy-restaurant-v5.0.0';
 const PRECACHE_ASSETS = [
   '/offline.html',
   '/restaurant.html',

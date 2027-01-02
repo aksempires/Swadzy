@@ -1,4 +1,4 @@
-const CACHE_NAME = 'swadzy-rider-v4.1.6';
+const CACHE_NAME = 'swadzy-rider-v5.0.0';
 const PRECACHE_ASSETS = [
   '/offline.html',
   '/rider.html',

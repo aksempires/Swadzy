@@ -185,3 +185,14 @@ body.customer-page.staff-mode .portal-switcher { display: flex; }
 .auth-verify-card { text-align: center; padding: 6px 4px; }
 .auth-verify-icon { width: 56px; height: 56px; margin: 0 auto 8px; border-radius: 50%; background: var(--bg-subtle); color: var(--brand-orange); display: flex; align-items: center; justify-content: center; font-size: 1.6rem; }
 .verify-banner { background: var(--warning-bg); border: 1px solid rgba(201, 122, 0, 0.35); color: var(--brand-burgundy); border-radius: var(--radius-md); padding: 12px 14px; margin-bottom: 14px; display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+
+/* ==================== SWADZY V5.0.0 SWIGGY-LEVEL UI POLISH ==================== */
+.auth-tabs-3 { grid-template-columns: repeat(3, 1fr); }
+.search-box-shell { position: relative; }
+.search-suggestions { position: absolute; top: calc(100% + 6px); left: 0; right: 0; z-index: 60; background: #FFF; border: 1px solid var(--border-color); border-radius: var(--radius-md); box-shadow: var(--shadow-lg); overflow: hidden; max-height: 320px; overflow-y: auto; }
+.search-sug-item { width: 100%; border: none; border-bottom: 1px solid var(--border-color); background: #FFF; color: var(--text-primary); padding: 10px 14px; display: flex; justify-content: space-between; align-items: center; gap: 10px; text-align: left; cursor: pointer; transition: background 0.14s ease; }
+.search-sug-item:last-child { border-bottom: none; }
+.search-sug-item:hover { background: var(--bg-subtle); }
+.refund-status-card { background: var(--success-bg); border: 1px solid rgba(31, 138, 76, 0.28); border-radius: var(--radius-sm); padding: 8px 10px; margin: 8px 0; font-size: 0.84rem; color: var(--brand-burgundy); }
+.btn, .chip, .card { transition: transform 0.14s ease, box-shadow 0.14s ease, background-color 0.16s ease, border-color 0.16s ease; }
+.btn:active:not(:disabled) { transform: scale(0.98); }

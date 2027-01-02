@@ -5,6 +5,7 @@ import { escapeHtml, formatINR, formatTimeAgo, showToast, confirmDialog, playOrd
 import { openNotificationsModal, enableFcmPushNotifications, unregisterFcmPushToken } from './notifications.js';
 import { requestBrowserGps, parseOptionalCoord, isDefaultLegacyRewaCoords, evaluateGpsAccuracy } from './geo-utils.js';
 import { renderShopLocationPreviewMap } from './map-view.js';
+import { uploadCompressedImage } from './media-upload.js';
 
 registerServiceWorker('/sw-restaurant.js');
 
@@ -14,7 +15,10 @@ let menuItems = [];
 let orders = [];
 let settlements = [];
 let staffList = [];
+let offersList = [];
+let restReviews = [];
 let notifications = [];
+let restAuthView = 'login'; // login | register
 let pendingShopGps = null;
 let profFormDraft = null;
 let activeTab = 'orders'; // orders | menu | reports | staff | profile
@@ -26,7 +30,7 @@ let renderQueued = false;
 let listenError = '';
 
 function scheduleRender(force = false) {
-  if (!force && ['menu', 'profile', 'staff'].includes(activeTab) && document.activeElement?.closest('form')) return;
+  if (!force && ['menu', 'profile', 'staff', 'offers'].includes(activeTab) && document.activeElement?.closest('form')) return;
   if (renderQueued) return;
   renderQueued = true;
   requestAnimationFrame(() => { renderQueued = false; render(); });
@@ -60,6 +64,7 @@ function safePreviewUrl(url) {
   const raw = String(url || '').trim();
   if (!raw || /[\s"'()<>\\]/.test(raw)) return '';
   if (/^https?:\/\//i.test(raw)) return raw;
+  if (/^\/api\/media\/[A-Za-z0-9_-]{4,96}$/.test(raw)) return raw;
   if (/^\/assets\/[A-Za-z0-9_./-]+$/.test(raw) && !raw.includes('..') && !raw.startsWith('//')) return raw;
   return '';
 }
@@ -107,10 +112,77 @@ function render(mismatchInfo = null) {
   if (!root) return;
   if (!session) {
     if (sidebar) sidebar.style.display = 'none';
+    if (restAuthView === 'register') {
+      root.innerHTML = `
+        <div class="card staff-login-card" style="max-width:560px">
+          <div class="auth-tabs" style="margin-bottom:14px">
+            <button type="button" class="auth-tab" data-rview="login">Partner Login</button>
+            <button type="button" class="auth-tab active" data-rview="register">Register Restaurant</button>
+          </div>
+          <h2 style="margin:0 0 6px">Join Swadzy Restaurant Partner</h2>
+          <p style="margin:0 0 14px;color:var(--text-secondary);font-size:0.86rem">Submit your restaurant &amp; FSSAI details. Admin will verify documents and activate your listing.</p>
+          <form id="rest-self-reg-form">
+            <div class="grid-2">
+              <div class="form-group"><label>Restaurant Name *</label><input class="input" name="name" required placeholder="e.g. Royal Spice Kitchen" /></div>
+              <div class="form-group"><label>Owner Full Name *</label><input class="input" name="ownerName" required placeholder="Your full name" /></div>
+            </div>
+            <div class="grid-2">
+              <div class="form-group"><label>Business Email *</label><input class="input" name="email" type="email" required placeholder="owner@restaurant.in" /></div>
+              <div class="form-group"><label>Password (8+ chars) *</label><input class="input" name="password" type="password" minlength="8" required placeholder="Strong password" /></div>
+            </div>
+            <div class="grid-2">
+              <div class="form-group"><label>Phone Number *</label><input class="input" name="phone" type="tel" required placeholder="+91 9876543210" /></div>
+              <div class="form-group"><label>City *</label><input class="input" name="city" required placeholder="e.g. Rewa / Govindgarh" /></div>
+            </div>
+            <div class="form-group"><label>Full Shop Address *</label><input class="input" name="address" required placeholder="Shop No., Street, Landmark" /></div>
+            <div class="form-group"><label>Cuisines (comma separated) *</label><input class="input" name="cuisines" required placeholder="North Indian, Biryani, Chinese" /></div>
+            <div class="grid-2">
+              <div class="form-group"><label>FSSAI License No. *</label><input class="input" name="fssaiNumber" required minlength="6" placeholder="14-digit FSSAI number" /></div>
+              <div class="form-group"><label>GSTIN (Optional)</label><input class="input" name="gstin" placeholder="Optional GSTIN" /></div>
+            </div>
+            <div class="form-group"><label>Settlement Bank / UPI ID</label><input class="input" name="bankOrUpi" placeholder="e.g. restaurant@upi or A/C + IFSC" /></div>
+            <div class="grid-2">
+              <div class="form-group"><label>FSSAI Document URL (Optional)</label><input class="input" name="fssaiDocUrl" placeholder="https://..." /></div>
+              <div class="form-group"><label>Owner ID Proof URL (Optional)</label><input class="input" name="idProofUrl" placeholder="https://..." /></div>
+            </div>
+            <button type="submit" class="btn btn-primary btn-block" id="btn-rest-self-reg">Submit Registration for Verification</button>
+          </form>
+        </div>`;
+      root.querySelectorAll('[data-rview]').forEach((b) => b.addEventListener('click', () => { restAuthView = b.dataset.rview; render(); }));
+      root.querySelector('#rest-self-reg-form').addEventListener('submit', async (e) => {
+        e.preventDefault(); const f = e.target; const btn = root.querySelector('#btn-rest-self-reg');
+        btn.disabled = true; btn.textContent = 'Submitting...';
+        try {
+          const res = await fetch('/api/public/restaurant/register', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              name: f.name.value.trim(), ownerName: f.ownerName.value.trim(),
+              email: f.email.value.trim(), password: f.password.value,
+              phone: f.phone.value.trim(), city: f.city.value.trim(),
+              address: f.address.value.trim(), cuisines: f.cuisines.value.trim(),
+              fssaiNumber: f.fssaiNumber.value.trim(), gstin: f.gstin.value.trim(),
+              bankOrUpi: f.bankOrUpi.value.trim(),
+              fssaiDocUrl: f.fssaiDocUrl.value.trim(), idProofUrl: f.idProofUrl.value.trim()
+            })
+          });
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok) throw new Error(data.error || 'Registration failed');
+          showToast(data.message || 'Registration submitted! Sign in now.', 'success');
+          restAuthView = 'login';
+          render();
+        } catch (err) {
+          showToast(err.message, 'error');
+          btn.disabled = false; btn.textContent = 'Submit Registration for Verification';
+        }
+      });
+      return;
+    }
+
     renderStaffLoginCard(
       root,
-      'Restaurant Partner Login',
-      'Sign in with your restaurant email & password provided by Swadzy Admin.',
+      'Swadzy Restaurant Partner',
+      'Sign in with your partner credentials or register a new restaurant below.',
       (newSess) => {
         if (newSess.role !== 'restaurant') {
           showToast(`This account is "${newSess.role}". Use a Restaurant account here.`, 'error');
@@ -121,6 +193,14 @@ function render(mismatchInfo = null) {
       },
       mismatchInfo
     );
+    const card = root.querySelector('.staff-login-card');
+    if (card) {
+      const regCta = document.createElement('div');
+      regCta.style.cssText = 'margin-top:14px;padding-top:12px;border-top:1px solid var(--border-color);text-align:center';
+      regCta.innerHTML = `<button type="button" class="btn btn-secondary btn-block btn-sm" id="btn-go-rest-register">New Restaurant? Register &amp; Submit KYC</button>`;
+      regCta.querySelector('#btn-go-rest-register').addEventListener('click', () => { restAuthView = 'register'; render(); });
+      card.appendChild(regCta);
+    }
     return;
   }
 
@@ -146,8 +226,16 @@ function render(mismatchInfo = null) {
          </div>`
       : '';
 
+    const kycBanner = restaurantDoc && restaurantDoc.approvalStatus !== 'approved'
+      ? `<div class="card" style="background:var(--warning-bg);border:2px solid var(--warning);margin-bottom:14px">
+           <strong>KYC Verification Status: ${escapeHtml(restaurantDoc.kycStatus || restaurantDoc.approvalStatus || 'PENDING')}</strong>
+           <div style="font-size:0.84rem;margin-top:4px">${restaurantDoc.approvalStatus === 'rejected'
+             ? `Verification note: ${escapeHtml(restaurantDoc.kycNote || 'Please update your documents and contact Admin.')}`
+             : 'Your restaurant is awaiting Swadzy Admin approval. You can prepare your menu & shop GPS now; live orders unlock once approved.'}</div>
+         </div>` : '';
     root.innerHTML = `
       ${errBanner}
+      ${kycBanner}
       ${shopLocAlert}
       <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:14px;flex-wrap:wrap;gap:8px">
         <h2 style="margin:0">${escapeHtml(restName)} — Orders</h2>
@@ -229,7 +317,7 @@ function render(mismatchInfo = null) {
         <div class="grid-3">
           <div class="form-group"><label>Diet</label><select class="select" name="veg"><option value="true" ${editing?.veg !== false ? 'selected' : ''}>Veg</option><option value="false" ${editing?.veg === false ? 'selected' : ''}>Non-Veg</option></select></div>
           <div class="form-group"><label>Stock Qty</label><input class="input" name="stock" type="number" min="0" value="${editing?.stock ?? 50}" /></div>
-          <div class="form-group"><label>Food Image URL (https:// or /assets/...)</label><input class="input" name="imageUrl" id="dish-img-input" value="${escapeHtml(editing?.imageUrl || '')}" placeholder="https://... or /assets/..." /><div id="dish-img-prev-wrap" class="brand-preview-wrap" style="display:none"><img id="dish-img-prev" class="menu-thumb" alt="Dish preview" /></div><span id="dish-img-err" style="font-size:0.75rem;color:var(--danger)"></span></div>
+          <div class="form-group"><label>Food Image (Upload or URL)</label><div style="display:flex;gap:6px"><input class="input" name="imageUrl" id="dish-img-input" value="${escapeHtml(editing?.imageUrl || '')}" placeholder="https://... or /api/media/..." /><label class="btn btn-sm btn-secondary" style="flex-shrink:0;cursor:pointer">Upload<input type="file" id="dish-img-file" accept="image/jpeg,image/png,image/webp" style="display:none" /></label></div><div id="dish-img-prev-wrap" class="brand-preview-wrap" style="display:none"><img id="dish-img-prev" class="menu-thumb" alt="Dish preview" /></div><span id="dish-img-err" style="font-size:0.75rem;color:var(--danger)"></span></div>
         </div>
         <div class="form-group"><label>Description</label><input class="input" name="description" value="${escapeHtml(editing?.description || '')}" placeholder="Short appetizing description" /></div>
         <div class="grid-2">
@@ -254,6 +342,17 @@ function render(mismatchInfo = null) {
       </div>
     `;
     bindLivePreview(root.querySelector('#dish-img-input'), root.querySelector('#dish-img-prev-wrap'), root.querySelector('#dish-img-prev'), root.querySelector('#dish-img-err'));
+    root.querySelector('#dish-img-file')?.addEventListener('change', async (ev) => {
+      const file = ev.target.files?.[0];
+      if (!file) return;
+      try {
+        showToast('Compressing & uploading dish image...', 'info');
+        const url = await uploadCompressedImage(file, 'dish');
+        const inp = root.querySelector('#dish-img-input');
+        if (inp) { inp.value = url; inp.dispatchEvent(new Event('input')); }
+        showToast('Dish image uploaded!', 'success');
+      } catch (err) { showToast(err.message || 'Image upload failed', 'error'); }
+    });
     root.querySelector('#btn-cancel-edit')?.addEventListener('click', () => { editingItemId = null; render(); });
     root.querySelector('#add-item-form').addEventListener('submit', async (e) => {
       e.preventDefault(); const f = e.target; const btn = root.querySelector('#btn-save-item');
@@ -297,6 +396,78 @@ function render(mismatchInfo = null) {
         showToast('Menu item deleted', 'info'); scheduleRender(true);
       } catch (err) { showToast(err.message, 'error'); b.disabled = false; }
     }));
+  } else if (activeTab === 'offers') {
+    root.innerHTML = `
+      ${errBanner}
+      <h2 style="margin-top:0">Restaurant Offers &amp; Promo Codes (${offersList.length})</h2>
+      <form class="card" id="rest-offer-form" style="margin-bottom:16px">
+        <h3 style="margin-top:0">Create Restaurant Promo Offer</h3>
+        <div class="grid-3">
+          <div class="form-group"><label>Promo Code *</label><input class="input" name="code" required placeholder="e.g. SPICE15" /></div>
+          <div class="form-group"><label>Discount Type</label><select class="select" name="discountType"><option value="PERCENT">Percent (%) — up to 50%</option><option value="FLAT">Flat Off (INR)</option></select></div>
+          <div class="form-group"><label>Discount Value (% or INR) *</label><input class="input" name="discountValue" type="number" min="1" required placeholder="15" /></div>
+        </div>
+        <div class="grid-3">
+          <div class="form-group"><label>Min Order (INR)</label><input class="input" name="minOrderInr" type="number" min="0" value="149" /></div>
+          <div class="form-group"><label>Max Discount Cap (INR)</label><input class="input" name="maxDiscountInr" type="number" min="0" placeholder="100" /></div>
+          <div class="form-group"><label>Headline</label><input class="input" name="title" placeholder="e.g. 15% OFF on Orders above ₹149" /></div>
+        </div>
+        <button class="btn btn-primary btn-sm" type="submit" id="btn-save-offer">+ Publish Restaurant Offer</button>
+      </form>
+      <div class="grid-2">
+        ${offersList.length ? offersList.map((of) => `
+          <div class="card" style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap">
+            <div>
+              <span class="badge badge-orange">${escapeHtml(of.code)}</span>
+              <strong style="margin-left:6px">${escapeHtml(of.title)}</strong>
+              <div style="font-size:0.78rem;color:var(--text-secondary);margin-top:4px">
+                ${of.discountType === 'PERCENT' ? `${of.discountValue}% OFF` : `Flat ${formatINR(of.discountValue)} OFF`} • Min Order ${formatINR(of.minimumOrderPaise)}
+              </div>
+            </div>
+            <button type="button" class="btn btn-sm btn-danger" data-del-offer="${escapeHtml(of.offerId)}">Delete</button>
+          </div>`).join('') : '<div class="empty-state">No active restaurant offers yet. Create one above to boost orders!</div>'}
+      </div>`;
+    root.querySelector('#rest-offer-form').addEventListener('submit', async (e) => {
+      e.preventDefault(); const f = e.target; const btn = root.querySelector('#btn-save-offer');
+      btn.disabled = true; btn.textContent = 'Saving...';
+      try {
+        const dt = f.discountType.value;
+        const rawVal = Number(f.discountValue.value);
+        await workerApi('/api/restaurant/offers/save', {
+          code: f.code.value.trim().toUpperCase(),
+          discountType: dt,
+          discountValue: dt === 'PERCENT' ? Math.round(rawVal) : Math.round(rawVal * 100),
+          minimumOrderPaise: Math.round(Number(f.minOrderInr.value || 0) * 100),
+          maxDiscountPaise: f.maxDiscountInr.value ? Math.round(Number(f.maxDiscountInr.value) * 100) : null,
+          title: f.title.value.trim()
+        });
+        f.reset(); showToast('Restaurant offer published!', 'success');
+      } catch (err) { showToast(err.message, 'error'); }
+      finally { btn.disabled = false; btn.textContent = '+ Publish Restaurant Offer'; }
+    });
+    root.querySelectorAll('[data-del-offer]').forEach((b) => b.addEventListener('click', async () => {
+      b.disabled = true;
+      try { await workerApi('/api/restaurant/offers/delete', { offerId: b.dataset.delOffer }); showToast('Offer deleted.', 'info'); }
+      catch (err) { showToast(err.message, 'error'); b.disabled = false; }
+    }));
+  } else if (activeTab === 'reviews') {
+    root.innerHTML = `
+      ${errBanner}
+      <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:14px">
+        <h2 style="margin:0">Customer Ratings &amp; Reviews (${restReviews.length})</h2>
+        <span class="badge badge-success" style="font-size:0.95rem">&#9733; ${escapeHtml(restaurantDoc?.ratingAvg || '4.5')} Average (${restaurantDoc?.ratingCount || restReviews.length})</span>
+      </div>
+      <div class="grid-2">
+        ${restReviews.length ? restReviews.map((rv) => `
+          <div class="card">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:6px">
+              <strong>${escapeHtml(rv.customerName || 'Customer')}</strong>
+              <span class="badge badge-orange">&#9733; ${escapeHtml(rv.rating)}</span>
+            </div>
+            <p style="margin:8px 0 4px;font-size:0.9rem">${escapeHtml(rv.comment || 'No comment left.')}</p>
+            <div style="font-size:0.75rem;color:var(--text-secondary)">Order #${escapeHtml(rv.orderId || '-')} • ${formatTimeAgo(rv.createdAt)}</div>
+          </div>`).join('') : '<div class="empty-state">No customer reviews received yet.</div>'}
+      </div>`;
   } else if (activeTab === 'reports') {
     const delivered = orders.filter((o) => o.orderStatus === 'DELIVERED');
     const todayStr = new Date().toISOString().slice(0, 10);
@@ -410,15 +581,15 @@ function render(mismatchInfo = null) {
         <div class="form-group"><label>Description</label><textarea class="textarea" name="description" rows="2">${escapeHtml(restaurantDoc?.description || '')}</textarea></div>
         <div class="grid-2">
           <div class="form-group">
-            <label>Restaurant Logo URL (https:// or /assets/...)</label>
-            <input class="input" name="logoUrl" id="prof-logo-input" value="${escapeHtml(restaurantDoc?.logoUrl || '')}" placeholder="https://... or /assets/restaurants/logo.png" />
+            <label>Restaurant Logo (Upload or URL)</label>
+            <div style="display:flex;gap:6px"><input class="input" name="logoUrl" id="prof-logo-input" value="${escapeHtml(restaurantDoc?.logoUrl || '')}" placeholder="https://... or /api/media/..." /><label class="btn btn-sm btn-secondary" style="flex-shrink:0;cursor:pointer">Upload<input type="file" id="prof-logo-file" accept="image/jpeg,image/png,image/webp" style="display:none" /></label></div>
             <span style="font-size:0.75rem;color:var(--text-secondary)">Recommended: Square 1:1 (e.g. 256×256 px, PNG/WebP/JPG)</span>
             <div id="prof-logo-wrap" class="brand-preview-wrap" style="display:none"><img id="prof-logo-prev" class="rest-logo-lg" alt="Logo preview" /></div>
             <span id="prof-logo-err" style="font-size:0.75rem;color:var(--danger)"></span>
           </div>
           <div class="form-group">
-            <label>Restaurant Banner URL (https:// or /assets/...)</label>
-            <input class="input" name="bannerUrl" id="prof-banner-input" value="${escapeHtml(restaurantDoc?.bannerUrl || restaurantDoc?.imageUrl || '')}" placeholder="https://... or /assets/restaurants/banner.jpg" />
+            <label>Restaurant Banner (Upload or URL)</label>
+            <div style="display:flex;gap:6px"><input class="input" name="bannerUrl" id="prof-banner-input" value="${escapeHtml(restaurantDoc?.bannerUrl || restaurantDoc?.imageUrl || '')}" placeholder="https://... or /api/media/..." /><label class="btn btn-sm btn-secondary" style="flex-shrink:0;cursor:pointer">Upload<input type="file" id="prof-banner-file" accept="image/jpeg,image/png,image/webp" style="display:none" /></label></div>
             <span style="font-size:0.75rem;color:var(--text-secondary)">Recommended: Wide 16:9 / 2:1 (e.g. 1200×600 px, JPG/WebP/PNG)</span>
             <div id="prof-banner-wrap" class="brand-preview-wrap" style="display:none"><img id="prof-banner-prev" class="brand-banner-preview" alt="Banner preview" /></div>
             <span id="prof-banner-err" style="font-size:0.75rem;color:var(--danger)"></span>
@@ -508,6 +679,21 @@ function render(mismatchInfo = null) {
 
     bindLivePreview(root.querySelector('#prof-logo-input'), root.querySelector('#prof-logo-wrap'), root.querySelector('#prof-logo-prev'), root.querySelector('#prof-logo-err'));
     bindLivePreview(root.querySelector('#prof-banner-input'), root.querySelector('#prof-banner-wrap'), root.querySelector('#prof-banner-prev'), root.querySelector('#prof-banner-err'));
+    const wireImgUpload = (fileSel, inpSel, purpose) => {
+      root.querySelector(fileSel)?.addEventListener('change', async (ev) => {
+        const file = ev.target.files?.[0];
+        if (!file) return;
+        try {
+          showToast(`Uploading ${purpose}...`, 'info');
+          const url = await uploadCompressedImage(file, purpose);
+          const inp = root.querySelector(inpSel);
+          if (inp) { inp.value = url; inp.dispatchEvent(new Event('input')); }
+          showToast(`${purpose} uploaded! Click Save Profile Changes.`, 'success');
+        } catch (err) { showToast(err.message || 'Upload failed', 'error'); }
+      });
+    };
+    wireImgUpload('#prof-logo-file', '#prof-logo-input', 'logo');
+    wireImgUpload('#prof-banner-file', '#prof-banner-input', 'banner');
     root.querySelector('#rest-prof-form').addEventListener('submit', async (e) => {
       e.preventDefault(); const f = e.target; const btn = root.querySelector('#btn-save-prof');
       btn.disabled = true; btn.textContent = 'Saving...';
@@ -559,6 +745,14 @@ async function startSession(sess) {
     }, () => {}),
     fsMod.onSnapshot(fsMod.query(fsMod.collection(db, 'restaurantStaff'), fsMod.where('restaurantId', '==', restId)), (snap) => {
       staffList = snap.docs.map((d) => ({ staffUid: d.id, ...d.data() }));
+      scheduleRender();
+    }, () => {}),
+    fsMod.onSnapshot(fsMod.query(fsMod.collection(db, 'restaurantOffers'), fsMod.where('restaurantId', '==', restId)), (snap) => {
+      offersList = snap.docs.map((d) => ({ offerId: d.id, ...d.data() }));
+      scheduleRender();
+    }, () => {}),
+    fsMod.onSnapshot(fsMod.query(fsMod.collection(db, 'reviews'), fsMod.where('restaurantId', '==', restId)), (snap) => {
+      restReviews = snap.docs.map((d) => ({ reviewId: d.id, ...d.data() })).sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
       scheduleRender();
     }, () => {}),
     fsMod.onSnapshot(fsMod.query(fsMod.collection(db, 'notifications'), fsMod.where('targetUid', '==', session.uid)), (snap) => {

@@ -8,3 +8,9 @@ binding = "ASSETS"
 
 [triggers]
 crons = ["*/2 * * * *"]
+
+# Optional: Uncomment after creating a Cloudflare R2 bucket (`npx wrangler r2 bucket create swadzy-media`)
+# When omitted, compressed media uploads (< 260 KB) automatically store in Firestore `mediaAssets` (100% Free Spark Plan).
+# [[r2_buckets]]
+# binding = "MEDIA_BUCKET"
+# bucket_name = "swadzy-media"

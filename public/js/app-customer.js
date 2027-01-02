@@ -337,6 +337,7 @@ function safeImageUrl(url) {
   const raw = String(url || '').trim();
   if (!raw || /[\s"'()<>\\]/.test(raw)) return '';
   if (/^https?:\/\//i.test(raw)) return raw;
+  if (/^\/api\/media\/[A-Za-z0-9_-]{4,96}$/.test(raw)) return raw;
   if (/^\/assets\/[A-Za-z0-9_./-]+$/.test(raw) && !raw.includes('..') && !raw.startsWith('//')) return raw;
   return '';
 }
@@ -976,9 +977,12 @@ function renderHome(root) {
       <div>
         <h1>Craving something delicious?</h1>
         <p>${deliveryAddress.line1 ? `Delivering to <strong>${escapeHtml(deliveryAddress.line1)}</strong>` : (parseOptionalCoord(deliveryAddress.lat, -90, 90) !== null ? '<strong>Mobile GPS Captured &#10003;</strong> — Checkout par apna house/mohalla address likhein' : 'Apna delivery address aur Mobile GPS set karein')}</p>
-        <div class="search-bar-wrap">
-          <input id="home-search" type="search" placeholder="Search dishes (e.g. Shahi Paneer) or restaurants..." value="${escapeHtml(searchQuery)}" />
-          <button class="btn btn-primary btn-sm" id="btn-gps-home">Use GPS</button>
+        <div class="search-box-shell">
+          <div class="search-bar-wrap">
+            <input id="home-search" type="search" autocomplete="off" placeholder="Search dishes (e.g. Shahi Paneer) or restaurants..." value="${escapeHtml(searchQuery)}" />
+            <button class="btn btn-primary btn-sm" id="btn-gps-home">Use GPS</button>
+          </div>
+          <div id="search-suggestions" class="search-suggestions hidden" role="listbox" aria-label="Search suggestions"></div>
         </div>
         ${(parseOptionalCoord(deliveryAddress.lat, -90, 90) !== null && evaluateGpsAccuracy(deliveryAddress.accuracyMeters).isLowAccuracy)
           ? `<div class="badge badge-warning" style="margin-top:8px;width:100%;justify-content:space-between;flex-wrap:wrap;gap:6px;padding:8px 10px;border-radius:10px">
@@ -1046,10 +1050,50 @@ function renderHome(root) {
     ${filtered.length > homePageLimit ? `<div style="text-align:center;margin-top:16px"><button class="btn btn-outline" id="btn-load-more">Load More Restaurants</button></div>` : ''}
   `;
 
-  root.querySelector('#home-search').addEventListener('input', (e) => {
+  const searchInputEl = root.querySelector('#home-search');
+  const sugBox = root.querySelector('#search-suggestions');
+  const renderSearchSuggestions = () => {
+    if (!sugBox) return;
+    const q = searchQuery.trim().toLowerCase();
+    if (q.length < 1) { sugBox.classList.add('hidden'); sugBox.innerHTML = ''; return; }
+    const dishHits = getMatchingDishes().slice(0, 4).map((m) => ({
+      type: 'Dish', label: m.item.title, sub: `${m.rest.name} • ${formatDishPriceLabel(m.item)}`, query: m.item.title
+    }));
+    const restHits = getFilteredRestaurants().slice(0, 3).map((r) => ({
+      type: 'Restaurant', label: r.name, sub: (r.cuisines || []).slice(0, 2).join(', '), restId: r.restaurantId
+    }));
+    const all = [...dishHits, ...restHits];
+    if (!all.length) { sugBox.classList.add('hidden'); sugBox.innerHTML = ''; return; }
+    sugBox.innerHTML = all.map((s, idx) => `
+      <button type="button" class="search-sug-item" data-sug-idx="${idx}">
+        <div><strong>${escapeHtml(s.label)}</strong><div style="font-size:0.75rem;color:var(--text-secondary)">${escapeHtml(s.sub)}</div></div>
+        <span class="badge badge-orange">${escapeHtml(s.type)}</span>
+      </button>`).join('');
+    sugBox.classList.remove('hidden');
+    sugBox.querySelectorAll('[data-sug-idx]').forEach((btn) => btn.addEventListener('mousedown', (ev) => {
+      ev.preventDefault();
+      const chosen = all[Number(btn.dataset.sugIdx)];
+      if (!chosen) return;
+      sugBox.classList.add('hidden');
+      if (chosen.restId) {
+        selectedRestaurantId = chosen.restId;
+        highlightedItemId = null;
+        activeTab = 'restaurant';
+        render(true);
+      } else {
+        searchQuery = chosen.query;
+        if (searchInputEl) searchInputEl.value = chosen.query;
+        updateHomeSearchResults();
+      }
+    }));
+  };
+  searchInputEl.addEventListener('input', (e) => {
     searchQuery = e.target.value;
     updateHomeSearchResults();
+    renderSearchSuggestions();
   });
+  searchInputEl.addEventListener('focus', renderSearchSuggestions);
+  searchInputEl.addEventListener('blur', () => setTimeout(() => sugBox?.classList.add('hidden'), 180));
   root.querySelector('#btn-clear-search-top')?.addEventListener('click', () => { searchQuery = ''; render(true); });
   if (searchQuery.trim()) {
     bindDishSearchCards(root.querySelector('#home-dish-search-section'), dishMatches);
@@ -1888,6 +1932,23 @@ async function renderOrders(root) {
               <div class="order-bill-total"><span>Total (${escapeHtml(o.paymentMethod || 'COD')})</span><span>${formatINR(o.totalPaise || 0)}</span></div>
             </div>`;
         })()}
+        ${(() => {
+          const refRec = (appState.refunds || []).find((rf) => rf.orderId === o.orderId);
+          const refAmt = Number(refRec?.amountPaise ?? o.refundAmountPaise ?? 0);
+          const refStat = refRec?.status || o.refundStatus || (o.paymentStatus === 'REFUNDED' ? 'PROCESSED' : '');
+          const refMode = refRec?.mode || o.refundMode || 'WALLET';
+          const refId = refRec?.refundId || o.refundId || '';
+          if (!refStat && o.paymentStatus !== 'REFUNDED') return '';
+          return `<div class="refund-status-card">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap">
+              <strong>Refund Status: ${escapeHtml(refStat)}</strong>
+              <span class="badge badge-success">${formatINR(refAmt)} via ${escapeHtml(refMode)}</span>
+            </div>
+            <div style="font-size:0.76rem;color:var(--text-secondary);margin-top:3px">
+              ${refId ? `Ref #${escapeHtml(refId)}` : ''}${refRec?.reason ? ` • ${escapeHtml(refRec.reason)}` : ''}
+            </div>
+          </div>`;
+        })()}
         ${o.delayNote ? `<div class="badge badge-warning" style="margin:4px 0">Kitchen Update: ${escapeHtml(o.delayNote)}</div>` : ''}
         ${isRiderActive ? `<div class="badge badge-warning" style="margin:6px 0">Customer Delivery OTP: <strong>${escapeHtml(o.deliveryOtp)}</strong> (Share only at doorstep)</div>` : ''}
         ${(riderTelHref || restTelHref) ? `
@@ -1973,6 +2034,10 @@ function renderProfile(root) {
           ${profPhone ? `<span class="badge ${prof.phoneVerified ? 'badge-success' : 'badge-info'}" style="margin-left:6px">${prof.phoneVerified ? 'Verified' : 'Delivery Contact'}</span>` : ''}<br/>
           <strong>Wallet Balance:</strong> <span class="badge badge-success">${formatINR(walletBal)}</span>
         </p>
+        <form id="prof-phone-form" style="display:flex;gap:8px;margin-bottom:10px;flex-wrap:wrap">
+          <input class="input" name="phoneNumber" type="tel" maxlength="16" placeholder="+91 9876543210" value="${escapeHtml(profPhone)}" style="flex:1;min-width:160px;min-height:38px" />
+          <button type="submit" class="btn btn-sm btn-secondary">Save Phone</button>
+        </form>
         <div style="display:flex;gap:8px;flex-wrap:wrap">
           <button class="btn btn-secondary btn-sm" id="btn-switch-acc">Switch Account</button>
           <button class="btn btn-outline btn-sm" id="btn-signout-acc">Sign Out</button>
@@ -2018,6 +2083,17 @@ function renderProfile(root) {
 
   bindVerificationBannerEvents(root);
   root.querySelector('#btn-switch-acc').addEventListener('click', () => openAuthModal((u) => { currentUser = u; syncStaffPortalVisibility(); renderHeaderActions(); render(true); }));
+  root.querySelector('#prof-phone-form')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const val = (e.target.phoneNumber?.value || '').trim();
+    if (val.replace(/\D/g, '').length < 10) return showToast('Enter a valid 10-digit mobile number.', 'error');
+    try {
+      await SwadzyAPI.saveCustomerProfile({ phoneNumber: val, phone: val });
+      deliveryAddress.phone = val;
+      checkoutFormStore.setField('phone', val);
+      showToast('Phone number updated!', 'success');
+    } catch (err) { showToast(err.message, 'error'); }
+  });
   root.querySelector('#btn-signout-acc')?.addEventListener('click', async () => { await unregisterFcmPushToken(); signOutUser((g) => { currentUser = g; syncStaffPortalVisibility(); renderHeaderActions(); render(true); }); });
   let profNewAddrCoords = { lat: null, lng: null };
   const profForm = root.querySelector('#add-addr-form');

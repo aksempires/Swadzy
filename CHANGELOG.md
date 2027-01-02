@@ -1,3 +1,34 @@
+# Swadzy V5.0.0 — Complete Swiggy-Level Production Ecosystem Upgrade
+
+## Implemented Modules (Built Cleanly Atop Verified V4.2.0 Baseline)
+1. **Official SWADZY Multi-App Branding (Original Logos Preserved):**
+   - Customer App: **Swazy** (`public/index.html`, `public/manifest.webmanifest`)
+   - Restaurant App: **Swadzy Restaurant Partner** (`public/restaurant.html`, `public/manifest-restaurant.webmanifest`)
+   - Kitchen App: **Swadzy Dinning Partner** (`public/kitchen.html`, `public/manifest-kitchen.webmanifest`)
+   - Delivery App: **Swadzy Delivery Partner** (`public/rider.html`, `public/manifest-rider.webmanifest`)
+2. **Customer App (`Swazy`) Upgrades:**
+   - Added Swiggy-style **Live Search Suggestions** autocomplete dropdown (dishes & restaurants).
+   - Added **Refund Status Tracker** on orders subscribing directly to Firestore `refunds` collection.
+   - Added **Mobile Number & OTP** authentication tab using real Firebase `RecaptchaVerifier` + `signInWithPhoneNumber` (alongside Google OAuth & Email/Password with Email Verification; zero fake OTPs).
+   - Added direct Profile phone editor & smooth UI animations.
+3. **Self-Service Partner Onboarding & KYC Document Verification:**
+   - Added `POST /api/public/restaurant/register` & Restaurant Partner self-registration UI (FSSAI, GSTIN, Bank/UPI, Document links; pending restaurants blocked from going live until Admin approves).
+   - Added `POST /api/public/rider/register` & Delivery Partner self-registration UI (Vehicle, Driving License, UPI, Document links; pending riders blocked from going online until Admin approves).
+   - Added Admin KYC Verification Queues & `POST /api/admin/restaurant/verify`, `POST /api/admin/rider/verify`.
+4. **Automatic Refund & Zero Rider Payout on Restaurant Rejection:**
+   - Enhanced `handleOrderStatus` (`REJECTED`) to automatically create a formal `refunds/{refundId}` record, execute Razorpay refund (if paid via Razorpay & enabled) or automatic Wallet refund credit, mark `customerOrders`/`adminOrders` as `REFUNDED`, set `riderPayPaise: 0`, delete stray `riderJobs`, and notify the customer.
+5. **Real Media Image Upload & Serving (`POST /api/media/upload`, `GET /api/media/:id`):**
+   - Added `public/js/media-upload.js` client-side Canvas compressor + strict server-side MIME & magic-byte validator (JPEG/PNG/WebP <= 260 KB) supporting Cloudflare R2 (`MEDIA_BUCKET`) or Free-tier Firestore `mediaAssets`.
+   - Wired direct Upload buttons for Dish Photos, Restaurant Logos, Restaurant Banners, and Rider License Documents.
+6. **Restaurant Offers, Rider Daily/Weekly Earnings & Admin Complete CRUD + Backup:**
+   - Added Restaurant **Offers & Discounts** (`POST /api/restaurant/offers/save` & `/delete`) and **Ratings & Reviews** tabs.
+   - Added Rider **Today / 7-Day Weekly Earnings**, **Payout History (`riderPayouts`)**, and **Profile & Support** tab (`POST /api/rider/profile`).
+   - Added Admin **Payments Log**, **Rider Payout Settlement (`POST /api/admin/rider/payout`)**, **Coupon Delete**, **Zone Delete**, **Review Moderation (`POST /api/admin/reviews/delete`)**, **Customer Suspend/Activate (`POST /api/admin/customer/status`)**, and **Platform JSON Backup Export (`POST /api/admin/backup/export`)**.
+7. **Complete Documentation & Tests:**
+   - Added `API_DOCUMENTATION.md`, `DATABASE_SCHEMA.md`, `DEPLOYMENT_AND_SETUP.md`, and 10 new behavioural tests in `tests/v5.0.0-platform-suite.test.mjs`.
+
+---
+
 # Swadzy V4.2.0 — Dual Customer Authentication Upgrade (Google OAuth + Email/Password with Verification)
 
 ### V4.2.0 Final Regression & Security Audit Fixes (vs `Swadzy_V4.1.6_Node_Tested_Fixed.zip`)

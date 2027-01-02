@@ -36,7 +36,7 @@ function render(mismatchInfo = null) {
     if (hdr) hdr.innerHTML = '';
     renderStaffLoginCard(
       root,
-      'Kitchen KDS — Restaurant or Kitchen Staff Login',
+      'Swadzy Dinning Partner — Kitchen KDS Login',
       'Sign in with your restaurant owner or kitchen staff account.',
       (newSess) => {
         if (!['restaurant', 'kitchen'].includes(newSess.role)) {
@@ -78,7 +78,7 @@ function render(mismatchInfo = null) {
   root.innerHTML = `
     ${listenError ? `<div class="card" style="background:var(--danger-bg);color:var(--danger);margin-bottom:14px">${escapeHtml(listenError)}</div>` : ''}
     <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:16px;flex-wrap:wrap;gap:10px">
-      <h2 style="margin:0;color:#FFF">Kitchen Display System V4.0</h2>
+      <h2 style="margin:0;color:#FFF">Swadzy Dinning Partner — Live KDS</h2>
       <div style="display:flex;gap:8px;align-items:center">
         <button class="chip ${kdsView === 'active' ? 'active' : ''}" data-kv="active">Active Queue (${active.length})</button>
         <button class="chip ${kdsView === 'completed' ? 'active' : ''}" data-kv="completed">Completed (${completed.length})</button>
