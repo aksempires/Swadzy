@@ -7,6 +7,12 @@ on:
       - master
     paths:
       - '**.js'
+      - '**.mjs'
+  workflow_dispatch:
+
+concurrency:
+  group: check-js-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   syntax-check:
@@ -18,18 +24,15 @@ jobs:
         with:
           node-version: 20
 
-      - name: Install esbuild
-        run: npm install -g esbuild
-
-      - name: Verify all JS files
+      - name: Verify all JS & MJS files
+        shell: bash
         run: |
           FAILED=0
           while IFS= read -r -d '' file; do
-            if ! esbuild "$file" --loader=js > /dev/null; then
+            if ! node --check "$file"; then
               echo "Syntax error in: $file"
               FAILED=1
             fi
-          done < <(find . -type f -name "*.js" -not -path "./.git/*" -not -path "./node_modules/*" -print0)
+          done < <(find . -type f \( -name "*.js" -o -name "*.mjs" \) -not -path "./.git/*" -not -path "./node_modules/*" -print0)
           exit $FAILED
-concurrency:
-  
+
