@@ -1,3 +1,23 @@
+# Swadzy Customer App UI Modernization (V5.0.0 -> Customer UI Refresh)
+
+## Customer-Only UI/UX Changes (Zero Protected Panel or Backend Modifications)
+- **Scope Lock Verified:** Only `public/index.html`, new `public/css/customer-app.css` (strictly scoped under `body.customer-page`), `public/js/app-customer.js`, `README.md`, `CHANGELOG.md`, and `TEST_REPORT.md` were added or edited. Admin, Restaurant, Rider, Kitchen panels, `src/*` Worker/APIs, `firestore.rules`, shared CSS (`tokens.css`, `base.css`, `portals.css`), shared JS, and all 14 test suites remain byte-for-byte identical.
+- **Modern Header & Location Selector (`public/index.html`, `public/js/app-customer.js`):**
+  - Added compact Swadzy logo + tappable top Location Selector bar opening a real **Delivery Location Modal** (live Mobile GPS capture + saved address picker + quick jump to Account address manager).
+  - Upgraded mobile Bottom Navigation with crisp SVG icons, safe-area padding, and live Cart / Active Order count badges.
+- **Swiggy-Inspired Home Discovery (`renderHome`):**
+  - Added clean Search Pill with clear (`×`) button, live autocomplete `#search-suggestions`, and right-aligned **VEG** toggle switch (no fake voice button).
+  - Added horizontal Quick Discovery Mode strip backed strictly by real filters (`All`, `Offers`, `4.0+ Rated`, `Under ₹150`, `Favourites`).
+  - Added real **Swadzy Wallet** strip (displayed only when actual wallet balance > ₹0), horizontal Promo Banner Carousel, **"What's on your mind?"** scrollable category cards, Featured Spotlight card (real featured restaurants only), and polished Restaurant Cards with real active offers & ratings.
+- **Modern Restaurant Detail (`renderRestaurantMenu`):**
+  - Added compact top sub-bar with Back & Favourite buttons, inline menu search filter, VEG switch, horizontal Menu Category jump pills, and clean dish cards with live quantity steppers.
+- **Modern Cart & Checkout (`renderCart`, `renderCheckoutBillInnerHtml`):**
+  - Added real Savings Strip (only when real coupon/wallet savings > 0), `+ Add Items` & `Cooking requests` action chips, real **"Complete Your Meal"** same-restaurant cross-sell carousel, **Savings Corner** with 1-tap eligible coupons + wallet toggle, collapsible **"To Pay"** Bill card with interactive **"GST & Other Charges"** breakdown popover (exact Platform Fee + Peak Hour + GST), visual Payment Option cards synced to `#chk-payment-method` (preserving real COD default & disabled Razorpay guard), and sticky Bottom Checkout Bar (`View Detailed Bill` + `Place Order` + 5s progress line).
+- **Modern Orders, Live Tracking & My Account (`renderOrders`, `renderProfile`):**
+  - Added `Active` / `Past Orders` segmented toggle, full-width live OpenStreetMap hero card with floating real status & prep/live-GPS ETA sheet (never fabricated), collapsible bill breakup, refund status card, and `MY ACCOUNT` hub with Active Order quick-track card and Favourites/Orders/Addresses shortcuts.
+
+---
+
 # Swadzy V5.0.0 — Complete Swiggy-Level Production Ecosystem Upgrade
 
 ## Implemented Modules (Built Cleanly Atop Verified V4.2.0 Baseline)

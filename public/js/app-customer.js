@@ -36,6 +36,11 @@ let vegOnly = false;
 let minRatingFilter = 0;
 let maxPriceFilter = 0; // paise (0 = any)
 let onlyFavorites = false;
+let offersOnly = false;
+let ordersViewMode = 'active'; // active | past
+let menuSearchQuery = '';
+let billExpanded = true;
+let gstDetailsOpen = false;
 let homePageLimit = 12;
 let cart = loadJsonLS(CART_STORAGE_KEY, []);
 let appliedCoupon = null;
@@ -366,18 +371,145 @@ if (splash) {
   else { sessionStorage.setItem('sw_splashed', '1'); setTimeout(hideSplash, 400); }
 }
 
+function syncHeaderLocation() {
+  const lbl = document.getElementById('hdr-loc-label');
+  const sub = document.getElementById('hdr-loc-sub');
+  if (!lbl || !sub) return;
+  const hasGps = parseOptionalCoord(deliveryAddress?.lat, -90, 90) !== null && parseOptionalCoord(deliveryAddress?.lng, -180, 180) !== null;
+  if (deliveryAddress?.line1) {
+    lbl.textContent = deliveryAddress.label || 'Delivery Address';
+    sub.textContent = deliveryAddress.line1;
+  } else if (hasGps) {
+    lbl.textContent = 'Current GPS Location';
+    sub.textContent = deliveryAddress.accuracyMeters ? `Mobile GPS active (±${deliveryAddress.accuracyMeters}m)` : 'Mobile GPS captured';
+  } else {
+    lbl.textContent = 'Set Location';
+    sub.textContent = 'Tap to detect GPS or select address';
+  }
+}
+
+function openLocationSelectorModal() {
+  const savedAddrs = getSavedAddresses();
+  const hasGps = parseOptionalCoord(deliveryAddress?.lat, -90, 90) !== null && parseOptionalCoord(deliveryAddress?.lng, -180, 180) !== null;
+  const b = document.createElement('div');
+  b.className = 'modal-backdrop';
+  b.innerHTML = `
+    <div class="modal-dialog" role="dialog" aria-modal="true" style="max-width:460px">
+      <div class="modal-header">
+        <h3>Select Delivery Location</h3>
+        <button type="button" class="modal-close" data-c aria-label="Close">&times;</button>
+      </div>
+      <button type="button" class="btn btn-primary btn-block" id="btn-loc-modal-gps" style="margin-bottom:12px">
+        &#128205; Use Current Mobile GPS
+      </button>
+      ${hasGps ? `<div class="badge badge-success" style="margin-bottom:12px;width:100%;justify-content:center;padding:8px">Active GPS: ${Number(deliveryAddress.lat).toFixed(4)}, ${Number(deliveryAddress.lng).toFixed(4)}${deliveryAddress.accuracyMeters ? ` (±${deliveryAddress.accuracyMeters}m)` : ''}</div>` : ''}
+      <div style="font-size:0.8rem;font-weight:700;color:#6B7280;text-transform:uppercase;margin:6px 0 8px">Saved Addresses (${savedAddrs.length})</div>
+      ${savedAddrs.length ? `
+        <div style="display:flex;flex-direction:column;gap:8px;margin-bottom:14px">
+          ${savedAddrs.map((a) => `
+            <button type="button" class="sw-pay-option-card ${a.id === selectedAddressId ? 'active' : ''}" data-pick-addr="${escapeHtml(a.id)}" style="width:100%;text-align:left;margin-bottom:0">
+              <div>
+                <strong>${escapeHtml(a.label || 'Home')}</strong>
+                <div style="font-size:0.82rem;color:#4B5563">${escapeHtml(a.line1)}${a.landmark ? ` (${escapeHtml(a.landmark)})` : ''}</div>
+              </div>
+              <span style="font-size:0.82rem;font-weight:800;color:var(--brand-orange)">${a.id === selectedAddressId ? 'Selected' : 'Use'}</span>
+            </button>`).join('')}
+        </div>` : `<p style="font-size:0.84rem;color:#6B7280;margin:0 0 12px">No saved addresses yet.</p>`}
+      <button type="button" class="btn btn-outline btn-block btn-sm" id="btn-loc-manage">Manage / Add New Address in Account</button>
+    </div>`;
+  b.addEventListener('click', (e) => { if (e.target === b || e.target.hasAttribute('data-c')) b.remove(); });
+  b.querySelector('#btn-loc-modal-gps')?.addEventListener('click', async (e) => {
+    const btn = e.currentTarget;
+    const orig = btn.textContent;
+    btn.disabled = true; btn.textContent = 'Getting Mobile GPS...';
+    try {
+      const pos = await requestBrowserGps();
+      const acc = evaluateGpsAccuracy(pos.accuracyMeters);
+      deliveryAddress.lat = pos.lat;
+      deliveryAddress.lng = pos.lng;
+      deliveryAddress.accuracyMeters = acc.accuracyMeters;
+      deliveryAddress.locationConsent = true;
+      gpsAnchorLine1 = null;
+      persistActiveGpsDraft();
+      syncHeaderLocation();
+      b.remove();
+      showToast(acc.isLowAccuracy ? acc.warningMessage : `Mobile GPS captured (±${acc.accuracyMeters}m)`, acc.isLowAccuracy ? 'error' : 'success');
+      render(true);
+    } catch (err) {
+      showToast(err.message, 'error');
+      btn.disabled = false; btn.textContent = orig;
+    }
+  });
+  b.querySelectorAll('[data-pick-addr]').forEach((btn) => btn.addEventListener('click', () => {
+    const found = savedAddrs.find((a) => a.id === btn.dataset.pickAddr);
+    if (!found) return;
+    selectedAddressId = found.id;
+    const cleanLat = parseOptionalCoord(found.lat, -90, 90);
+    const cleanLng = parseOptionalCoord(found.lng, -180, 180);
+    deliveryAddress = { ...found, lat: cleanLat, lng: cleanLng, accuracyMeters: null, locationConsent: cleanLat !== null && cleanLng !== null };
+    gpsAnchorLine1 = (cleanLat !== null && cleanLng !== null) ? (found.line1 || '').trim() : null;
+    checkoutFormStore.patch({ line1: found.line1 || '', landmark: found.landmark || '', phone: found.phone || deliveryAddress.phone || '' });
+    persistActiveGpsDraft();
+    resetCheckoutIdempotencyKey();
+    syncHeaderLocation();
+    b.remove();
+    showToast(`Delivery location set to ${found.label || 'Saved Address'}`, 'success');
+    render(true);
+  }));
+  b.querySelector('#btn-loc-manage')?.addEventListener('click', () => {
+    b.remove();
+    activeTab = 'profile';
+    syncNav();
+    render(true);
+  });
+  document.body.appendChild(b);
+}
+
+function syncNavBadges() {
+  const cartBadge = document.getElementById('nav-cart-badge');
+  const cartQty = cart.reduce((s, c) => s + Number(c.quantity || 0), 0);
+  if (cartBadge) {
+    cartBadge.textContent = String(cartQty);
+    cartBadge.classList.toggle('hidden', cartQty <= 0);
+  }
+  const ordBadge = document.getElementById('nav-orders-badge');
+  const activeOrdCnt = (appState?.orders || []).filter((o) =>
+    (o.customerUid === currentUser?.uid || currentUser?.role === 'superadmin' || !SwadzyAPI.isLive) &&
+    !['DELIVERED', 'CANCELLED', 'REJECTED', 'PAYMENT_FAILED'].includes(o.orderStatus)
+  ).length;
+  if (ordBadge) {
+    ordBadge.textContent = String(activeOrdCnt);
+    ordBadge.classList.toggle('hidden', activeOrdCnt <= 0);
+  }
+}
+
 function renderHeaderActions() {
+  syncHeaderLocation();
+  syncNavBadges();
   const slot = document.getElementById('header-actions');
   if (!slot) return;
   const unread = (appState?.notifications || []).filter((n) => !n.read).length;
   const walletBal = Number(appState?.customerProfile?.walletBalancePaise || 0);
+  const initials = (!currentUser.isGuest && currentUser.displayName)
+    ? String(currentUser.displayName).trim().slice(0, 1).toUpperCase()
+    : 'S';
   slot.innerHTML = `
-    ${!currentUser.isGuest ? `<span class="stat-pill" title="Swadzy Wallet">&#128179; ${formatINR(walletBal)}</span>` : ''}
-    ${!currentUser.isGuest ? `<button class="btn btn-sm btn-secondary notif-btn" id="btn-notifs" aria-label="Notifications">&#128276;${unread ? `<span class="notif-dot">${unread}</span>` : ''}</button>` : ''}
-    <button class="btn btn-sm btn-outline" id="btn-auth">${escapeHtml(currentUser.displayName || 'Sign In')}</button>
+    ${!currentUser.isGuest && walletBal > 0 ? `<button type="button" class="stat-pill" id="btn-hdr-wallet" title="Swadzy Wallet" style="border:none;cursor:pointer">&#128179; ${formatINR(walletBal)}</button>` : ''}
+    ${!currentUser.isGuest ? `<button type="button" class="sw-icon-circle-btn notif-btn" id="btn-notifs" aria-label="Notifications">&#128276;${unread ? `<span class="notif-dot">${unread}</span>` : ''}</button>` : ''}
+    <button type="button" class="sw-avatar-pill" id="btn-auth" aria-label="${currentUser.isGuest ? 'Sign In' : 'Account'}">
+      <span class="sw-avatar-dot">${escapeHtml(initials)}</span>
+      <span class="sw-avatar-name">${escapeHtml(currentUser.isGuest ? 'Sign In' : (currentUser.displayName || 'Account').split(' ')[0])}</span>
+    </button>
   `;
+  slot.querySelector('#btn-hdr-wallet')?.addEventListener('click', () => {
+    activeTab = 'profile'; syncNav(); render(true);
+  });
   slot.querySelector('#btn-auth').addEventListener('click', () => {
-    openAuthModal((u) => { currentUser = u; syncStaffPortalVisibility(); renderHeaderActions(); render(true); });
+    if (currentUser.isGuest) {
+      openAuthModal((u) => { currentUser = u; syncStaffPortalVisibility(); renderHeaderActions(); render(true); });
+    } else {
+      activeTab = 'profile'; syncNav(); render(true);
+    }
   });
   slot.querySelector('#btn-notifs')?.addEventListener('click', () => {
     openNotificationsModal(appState?.notifications || [], () => renderHeaderActions(), { swPath: '/sw.js' });
@@ -687,14 +819,24 @@ function openReviewModal(orderId) {
 }
 
 function renderStickyCart() {
+  syncNavBadges();
   const slot = document.getElementById('sticky-cart-slot');
   if (!slot) return;
-  if (!cart.length || activeTab === 'cart') { slot.innerHTML = ''; return; }
+  if (!cart.length || activeTab === 'cart') {
+    slot.innerHTML = '';
+    document.body.classList.remove('has-sticky-cart');
+    return;
+  }
+  document.body.classList.add('has-sticky-cart');
   const count = cart.reduce((s, c) => s + c.quantity, 0);
   const sub = cart.reduce((s, c) => s + c.unitPricePaise * c.quantity, 0);
-  slot.innerHTML = `<div class="sticky-cart-bar" id="go-cart-bar">
-    <div><strong>${count} item${count > 1 ? 's' : ''}</strong> • ${formatINR(sub)}</div>
-    <div style="font-weight:800">View Cart &amp; Checkout &rarr;</div>
+  const restName = (appState?.restaurants || []).find((r) => r.restaurantId === cart[0]?.restaurantId)?.name || '';
+  slot.innerHTML = `<div class="sticky-cart-bar" id="go-cart-bar" role="button" tabindex="0">
+    <div>
+      <strong>${count} item${count > 1 ? 's' : ''} | ${formatINR(sub)}</strong>
+      ${restName ? `<div style="font-size:0.74rem;opacity:0.92">${escapeHtml(restName)}</div>` : ''}
+    </div>
+    <div style="font-weight:800">View Cart &rarr;</div>
   </div>`;
   slot.querySelector('#go-cart-bar').addEventListener('click', () => { activeTab = 'cart'; syncNav(); render(true); });
 }
@@ -871,6 +1013,10 @@ function getFilteredRestaurants() {
     const restItems = allMenu.filter((m) => m.restaurantId === r.restaurantId && m.availability !== false);
     if (vegOnly && !restItems.some((m) => m.veg)) return false;
     if (maxPriceFilter > 0 && !restItems.some((m) => getDishPriceRangePaise(m).minPaise <= maxPriceFilter)) return false;
+    if (offersOnly) {
+      const hasOffer = Boolean(getBestOfferLabelForRestaurant(r.restaurantId, 0)) || restItems.some((m) => Number(m.discountPaise || 0) > 0);
+      if (!hasOffer) return false;
+    }
 
     const matchCuisine = selectedCuisine === 'All'
       || (r.cuisines || []).includes(selectedCuisine)
@@ -886,31 +1032,34 @@ function getFilteredRestaurants() {
 }
 
 function renderRestaurantCardsHtml(filtered) {
-  if (!filtered.length) return '<div class="empty-state">No matching restaurants found. Try adjusting filters.</div>';
+  if (!filtered.length) return '<div class="empty-state">No matching restaurants found. Try clearing your active filters.</div>';
   const favs = new Set(getActiveFavorites());
   const visible = filtered.slice(0, homePageLimit);
   return visible.map((r) => {
     const safeUrl = safeImageUrl(r.bannerUrl || r.imageUrl);
     const safeLogo = safeImageUrl(r.logoUrl);
     const isFav = favs.has(r.restaurantId);
+    const offerText = getBestOfferLabelForRestaurant(r.restaurantId, 0);
+    const isLegRewa = isDefaultLegacyRewaCoords(r.lat, r.lng, r.locationVerified === true);
+    const rawDist = isLegRewa ? null : haversineKm(deliveryAddress?.lat, deliveryAddress?.lng, r.lat, r.lng);
+    const distTxt = rawDist !== null ? `${Number(rawDist.toFixed(1))} km` : '';
+    const hasRating = r.ratingAvg !== undefined && r.ratingAvg !== null && Number(r.ratingAvg) > 0;
     return `
-      <article class="rest-card" data-rest="${escapeHtml(r.restaurantId)}">
-        <div class="rest-cover" style="${safeUrl ? `background:linear-gradient(180deg,rgba(42,6,6,0.22),rgba(42,6,6,0.88)),url('${escapeHtml(safeUrl)}') center/cover` : ''}">
+      <article class="sw-rest-card" data-rest="${escapeHtml(r.restaurantId)}">
+        <div class="sw-rest-cover" style="${safeUrl ? `background:linear-gradient(180deg,rgba(18,10,10,0.12) 0%,rgba(18,10,10,0.82) 100%),url('${escapeHtml(safeUrl)}') center/cover` : ''}">
           <button type="button" class="fav-btn ${isFav ? 'active' : ''}" data-fav="${escapeHtml(r.restaurantId)}" aria-label="Toggle Favourite">${isFav ? '&#9829;' : '&#9825;'}</button>
-          <span class="rest-cover-badge">&#9733; ${escapeHtml(r.ratingAvg || '4.5')}</span>
-          ${r.featured ? '<span class="featured-ribbon">Featured</span>' : ''}
-          <div class="rest-cover-brand">
-            ${safeLogo ? `<img class="rest-logo-sm" src="${escapeHtml(safeLogo)}" alt="${escapeHtml(r.name)} logo" loading="lazy" data-hide-on-error="1" />` : ''}
-            <div>
-              <strong style="font-size:1.05rem">${escapeHtml(r.name)}</strong>
-              <div style="font-size:0.78rem;opacity:0.9">${escapeHtml((r.cuisines || []).join(' • '))}</div>
-            </div>
-          </div>
+          ${r.featured ? '<span class="featured-ribbon" style="top:10px;right:10px;bottom:auto">Featured</span>' : ''}
+          ${safeLogo ? `<img class="rest-logo-sm" src="${escapeHtml(safeLogo)}" alt="${escapeHtml(r.name)} logo" loading="lazy" data-hide-on-error="1" style="position:absolute;bottom:10px;right:10px" />` : ''}
+          ${offerText ? `<div class="sw-rest-offer-strip">&#127991; ${escapeHtml(offerText)}</div>` : ''}
         </div>
-        <div class="rest-body">
-          <div style="font-size:0.84rem;color:var(--text-secondary)">${escapeHtml(r.description || '')}</div>
-          <div class="rest-meta">
-            <span>${r.defaultPrepMins || 20}-${(r.defaultPrepMins || 20) + 12} mins</span>
+        <div class="sw-rest-body">
+          <div class="sw-rest-top-line">
+            <div class="sw-rest-name">${escapeHtml(r.name)}</div>
+            ${hasRating ? `<span class="sw-rating-pill">&#9733; ${escapeHtml(r.ratingAvg)}</span>` : ''}
+          </div>
+          <div class="sw-rest-cuisines">${escapeHtml((r.cuisines || []).join(', ') || r.description || '')}</div>
+          <div class="sw-rest-foot">
+            <span>&#9201; ${r.defaultPrepMins || 20}-${(r.defaultPrepMins || 20) + 10} mins${distTxt ? ` • ${distTxt}` : ''}</span>
             <span>Delivery ${formatINR(r.deliveryFeePaise)}</span>
             <span class="badge ${r.isOpen ? 'badge-success' : 'badge-danger'}">${r.isOpen ? 'Open' : 'Closed'}</span>
           </div>
@@ -964,84 +1113,161 @@ function updateHomeSearchResults() {
   }
 }
 
+function getCategoryIconForName(name) {
+  const n = String(name || '').toLowerCase();
+  if (n === 'all') return '🍽️';
+  if (n.includes('biryani') || n.includes('rice')) return '🍚';
+  if (n.includes('pizza')) return '🍕';
+  if (n.includes('burger')) return '🍔';
+  if (n.includes('dosa') || n.includes('idli') || n.includes('south')) return '🥞';
+  if (n.includes('sweet') || n.includes('halwa') || n.includes('dessert') || n.includes('cake')) return '🍮';
+  if (n.includes('chinese') || n.includes('noodle') || n.includes('chowmein') || n.includes('momo')) return '🍜';
+  if (n.includes('thali') || n.includes('north') || n.includes('indian') || n.includes('paneer')) return '🍛';
+  if (n.includes('cafe') || n.includes('coffee') || n.includes('tea') || n.includes('shake') || n.includes('drink')) return '☕';
+  if (n.includes('roll') || n.includes('wrap') || n.includes('fast') || n.includes('snack')) return '🌯';
+  if (n.includes('tandoor') || n.includes('chicken') || n.includes('kebab')) return '🍗';
+  return '🥘';
+}
+
 function renderHome(root) {
   const approved = (appState.restaurants || []).filter((r) => r.approvalStatus === 'approved' && r.suspended !== true);
+  const catIconMap = new Map((appState.categories || []).map((c) => [String(c.name || '').toLowerCase(), c.icon || '']));
   const customCats = (appState.categories || []).filter((c) => c.active !== false).map((c) => c.name);
   const cuisines = ['All', ...new Set([...customCats, ...approved.flatMap((r) => r.cuisines || [])])];
   const filtered = getFilteredRestaurants();
   const dishMatches = getMatchingDishes();
+  const activeBanners = (appState.banners || []).filter((b) => b.active);
   const activeCoupons = (appState.coupons || []).filter((c) => c.active);
+  const walletBal = Number(appState?.customerProfile?.walletBalancePaise || 0);
+  const spotlightRest = approved.find((r) => r.featured && r.isOpen) || approved.find((r) => r.featured) || null;
+  const isAllMode = !offersOnly && !onlyFavorites && minRatingFilter === 0 && maxPriceFilter === 0;
+  const hasGps = parseOptionalCoord(deliveryAddress.lat, -90, 90) !== null;
+  const gpsAcc = hasGps ? evaluateGpsAccuracy(deliveryAddress.accuracyMeters) : { isLowAccuracy: false, warningMessage: '' };
 
   root.innerHTML = `
-    <section class="hero-banner">
-      <div>
-        <h1>Craving something delicious?</h1>
-        <p>${deliveryAddress.line1 ? `Delivering to <strong>${escapeHtml(deliveryAddress.line1)}</strong>` : (parseOptionalCoord(deliveryAddress.lat, -90, 90) !== null ? '<strong>Mobile GPS Captured &#10003;</strong> — Checkout par apna house/mohalla address likhein' : 'Apna delivery address aur Mobile GPS set karein')}</p>
-        <div class="search-box-shell">
-          <div class="search-bar-wrap">
-            <input id="home-search" type="search" autocomplete="off" placeholder="Search dishes (e.g. Shahi Paneer) or restaurants..." value="${escapeHtml(searchQuery)}" />
-            <button class="btn btn-primary btn-sm" id="btn-gps-home">Use GPS</button>
+    <section class="sw-home-top-surface">
+      <div class="sw-search-veg-row">
+        <div class="search-box-shell" style="flex:1;min-width:0">
+          <div class="sw-search-pill">
+            <span class="sw-search-icon" aria-hidden="true">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+            </span>
+            <input id="home-search" type="search" autocomplete="off" placeholder="Search dishes (e.g. Paneer, Biryani) or restaurants..." value="${escapeHtml(searchQuery)}" />
+            ${searchQuery ? `<button type="button" class="sw-search-clear" id="btn-clear-home-search" aria-label="Clear search">&times;</button>` : ''}
           </div>
           <div id="search-suggestions" class="search-suggestions hidden" role="listbox" aria-label="Search suggestions"></div>
         </div>
-        ${(parseOptionalCoord(deliveryAddress.lat, -90, 90) !== null && evaluateGpsAccuracy(deliveryAddress.accuracyMeters).isLowAccuracy)
-          ? `<div class="badge badge-warning" style="margin-top:8px;width:100%;justify-content:space-between;flex-wrap:wrap;gap:6px;padding:8px 10px;border-radius:10px">
-               <span>${escapeHtml(evaluateGpsAccuracy(deliveryAddress.accuracyMeters).warningMessage)}</span>
-               <button type="button" class="btn btn-sm btn-outline" id="btn-retry-gps-home" style="min-height:28px;padding:2px 10px;background:#FFF">Retry GPS</button>
-             </div>`
-          : ''}
+
+        <label class="sw-veg-toggle-card ${vegOnly ? 'active' : ''}" title="Pure Veg Only">
+          <input type="checkbox" id="flt-veg" ${vegOnly ? 'checked' : ''} style="position:absolute;opacity:0;pointer-events:none" />
+          <span class="sw-veg-label">VEG</span>
+          <span class="sw-veg-switch" aria-hidden="true"></span>
+        </label>
       </div>
-      <div style="text-align:center">
-        <img src="/assets/logo/swadzy-logo.png" alt="Swadzy" loading="lazy" style="width:120px;margin:0 auto;background:#FFF;padding:10px;border-radius:22px" />
+
+      ${gpsAcc.isLowAccuracy
+        ? `<div class="badge badge-warning" style="margin-top:10px;width:100%;justify-content:space-between;flex-wrap:wrap;gap:6px;padding:8px 10px;border-radius:12px">
+             <span>${escapeHtml(gpsAcc.warningMessage)}</span>
+             <button type="button" class="btn btn-sm btn-outline" id="btn-retry-gps-home" style="min-height:28px;padding:2px 10px;background:#FFF">Retry GPS</button>
+           </div>`
+        : ''}
+
+      <div class="sw-mode-strip" role="tablist" aria-label="Quick discovery filters">
+        <button type="button" class="sw-mode-tab ${isAllMode ? 'active' : ''}" data-qmode="all">
+          <span class="sw-mode-ico">&#127869;</span><span>All</span>
+        </button>
+        <button type="button" class="sw-mode-tab ${offersOnly ? 'active' : ''}" data-qmode="offers">
+          <span class="sw-mode-ico">&#127991;</span><span>Offers</span>
+        </button>
+        <button type="button" class="sw-mode-tab ${minRatingFilter === 4 ? 'active' : ''}" data-qmode="top">
+          <span class="sw-mode-ico">&#11088;</span><span>4.0+ Rated</span>
+        </button>
+        <button type="button" class="sw-mode-tab ${maxPriceFilter === 15000 ? 'active' : ''}" data-qmode="budget">
+          <span class="sw-mode-ico">&#8377;</span><span>Under &#8377;150</span>
+        </button>
+        <button type="button" class="sw-mode-tab ${onlyFavorites ? 'active' : ''}" data-qmode="fav">
+          <span class="sw-mode-ico">&#9829;</span><span>Favourites</span>
+        </button>
       </div>
     </section>
 
-    ${(appState.banners || []).filter((b) => b.active).length ? `
-    <section class="grid-2" style="margin-bottom:16px">
-      ${(appState.banners || []).filter((b) => b.active).map((b) => `
-        <div class="promo-card">
-          <h4>${escapeHtml(b.title)}</h4>
-          <p>${escapeHtml(b.subtitle)}</p>
-        </div>`).join('')}
-    </section>` : ''}
+    ${(!currentUser.isGuest && walletBal > 0) ? `
+      <div class="sw-wallet-strip" id="home-wallet-strip" role="button" tabindex="0">
+        <div>
+          <div style="font-size:0.96rem;font-weight:800">Use your Swadzy Wallet: ${formatINR(walletBal)}</div>
+          <div style="font-size:0.78rem;opacity:0.88">Available automatically at Checkout on eligible orders</div>
+        </div>
+        <div class="sw-wallet-coin">&#8377;</div>
+      </div>` : ''}
+
+    ${activeBanners.length ? `
+      <section class="sw-promo-carousel" aria-label="Promotions">
+        ${activeBanners.map((b) => `
+          <div class="sw-promo-slide">
+            <h4>${escapeHtml(b.title)}</h4>
+            <p>${escapeHtml(b.subtitle || '')}</p>
+            ${b.couponCode ? `<div style="margin-top:6px"><span class="badge" style="background:rgba(255,255,255,0.22);color:#FFF">Code: ${escapeHtml(b.couponCode)}</span></div>` : ''}
+          </div>`).join('')}
+      </section>` : ''}
 
     ${activeCoupons.length ? `
-    <div style="display:flex;gap:8px;overflow-x:auto;padding-bottom:8px;margin-bottom:8px">
-      ${activeCoupons.slice(0, 6).map((c) => `<span class="badge badge-orange">Code: <strong>${escapeHtml(c.code)}</strong> (${c.discountType === 'PERCENT' ? `${c.discountValue}% OFF` : `${formatINR(c.discountValue)} OFF`})</span>`).join('')}
-    </div>` : ''}
+      <div style="display:flex;gap:8px;overflow-x:auto;padding-bottom:8px;margin-bottom:4px;scrollbar-width:none">
+        ${activeCoupons.slice(0, 8).map((c) => `<span class="badge badge-orange" style="flex-shrink:0">&#127991; <strong>${escapeHtml(c.code)}</strong> • ${c.discountType === 'PERCENT' ? `${c.discountValue}% OFF` : `${formatINR(c.discountValue)} OFF`}</span>`).join('')}
+      </div>` : ''}
 
-    <div class="chip-row">
-      ${cuisines.map((c) => `<button class="chip ${selectedCuisine === c ? 'active' : ''}" data-cuisine="${escapeHtml(c)}">${escapeHtml(c)}</button>`).join('')}
+    <div class="sw-section-head">
+      <h2>What's on your mind?</h2>
+      <button type="button" class="btn btn-sm btn-outline" id="btn-gps-home" style="min-height:32px;padding:4px 10px;font-size:0.76rem">${hasGps ? '&#128205; Update GPS' : '&#128205; Use GPS'}</button>
+    </div>
+    <div class="sw-mind-row" aria-label="Food categories">
+      ${cuisines.map((c) => {
+        const ico = catIconMap.get(String(c).toLowerCase()) || getCategoryIconForName(c);
+        return `
+          <button type="button" class="sw-mind-item ${selectedCuisine === c ? 'active' : ''}" data-cuisine="${escapeHtml(c)}">
+            <span class="sw-mind-circle">${escapeHtml(ico)}</span>
+            <span class="sw-mind-label">${escapeHtml(c)}</span>
+          </button>`;
+      }).join('')}
     </div>
 
-    <div class="filter-bar">
-      <label class="chip ${vegOnly ? 'active' : ''}" style="display:inline-flex;align-items:center;gap:6px"><input type="checkbox" id="flt-veg" ${vegOnly ? 'checked' : ''} style="margin:0" /> Pure Veg</label>
-      <button type="button" class="chip ${onlyFavorites ? 'active' : ''}" id="flt-fav">&#9829; Favourites</button>
-      <select class="select" id="flt-rating" aria-label="Minimum Rating">
-        <option value="0" ${minRatingFilter === 0 ? 'selected' : ''}>Any Rating</option>
-        <option value="4" ${minRatingFilter === 4 ? 'selected' : ''}>4.0+ Stars</option>
-        <option value="4.5" ${minRatingFilter === 4.5 ? 'selected' : ''}>4.5+ Stars</option>
-      </select>
-      <select class="select" id="flt-price" aria-label="Dish Price Filter">
-        <option value="0" ${maxPriceFilter === 0 ? 'selected' : ''}>Any Price</option>
-        <option value="15000" ${maxPriceFilter === 15000 ? 'selected' : ''}>Dishes under ₹150</option>
-        <option value="25000" ${maxPriceFilter === 25000 ? 'selected' : ''}>Dishes under ₹250</option>
-        <option value="40000" ${maxPriceFilter === 40000 ? 'selected' : ''}>Dishes under ₹400</option>
-      </select>
-    </div>
+    ${(!searchQuery.trim() && spotlightRest) ? `
+      <div class="sw-spotlight-card" data-spotlight-rest="${escapeHtml(spotlightRest.restaurantId)}">
+        <div style="min-width:0">
+          <span class="badge badge-orange" style="margin-bottom:6px">Featured on Swadzy</span>
+          <div style="font-size:1.1rem;font-weight:800;color:#18181B;line-height:1.25">${escapeHtml(spotlightRest.name)}</div>
+          <div style="font-size:0.82rem;color:#6B7280;margin:4px 0 10px">${escapeHtml(getBestOfferLabelForRestaurant(spotlightRest.restaurantId, 0) || (spotlightRest.cuisines || []).join(' • ') || spotlightRest.description || '')}</div>
+          <span class="btn btn-sm btn-primary" style="min-height:34px;padding:5px 14px">Order Now &rarr;</span>
+        </div>
+        ${safeImageUrl(spotlightRest.bannerUrl || spotlightRest.imageUrl || spotlightRest.logoUrl)
+          ? `<img class="sw-spotlight-thumb" src="${escapeHtml(safeImageUrl(spotlightRest.bannerUrl || spotlightRest.imageUrl || spotlightRest.logoUrl))}" alt="${escapeHtml(spotlightRest.name)}" loading="lazy" data-hide-on-error="1" />`
+          : `<div class="sw-spotlight-thumb" style="display:flex;align-items:center;justify-content:center;padding:12px"><img src="/assets/logo/icon-192.png" alt="Swadzy" style="width:60px;height:60px;border-radius:12px;background:#FFF;padding:4px" /></div>`
+        }
+      </div>` : ''}
 
-    <section id="home-dish-search-section" style="margin-bottom:20px;display:${searchQuery.trim() ? 'block' : 'none'}">
+    <section id="home-dish-search-section" style="margin-bottom:18px;display:${searchQuery.trim() ? 'block' : 'none'}">
       ${searchQuery.trim() ? `
-        <div style="display:flex;align-items:center;justify-content:space-between;margin:8px 0 12px;flex-wrap:wrap;gap:8px">
-          <h2 style="margin:0;font-size:1.2rem">Dishes matching "${escapeHtml(searchQuery.trim())}" (${dishMatches.length})</h2>
+        <div class="sw-section-head">
+          <h2>Dishes matching "${escapeHtml(searchQuery.trim())}" (${dishMatches.length})</h2>
           <button type="button" class="btn btn-sm btn-outline" id="btn-clear-search-top">Clear</button>
         </div>
         <div class="grid-2">${renderDishSearchCardsHtml(dishMatches)}</div>` : ''}
     </section>
 
-    <div style="display:flex;align-items:center;justify-content:space-between;margin:10px 0 14px;flex-wrap:wrap;gap:8px">
-      <h2 style="margin:0;font-size:1.25rem">Restaurants Near You (<span id="home-rest-count">${filtered.length}</span>)</h2>
-      <button class="btn btn-sm btn-secondary" id="btn-open-orders">My Orders (${(appState.orders || []).length})</button>
+    <div class="sw-section-head">
+      <h2>Restaurants Near You (<span id="home-rest-count">${filtered.length}</span>)</h2>
+      <div style="display:flex;gap:6px;align-items:center">
+        <select class="select" id="flt-rating" aria-label="Minimum Rating" style="width:auto;min-height:34px;padding:4px 10px;font-size:0.78rem">
+          <option value="0" ${minRatingFilter === 0 ? 'selected' : ''}>Any Rating</option>
+          <option value="4" ${minRatingFilter === 4 ? 'selected' : ''}>4.0+ ★</option>
+          <option value="4.5" ${minRatingFilter === 4.5 ? 'selected' : ''}>4.5+ ★</option>
+        </select>
+        <select class="select" id="flt-price" aria-label="Dish Price Filter" style="width:auto;min-height:34px;padding:4px 10px;font-size:0.78rem">
+          <option value="0" ${maxPriceFilter === 0 ? 'selected' : ''}>Any Price</option>
+          <option value="15000" ${maxPriceFilter === 15000 ? 'selected' : ''}>Under ₹150</option>
+          <option value="25000" ${maxPriceFilter === 25000 ? 'selected' : ''}>Under ₹250</option>
+          <option value="40000" ${maxPriceFilter === 40000 ? 'selected' : ''}>Under ₹400</option>
+        </select>
+      </div>
     </div>
 
     <div class="grid-3" id="home-rest-grid">
@@ -1078,6 +1304,7 @@ function renderHome(root) {
       if (chosen.restId) {
         selectedRestaurantId = chosen.restId;
         highlightedItemId = null;
+        menuSearchQuery = '';
         activeTab = 'restaurant';
         render(true);
       } else {
@@ -1094,19 +1321,45 @@ function renderHome(root) {
   });
   searchInputEl.addEventListener('focus', renderSearchSuggestions);
   searchInputEl.addEventListener('blur', () => setTimeout(() => sugBox?.classList.add('hidden'), 180));
+  root.querySelector('#btn-clear-home-search')?.addEventListener('click', () => { searchQuery = ''; render(true); });
   root.querySelector('#btn-clear-search-top')?.addEventListener('click', () => { searchQuery = ''; render(true); });
   if (searchQuery.trim()) {
     bindDishSearchCards(root.querySelector('#home-dish-search-section'), dishMatches);
   }
   root.querySelector('#flt-veg').addEventListener('change', (e) => { vegOnly = e.target.checked; render(true); });
-  root.querySelector('#flt-fav').addEventListener('click', () => { onlyFavorites = !onlyFavorites; render(true); });
+  root.querySelectorAll('[data-qmode]').forEach((btn) => btn.addEventListener('click', () => {
+    const mode = btn.dataset.qmode;
+    if (mode === 'all') {
+      offersOnly = false; onlyFavorites = false; minRatingFilter = 0; maxPriceFilter = 0; selectedCuisine = 'All';
+    } else if (mode === 'offers') {
+      offersOnly = !offersOnly;
+    } else if (mode === 'top') {
+      minRatingFilter = minRatingFilter === 4 ? 0 : 4;
+    } else if (mode === 'budget') {
+      maxPriceFilter = maxPriceFilter === 15000 ? 0 : 15000;
+    } else if (mode === 'fav') {
+      onlyFavorites = !onlyFavorites;
+    }
+    render(true);
+  }));
+  root.querySelector('#home-wallet-strip')?.addEventListener('click', () => {
+    activeTab = cart.length ? 'cart' : 'profile';
+    syncNav();
+    render(true);
+  });
+  root.querySelector('[data-spotlight-rest]')?.addEventListener('click', (e) => {
+    selectedRestaurantId = e.currentTarget.dataset.spotlightRest;
+    highlightedItemId = null;
+    menuSearchQuery = '';
+    activeTab = 'restaurant';
+    render(true);
+  });
   root.querySelector('#flt-rating').addEventListener('change', (e) => { minRatingFilter = Number(e.target.value); render(true); });
   root.querySelector('#flt-price').addEventListener('change', (e) => { maxPriceFilter = Number(e.target.value); render(true); });
   root.querySelector('#btn-load-more')?.addEventListener('click', () => { homePageLimit += 12; render(true); });
-  root.querySelector('#btn-open-orders').addEventListener('click', () => { activeTab = 'orders'; syncNav(); render(true); });
   const runHomeGpsCapture = async (btn) => {
     const orig = btn.textContent;
-    btn.disabled = true; btn.textContent = 'Locating...';
+    btn.disabled = true; btn.textContent = 'Getting Mobile GPS...';
     try {
       const pos = await requestBrowserGps();
       const acc = evaluateGpsAccuracy(pos.accuracyMeters);
@@ -1116,6 +1369,7 @@ function renderHome(root) {
       deliveryAddress.locationConsent = true;
       gpsAnchorLine1 = null;
       persistActiveGpsDraft();
+      syncHeaderLocation();
       if (acc.isLowAccuracy) {
         showToast(acc.warningMessage, 'error');
       } else {
@@ -1137,55 +1391,89 @@ function renderHome(root) {
 function renderRestaurantMenu(root) {
   const rest = (appState.restaurants || []).find((r) => r.restaurantId === selectedRestaurantId);
   if (!rest) { activeTab = 'home'; return render(true); }
-  const items = (appState.menuItems || []).filter((m) => m.restaurantId === rest.restaurantId && (!vegOnly || m.veg));
+  const allRestItems = (appState.menuItems || []).filter((m) => m.restaurantId === rest.restaurantId);
+  const mq = menuSearchQuery.trim().toLowerCase();
+  const items = allRestItems.filter((m) =>
+    (!vegOnly || m.veg) &&
+    (!mq || String(m.title || '').toLowerCase().includes(mq) || String(m.category || '').toLowerCase().includes(mq) || String(m.description || '').toLowerCase().includes(mq))
+  );
   const reviews = (appState.reviews || []).filter((rv) => rv.restaurantId === rest.restaurantId);
   const categories = [...new Set(items.map((i) => i.category || 'Menu'))];
   const isFav = getActiveFavorites().includes(rest.restaurantId);
+  const offerLabel = getBestOfferLabelForRestaurant(rest.restaurantId, 0);
 
   root.innerHTML = `
-    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px">
-      <button class="btn btn-sm btn-outline" id="btn-back-home">&larr; Back to Restaurants</button>
-      <button class="btn btn-sm ${isFav ? 'btn-primary' : 'btn-outline'}" id="btn-menu-fav">${isFav ? '&#9829; Favourited' : '&#9825; Add Favourite'}</button>
+    <div class="sw-subpage-bar">
+      <div style="display:flex;align-items:center;gap:10px;min-width:0">
+        <button type="button" class="sw-back-circle" id="btn-back-home" aria-label="Back to restaurants">&larr;</button>
+        <div style="min-width:0">
+          <div style="font-size:1rem;font-weight:800;color:#18181B;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${escapeHtml(rest.name)}</div>
+          <div style="font-size:0.75rem;color:#6B7280">${rest.defaultPrepMins || 20}-${(rest.defaultPrepMins || 20) + 10} mins • Delivery ${formatINR(rest.deliveryFeePaise)}</div>
+        </div>
+      </div>
+      <div style="display:flex;align-items:center;gap:8px;flex-shrink:0">
+        <button type="button" class="sw-icon-circle-btn" id="btn-menu-fav" aria-label="Toggle Favourite" style="${isFav ? 'color:#D32F2F;border-color:#FECACA;background:#FEF2F2' : ''}">${isFav ? '&#9829;' : '&#9825;'}</button>
+      </div>
     </div>
+
     ${safeImageUrl(rest.bannerUrl || rest.imageUrl) ? `<div class="rest-detail-banner"><img src="${escapeHtml(safeImageUrl(rest.bannerUrl || rest.imageUrl))}" alt="${escapeHtml(rest.name)} banner" loading="lazy" data-hide-on-error="1" /></div>` : ''}
-    <div class="card" style="margin-bottom:16px">
+
+    <div class="sw-cart-surface">
       <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:12px;flex-wrap:wrap">
-        <div style="display:flex;gap:12px;align-items:flex-start">
+        <div style="display:flex;gap:12px;align-items:flex-start;min-width:0">
           ${safeImageUrl(rest.logoUrl) ? `<img class="rest-logo-lg" src="${escapeHtml(safeImageUrl(rest.logoUrl))}" alt="${escapeHtml(rest.name)} logo" loading="lazy" data-hide-on-error="1" />` : ''}
-          <div>
-            <h2 style="margin:0 0 4px">${escapeHtml(rest.name)}</h2>
-            <div style="color:var(--text-secondary);font-size:0.9rem">${escapeHtml((rest.cuisines || []).join(' • '))} • ${escapeHtml(rest.address)}${rest.phone ? ` • 📞 ${escapeHtml(rest.phone)}` : ''}</div>
-            <div style="font-size:0.84rem;margin-top:6px">Min Order: <strong>${formatINR(rest.minimumOrderPaise)}</strong> • Delivery: <strong>${formatINR(rest.deliveryFeePaise)}</strong> • ${Number(rest.deliveryRadiusKm) > 0 ? `Radius: ${escapeHtml(rest.deliveryRadiusKm)} km` : 'Radius: No limit'} • Hours: ${escapeHtml(rest.openingHours)}</div>
+          <div style="min-width:0">
+            <h2 style="margin:0 0 4px;font-size:1.2rem">${escapeHtml(rest.name)}</h2>
+            <div style="color:#6B7280;font-size:0.84rem">${escapeHtml((rest.cuisines || []).join(', '))} • ${escapeHtml(rest.address || '')}${rest.phone ? ` • &#128222; ${escapeHtml(rest.phone)}` : ''}</div>
+            <div style="font-size:0.8rem;color:#4B5563;margin-top:6px">Min Order: <strong>${formatINR(rest.minimumOrderPaise)}</strong> • Delivery: <strong>${formatINR(rest.deliveryFeePaise)}</strong> • ${Number(rest.deliveryRadiusKm) > 0 ? `Radius: ${escapeHtml(rest.deliveryRadiusKm)} km` : 'Radius: No limit'} • ${escapeHtml(rest.openingHours || '')}</div>
           </div>
         </div>
         <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
           <span class="badge ${rest.isOpen ? 'badge-success' : 'badge-danger'}">${rest.isOpen ? 'Open Now' : 'Currently Closed'}</span>
-          <span class="badge badge-success">&#9733; ${escapeHtml(rest.ratingAvg || '4.5')} (${rest.ratingCount || 0})</span>
-          <label style="font-size:0.85rem;font-weight:600;cursor:pointer"><input type="checkbox" id="veg-toggle" ${vegOnly ? 'checked' : ''}/> Veg Only</label>
+          <span class="sw-rating-pill">&#9733; ${escapeHtml(rest.ratingAvg || '4.5')} (${rest.ratingCount || 0})</span>
         </div>
       </div>
+      ${offerLabel ? `<div class="sw-savings-banner" style="margin:12px 0 0">&#127991; ${escapeHtml(offerLabel)}</div>` : ''}
     </div>
 
-    ${categories.length ? categories.map((cat) => `
-      <h3 style="margin:18px 0 10px">${escapeHtml(cat)}</h3>
+    <div class="sw-search-veg-row" style="margin-bottom:10px">
+      <div class="sw-search-pill">
+        <span class="sw-search-icon" aria-hidden="true">&#128269;</span>
+        <input id="menu-inline-search" type="search" placeholder="Search in ${escapeHtml(rest.name)}..." value="${escapeHtml(menuSearchQuery)}" />
+        ${menuSearchQuery ? `<button type="button" class="sw-search-clear" id="btn-clear-menu-search" aria-label="Clear menu search">&times;</button>` : ''}
+      </div>
+      <label class="sw-veg-toggle-card ${vegOnly ? 'active' : ''}">
+        <input type="checkbox" id="veg-toggle" ${vegOnly ? 'checked' : ''} style="position:absolute;opacity:0;pointer-events:none" />
+        <span class="sw-veg-label">VEG</span>
+        <span class="sw-veg-switch" aria-hidden="true"></span>
+      </label>
+    </div>
+
+    ${categories.length > 1 ? `
+      <div class="sw-menu-cat-pills" aria-label="Menu categories">
+        ${categories.map((cat, idx) => `<button type="button" class="chip" data-jump-cat="menu-cat-${idx}">${escapeHtml(cat)}</button>`).join('')}
+      </div>` : ''}
+
+    ${categories.length ? categories.map((cat, idx) => `
+      <h3 id="menu-cat-${idx}" style="margin:16px 0 10px;font-size:1.05rem">${escapeHtml(cat)} (${items.filter((i) => (i.category || 'Menu') === cat).length})</h3>
       <div class="grid-2">
         ${items.filter((i) => (i.category || 'Menu') === cat).map((it) => {
           const thumb = safeImageUrl(it.imageUrl);
           const priceLabel = formatDishPriceLabel(it);
           const isHl = highlightedItemId && highlightedItemId === it.itemId;
           return `
-          <div class="menu-item-card menu-item-stack ${isHl ? 'menu-item-highlight' : ''}" id="dish-card-${escapeHtml(it.itemId)}">
+          <div class="menu-item-card menu-item-stack ${isHl ? 'menu-item-highlight' : ''}" id="dish-card-${escapeHtml(it.itemId)}" style="border-radius:18px;box-shadow:0 2px 10px rgba(0,0,0,0.03)">
             <div class="menu-item-top">
-              <div style="display:flex;gap:12px;align-items:flex-start;min-width:0">
+              <div style="display:flex;gap:12px;align-items:flex-start;min-width:0;flex:1">
                 ${thumb ? `<img class="menu-thumb" src="${escapeHtml(thumb)}" alt="${escapeHtml(it.title)}" loading="lazy" data-hide-on-error="1" />` : ''}
                 <div style="min-width:0">
-                  <div style="display:flex;align-items:center;gap:8px;margin-bottom:4px">
+                  <div style="display:flex;align-items:center;gap:7px;margin-bottom:4px">
                     <span class="diet-mark ${it.veg ? 'veg' : 'nonveg'}"></span>
-                    <strong>${escapeHtml(it.title)}</strong>
+                    <strong style="font-size:0.98rem">${escapeHtml(it.title)}</strong>
                   </div>
-                  <div style="font-size:0.84rem;color:var(--text-secondary);margin-bottom:6px">${escapeHtml(it.description || '')}</div>
-                  <div style="font-weight:800;color:var(--brand-burgundy)">${priceLabel} ${it.discountPaise && !it.variants?.length ? `<span style="text-decoration:line-through;color:var(--text-muted);font-weight:500;font-size:0.82rem">${formatINR(it.pricePaise)}</span>` : ''}</div>
-                  ${it.variants?.length ? `<div style="font-size:0.75rem;color:var(--text-secondary);margin-top:2px">${it.variants.map((v) => `${escapeHtml(v.name)} ${formatINR(Math.max(0, resolveVariantFinalPricePaise(it, v) - Number(it.discountPaise || 0)))}`).join(' • ')}</div>` : ''}
+                  <div style="font-weight:800;color:#18181B;margin-bottom:4px">${priceLabel} ${it.discountPaise && !it.variants?.length ? `<span style="text-decoration:line-through;color:var(--text-muted);font-weight:500;font-size:0.82rem">${formatINR(it.pricePaise)}</span>` : ''}</div>
+                  ${it.description ? `<div style="font-size:0.82rem;color:#6B7280;margin-bottom:4px">${escapeHtml(it.description)}</div>` : ''}
+                  ${it.variants?.length ? `<div style="font-size:0.74rem;color:#6B7280">${it.variants.map((v) => `${escapeHtml(v.name)} ${formatINR(Math.max(0, resolveVariantFinalPricePaise(it, v) - Number(it.discountPaise || 0)))}`).join(' • ')}</div>` : ''}
                 </div>
               </div>
               <div style="flex-shrink:0">
@@ -1195,17 +1483,27 @@ function renderRestaurantMenu(root) {
             ${renderVariantCartBreakdownHtml(it)}
           </div>`;
         }).join('')}
-      </div>`).join('') : '<div class="empty-state">No dishes match this filter.</div>'}
+      </div>`).join('') : '<div class="empty-state">No dishes match your filter in this restaurant.</div>'}
 
-    <h3 style="margin-top:24px">Customer Reviews (${reviews.length})</h3>
+    <h3 style="margin-top:24px;font-size:1.05rem">Customer Reviews (${reviews.length})</h3>
     <div class="grid-2">
-      ${reviews.length ? reviews.map((rv) => `<div class="card"><strong>${escapeHtml(rv.customerName)}</strong> • <span class="badge badge-orange">&#9733; ${rv.rating}</span><p style="margin:6px 0 0;font-size:0.88rem">${escapeHtml(rv.comment)}</p></div>`).join('') : '<div class="empty-state">No reviews yet.</div>'}
+      ${reviews.length ? reviews.map((rv) => `<div class="card" style="border-radius:16px"><strong>${escapeHtml(rv.customerName)}</strong> • <span class="badge badge-orange">&#9733; ${rv.rating}</span><p style="margin:6px 0 0;font-size:0.86rem;color:#4B5563">${escapeHtml(rv.comment)}</p></div>`).join('') : '<div class="empty-state">No reviews yet for this restaurant.</div>'}
     </div>
   `;
   attachImageErrorGuards(root);
-  root.querySelector('#btn-back-home').addEventListener('click', () => { activeTab = 'home'; highlightedItemId = null; render(true); });
+  root.querySelector('#btn-back-home').addEventListener('click', () => { activeTab = 'home'; highlightedItemId = null; menuSearchQuery = ''; render(true); });
   root.querySelector('#btn-menu-fav').addEventListener('click', () => toggleFavorite(rest.restaurantId));
   root.querySelector('#veg-toggle').addEventListener('change', (e) => { vegOnly = e.target.checked; render(true); });
+  root.querySelector('#menu-inline-search')?.addEventListener('input', (e) => {
+    menuSearchQuery = e.target.value;
+    render(true);
+    const el = document.getElementById('menu-inline-search');
+    if (el) { el.focus(); el.setSelectionRange(el.value.length, el.value.length); }
+  });
+  root.querySelector('#btn-clear-menu-search')?.addEventListener('click', () => { menuSearchQuery = ''; render(true); });
+  root.querySelectorAll('[data-jump-cat]').forEach((b) => b.addEventListener('click', () => {
+    document.getElementById(b.dataset.jumpCat)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  }));
   bindDishCartControls(root, items);
 
   if (highlightedItemId) {
@@ -1230,20 +1528,59 @@ function renderCheckoutBillInnerHtml({ totalItemCount, subtotal, discount, deliv
   const effWallet = q ? q.walletUsedPaise : walletApplied;
   const effTotal = q ? q.totalPaise : total;
   const cpnLabel = q?.appliedCoupon || appliedCoupon?.code || '';
+  const gstAndOther = effPlat + effTax + effPeak;
+  const totalSaved = effDisc + effWallet;
+  const preSavingsTotal = effTotal + totalSaved;
 
   return `
-    ${checkoutQuoteError ? `<div class="badge badge-danger" style="padding:8px 10px;white-space:normal">${escapeHtml(checkoutQuoteError)}</div>` : ''}
-    ${q?.shopLocationWarning ? `<div class="badge badge-warning" style="padding:8px 10px;white-space:normal">&#9888; ${escapeHtml(q.shopLocationWarning)}</div>` : ''}
-    <div style="display:flex;justify-content:space-between"><span>Item Subtotal (${totalItemCount} item${totalItemCount > 1 ? 's' : ''})</span><span>${formatINR(effSub)}</span></div>
-    ${effDisc > 0 ? `<div style="display:flex;justify-content:space-between;color:var(--success)"><span>Coupon (${escapeHtml(cpnLabel)})</span><span>-${formatINR(effDisc)}</span></div>` : ''}
-    <div style="display:flex;justify-content:space-between"><span>Base Delivery Fee${effDistKm !== null ? ` (${effDistKm} km)` : ''}</span><span>${formatINR(effBaseDel)}</span></div>
-    ${effDistSur > 0 ? `<div style="display:flex;justify-content:space-between"><span>Distance Surcharge (${effDistKm !== null ? `${effDistKm} km` : 'extra km'})</span><span>+${formatINR(effDistSur)}</span></div>` : ''}
-    ${effPeak > 0 ? `<div style="display:flex;justify-content:space-between"><span>Peak-Hour Charge</span><span>+${formatINR(effPeak)}</span></div>` : ''}
-    <div style="display:flex;justify-content:space-between"><span>Platform Fee</span><span>${formatINR(effPlat)}</span></div>
-    <div style="display:flex;justify-content:space-between"><span>GST &amp; Taxes (${(effTaxBps / 100).toFixed(1)}%)</span><span>${formatINR(effTax)}</span></div>
-    ${effWallet > 0 ? `<div style="display:flex;justify-content:space-between;color:var(--success)"><span>Swadzy Wallet</span><span>-${formatINR(effWallet)}</span></div>` : ''}
-    <div style="display:flex;justify-content:space-between;font-size:1.1rem;font-weight:800;border-top:1px solid var(--border-color);padding-top:8px"><span>To Pay</span><span>${formatINR(effTotal)}</span></div>
-    <span style="font-size:0.75rem;color:var(--text-secondary)">${checkoutQuoteLoading ? 'Server se exact bill quote calculate ho raha hai...' : (q ? 'Verified server quote (har charge shamil hai).' : 'Sign in aur GPS capture karne par exact server quote dikhega.')}</span>`;
+    ${checkoutQuoteError ? `<div class="badge badge-danger" style="padding:8px 10px;white-space:normal;margin-bottom:6px">${escapeHtml(checkoutQuoteError)}</div>` : ''}
+    ${q?.shopLocationWarning ? `<div class="badge badge-warning" style="padding:8px 10px;white-space:normal;margin-bottom:6px">&#9888; ${escapeHtml(q.shopLocationWarning)}</div>` : ''}
+
+    <div class="sw-bill-header" id="btn-toggle-bill-details" role="button" tabindex="0">
+      <div style="display:flex;align-items:center;gap:10px">
+        <span class="sw-bill-icon" aria-hidden="true">&#129534;</span>
+        <div>
+          <div style="font-size:0.96rem;font-weight:800;color:#18181B">
+            To Pay ${totalSaved > 0 ? `<span style="text-decoration:line-through;color:#9CA3AF;font-weight:600;margin-right:4px">${formatINR(preSavingsTotal)}</span>` : ''}<span>${formatINR(effTotal)}</span>
+          </div>
+          ${totalSaved > 0 ? `<div style="font-size:0.78rem;color:#1F8A4C;font-weight:700">${formatINR(totalSaved)} saved on this order</div>` : `<div style="font-size:0.76rem;color:#6B7280">Incl. all applicable taxes &amp; charges</div>`}
+        </div>
+      </div>
+      <span style="font-weight:800;color:#4B5563">${billExpanded ? '&#9650;' : '&#9660;'}</span>
+    </div>
+
+    ${billExpanded ? `
+      <div style="display:flex;flex-direction:column;gap:8px;padding-top:10px;font-size:0.88rem">
+        <div style="display:flex;justify-content:space-between"><span>Item Total (${totalItemCount} item${totalItemCount > 1 ? 's' : ''})</span><strong>${formatINR(effSub)}</strong></div>
+        <div style="display:flex;justify-content:space-between"><span>Delivery Fee${effDistKm !== null ? ` | ${effDistKm} km` : ''}</span><span>${effBaseDel === 0 ? '<strong style="color:#1F8A4C">FREE</strong>' : formatINR(effBaseDel)}</span></div>
+        ${effDistSur > 0 ? `<div style="display:flex;justify-content:space-between"><span>Distance Surcharge (${effDistKm !== null ? `${effDistKm} km` : 'extra km'})</span><span>+${formatINR(effDistSur)}</span></div>` : ''}
+        ${effDisc > 0 ? `<div style="display:flex;justify-content:space-between;color:#1F8A4C;font-weight:600"><span>Coupon (${escapeHtml(cpnLabel)})</span><span>-${formatINR(effDisc)}</span></div>` : ''}
+        ${effWallet > 0 ? `<div style="display:flex;justify-content:space-between;color:#1F8A4C;font-weight:600"><span>Swadzy Wallet</span><span>-${formatINR(effWallet)}</span></div>` : ''}
+        <div style="display:flex;justify-content:space-between;align-items:center">
+          <button type="button" class="sw-charges-toggle" id="btn-toggle-gst-detail">GST &amp; Other Charges ${gstDetailsOpen ? '&#9650;' : '&#9660;'}</button>
+          <span>${formatINR(gstAndOther)}</span>
+        </div>
+        ${gstDetailsOpen ? `
+          <div class="sw-charges-popover">
+            <div style="display:flex;justify-content:space-between"><span>Platform Fee</span><strong>${formatINR(effPlat)}</strong></div>
+            ${effPeak > 0 ? `<div style="display:flex;justify-content:space-between"><span>Peak-Hour Surcharge</span><strong>${formatINR(effPeak)}</strong></div>` : ''}
+            <div style="display:flex;justify-content:space-between"><span>GST &amp; Restaurant Taxes (${(effTaxBps / 100).toFixed(1)}%)</span><strong>${formatINR(effTax)}</strong></div>
+            <div style="font-size:0.74rem;color:#6B7280">Calculated transparently from live Swadzy platform &amp; restaurant settings.</div>
+          </div>` : ''}
+        <div style="display:flex;justify-content:space-between;font-size:1.05rem;font-weight:800;border-top:1px solid #ECEEF2;padding-top:9px;color:#18181B"><span>To Pay</span><span>${formatINR(effTotal)}</span></div>
+      </div>` : ''}
+    <div style="font-size:0.74rem;color:#6B7280;margin-top:8px">${checkoutQuoteLoading ? 'Server se exact bill quote calculate ho raha hai...' : (q ? 'Verified server quote (har charge shamil hai).' : 'Sign in aur GPS capture karne par exact server quote dikhega.')}</div>`;
+}
+
+function bindCheckoutBillToggleEvents() {
+  document.getElementById('btn-toggle-bill-details')?.addEventListener('click', () => {
+    billExpanded = !billExpanded;
+    updateCheckoutBillSummaryDom();
+  });
+  document.getElementById('btn-toggle-gst-detail')?.addEventListener('click', () => {
+    gstDetailsOpen = !gstDetailsOpen;
+    updateCheckoutBillSummaryDom();
+  });
 }
 
 function updateCheckoutBillSummaryDom() {
@@ -1262,12 +1599,16 @@ function updateCheckoutBillSummaryDom() {
   const walletApplied = useWallet && walletBal > 0 ? Math.min(walletBal, grossTotal) : 0;
   const total = Math.max(0, grossTotal - walletApplied);
   el.innerHTML = renderCheckoutBillInnerHtml({ totalItemCount, subtotal, discount, deliveryFee, platformFee, taxBps, tax, walletApplied, total });
+  bindCheckoutBillToggleEvents();
+
+  const effTotal = checkoutQuote ? checkoutQuote.totalPaise : total;
+  const stickyTotalEl = document.getElementById('chk-sticky-total');
+  if (stickyTotalEl) stickyTotalEl.textContent = formatINR(effTotal);
 
   const btn = document.getElementById('btn-place-order');
   if (btn && !placeOrderGuard.isLocked()) {
     const restAvailable = Boolean(rest && rest.isOpen && rest.approvalStatus === 'approved' && rest.suspended !== true);
     const unverified = isUnverifiedEmailCustomer();
-    const effTotal = checkoutQuote ? checkoutQuote.totalPaise : total;
     btn.textContent = unverified
       ? 'Verify Email to Place Order'
       : (!restAvailable ? 'Restaurant Currently Closed' : `Place Order • ${formatINR(effTotal)}`);
@@ -1351,13 +1692,17 @@ function bindVerificationBannerEvents(container) {
 
 function renderCart(root) {
   if (!cart.length) {
-    root.innerHTML = `<div class="empty-state"><h3>Your Swadzy cart is empty</h3><p>Explore restaurants and add delicious dishes.</p><button class="btn btn-primary" id="btn-browse">Browse Restaurants</button></div>`;
+    root.innerHTML = `<div class="empty-state" style="border-radius:20px;margin-top:16px">
+      <div style="font-size:2.4rem;margin-bottom:8px">&#128722;</div>
+      <h3 style="margin:0 0 6px">Your Swadzy cart is empty</h3>
+      <p style="margin:0 0 16px">Explore top local restaurants and add fresh dishes.</p>
+      <button class="btn btn-primary" id="btn-browse">Browse Restaurants</button>
+    </div>`;
     root.querySelector('#btn-browse').addEventListener('click', () => { activeTab = 'home'; syncNav(); render(true); });
     return;
   }
   const rest = (appState.restaurants || []).find((r) => r.restaurantId === cart[0].restaurantId);
   const restAvailable = Boolean(rest && rest.isOpen && rest.approvalStatus === 'approved' && rest.suspended !== true);
-  // Sync displayed cart prices with latest live catalog using absolute final variant pricing (no double markup!)
   const liveMenuById = new Map((appState.menuItems || []).map((m) => [m.itemId, m]));
   let priceSynced = false;
   cart.forEach((c) => {
@@ -1386,123 +1731,260 @@ function renderCart(root) {
   const belowMin = minOrderPaise > 0 && subtotal < minOrderPaise;
   const savedAddrs = getSavedAddresses();
   const totalItemCount = cart.reduce((s, c) => s + Number(c.quantity || 0), 0);
+  const realSavingsPaise = (checkoutQuote ? (Number(checkoutQuote.discountPaise || 0) + Number(checkoutQuote.walletUsedPaise || 0)) : (discount + walletApplied));
+
+  // Real same-restaurant items not yet in cart ("Complete Your Meal")
+  const inCartIds = new Set(cart.map((c) => c.itemId));
+  const crossSellItems = (appState.menuItems || [])
+    .filter((m) => m.restaurantId === cart[0].restaurantId && m.availability !== false && (m.stock === undefined || Number(m.stock) > 0) && !inCartIds.has(m.itemId))
+    .slice(0, 6);
+
+  // Eligible real coupons for this restaurant
+  const nowMs = Date.now();
+  const eligibleCoupons = (appState.coupons || []).filter((c) =>
+    c && c.active &&
+    (!c.expiresAt || Date.parse(c.expiresAt) >= nowMs) &&
+    (c.usageLimit === null || c.usedCount < c.usageLimit) &&
+    (!c.allowedRestaurantIds?.length || c.allowedRestaurantIds.includes(cart[0].restaurantId))
+  ).slice(0, 4);
+
+  const selectedPay = String(checkoutFormStore.getAll().paymentMethod || 'COD').toUpperCase();
+  const effPayMethod = (selectedPay === 'RAZORPAY' && paymentConfig.razorpayEnabled) ? 'RAZORPAY' : 'COD';
 
   root.innerHTML = `
-    <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:12px">
-      <h2 style="margin:0">Checkout — ${escapeHtml(safeRest.name || 'Restaurant')} (${totalItemCount} item${totalItemCount > 1 ? 's' : ''})</h2>
-      <button type="button" class="btn btn-sm btn-outline" id="btn-clear-cart">Clear Cart</button>
-    </div>
-    ${renderVerificationBannerHtml()}
-    ${!restAvailable ? `<div class="card" style="background:var(--danger-bg);color:var(--danger);border-color:var(--danger);margin-bottom:14px"><strong>Restaurant Unavailable:</strong> ${escapeHtml(safeRest.name || 'This restaurant')} is currently closed or unavailable. You can clear your cart or wait until it opens.</div>` : ''}
-    <div class="grid-2">
-      <div class="card">
-        <h3 style="margin-top:0">Order Items</h3>
-        ${cart.map((c, idx) => `
-          <div style="display:flex;justify-content:space-between;align-items:center;padding:10px 0;border-bottom:1px solid var(--border-color);gap:10px">
-            <div style="min-width:0">
-              <div style="display:flex;align-items:center;gap:6px">
-                <span class="diet-mark ${c.veg ? 'veg' : 'nonveg'}"></span>
-                <strong>${escapeHtml(c.title)}</strong>
-              </div>
-              <div style="font-size:0.78rem;color:var(--text-secondary)">
-                ${c.variantName ? `${escapeHtml(c.variantName)} (${formatINR(c.unitPricePaise)} each)` : `${formatINR(c.unitPricePaise)} each`}
-                ${c.addOnNames?.length ? ' • + ' + escapeHtml(c.addOnNames.join(', ')) : ''}
-              </div>
-            </div>
-            <div style="display:flex;align-items:center;gap:10px;flex-shrink:0">
-              <div class="qty-control" role="group" aria-label="Quantity for ${escapeHtml(c.title)} ${escapeHtml(c.variantName || '')}">
-                <button type="button" data-dec="${idx}" aria-label="Decrease quantity">&minus;</button>
-                <span class="qty-count">${c.quantity}</span>
-                <button type="button" data-inc="${idx}" aria-label="Increase quantity">+</button>
-              </div>
-              <strong>${formatINR(c.unitPricePaise * c.quantity)}</strong>
-            </div>
-          </div>`).join('')}
-
-        <div style="display:flex;gap:8px;margin-top:14px">
-          <input class="input" id="coupon-input" placeholder="Coupon code (e.g. SWADZY20)" value="${escapeHtml(checkoutFormStore.getAll().couponInput || appliedCoupon?.code || '')}" />
-          <button type="button" class="btn btn-secondary" id="btn-apply-coupon">Apply</button>
-          ${appliedCoupon ? `<button type="button" class="btn btn-outline btn-sm" id="btn-remove-coupon">Remove</button>` : ''}
+    <div class="sw-subpage-bar">
+      <div style="display:flex;align-items:center;gap:10px;min-width:0">
+        <button type="button" class="sw-back-circle" id="btn-cart-back-rest" aria-label="Back to restaurant">&larr;</button>
+        <div style="min-width:0">
+          <div style="font-size:1rem;font-weight:800;color:#18181B;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${escapeHtml(safeRest.name || 'Checkout')}</div>
+          <div style="font-size:0.76rem;color:#6B7280;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">
+            ${deliveryAddress.line1 ? `&#128205; ${escapeHtml(deliveryAddress.line1)}` : `${totalItemCount} item${totalItemCount > 1 ? 's' : ''} in cart`}
+          </div>
         </div>
-        ${walletBal > 0 ? `
-        <label style="display:flex;align-items:center;gap:8px;margin-top:12px;font-size:0.9rem;cursor:pointer">
-          <input type="checkbox" id="chk-use-wallet" ${useWallet ? 'checked' : ''} />
-          Apply Swadzy Wallet Balance (Available: <strong>${formatINR(walletBal)}</strong>)
-        </label>` : ''}
-        ${belowMin ? `<div class="badge badge-warning" style="margin-top:10px;width:100%;padding:8px 10px">Add ${formatINR(minOrderPaise - subtotal)} more to meet minimum order (${formatINR(minOrderPaise)}).</div>` : ''}
-        <div id="checkout-bill-summary" style="margin-top:14px;font-size:0.9rem;display:flex;flex-direction:column;gap:6px">
+      </div>
+      <button type="button" class="btn btn-sm btn-outline" id="btn-clear-cart" style="min-height:32px;padding:4px 10px">Clear</button>
+    </div>
+
+    ${renderVerificationBannerHtml()}
+    ${realSavingsPaise > 0 ? `<div class="sw-savings-banner">&#10024; ${formatINR(realSavingsPaise)} saved on this order</div>` : ''}
+    ${!restAvailable ? `<div class="card" style="background:var(--danger-bg);color:var(--danger);border-color:var(--danger);margin-bottom:14px"><strong>Restaurant Unavailable:</strong> ${escapeHtml(safeRest.name || 'This restaurant')} is currently closed or unavailable. You can clear your cart or wait until it opens.</div>` : ''}
+
+    <div class="grid-2" style="align-items:start">
+      <div>
+        <div class="sw-cart-surface">
+          ${cart.map((c, idx) => `
+            <div style="display:flex;justify-content:space-between;align-items:center;padding:10px 0;border-bottom:1px solid #F1F2F6;gap:10px">
+              <div style="min-width:0">
+                <div style="display:flex;align-items:center;gap:7px">
+                  <span class="diet-mark ${c.veg ? 'veg' : 'nonveg'}"></span>
+                  <strong style="font-size:0.94rem">${escapeHtml(c.title)}</strong>
+                </div>
+                <div style="font-size:0.78rem;color:#6B7280;margin-top:2px">
+                  ${c.variantName ? `${escapeHtml(c.variantName)} (${formatINR(c.unitPricePaise)} each)` : `${formatINR(c.unitPricePaise)} each`}
+                  ${c.addOnNames?.length ? ' • + ' + escapeHtml(c.addOnNames.join(', ')) : ''}
+                </div>
+              </div>
+              <div style="display:flex;align-items:center;gap:10px;flex-shrink:0">
+                <div class="qty-control qty-control-sm" role="group" aria-label="Quantity for ${escapeHtml(c.title)} ${escapeHtml(c.variantName || '')}">
+                  <button type="button" data-dec="${idx}" aria-label="Decrease quantity">&minus;</button>
+                  <span class="qty-count">${c.quantity}</span>
+                  <button type="button" data-inc="${idx}" aria-label="Increase quantity">+</button>
+                </div>
+                <strong style="min-width:52px;text-align:right">${formatINR(c.unitPricePaise * c.quantity)}</strong>
+              </div>
+            </div>`).join('')}
+
+          <div class="sw-cart-action-chips">
+            <button type="button" class="sw-action-chip" id="btn-cart-add-more">+ Add Items</button>
+            <button type="button" class="sw-action-chip" id="btn-focus-instructions">&#9998; Cooking requests</button>
+          </div>
+        </div>
+
+        ${crossSellItems.length && restAvailable ? `
+          <div class="sw-cart-surface">
+            <div style="font-size:0.78rem;font-weight:800;letter-spacing:0.06em;color:#6B7280;text-transform:uppercase;margin-bottom:10px">Complete Your Meal</div>
+            <div class="sw-cross-sell-row">
+              ${crossSellItems.map((it) => {
+                const ph = safeImageUrl(it.imageUrl);
+                return `
+                  <div class="sw-cross-card">
+                    <div class="sw-cross-img-wrap">
+                      ${ph ? `<img src="${escapeHtml(ph)}" alt="${escapeHtml(it.title)}" loading="lazy" data-hide-on-error="1" />` : `<img src="/assets/logo/icon-192.png" alt="Swadzy" style="width:42px;height:42px;object-fit:contain" />`}
+                      <button type="button" class="sw-cross-add-btn" data-cross-add="${escapeHtml(it.itemId)}" aria-label="Add ${escapeHtml(it.title)}">+</button>
+                    </div>
+                    <div style="display:flex;align-items:center;gap:4px;font-size:0.78rem;font-weight:700;color:#18181B;overflow:hidden">
+                      <span class="diet-mark ${it.veg ? 'veg' : 'nonveg'}" style="width:12px;height:12px"></span>
+                      <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${escapeHtml(it.title)}</span>
+                    </div>
+                    <div style="font-size:0.8rem;font-weight:800;color:#374151">${formatDishPriceLabel(it)}</div>
+                  </div>`;
+              }).join('')}
+            </div>
+          </div>` : ''}
+
+        <div class="sw-cart-surface">
+          <div style="font-size:0.78rem;font-weight:800;letter-spacing:0.06em;color:#6B7280;text-transform:uppercase;margin-bottom:10px">Savings Corner</div>
+          ${eligibleCoupons.length ? `
+            <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px">
+              ${eligibleCoupons.map((c) => `<button type="button" class="sw-action-chip" data-quick-cpn="${escapeHtml(c.code)}">&#127991; ${escapeHtml(c.code)} (${c.discountType === 'PERCENT' ? `${c.discountValue}%` : formatINR(c.discountValue)})</button>`).join('')}
+            </div>` : ''}
+          <div style="display:flex;gap:8px">
+            <input class="input" id="coupon-input" placeholder="Enter coupon code" value="${escapeHtml(checkoutFormStore.getAll().couponInput || appliedCoupon?.code || '')}" />
+            <button type="button" class="btn btn-secondary" id="btn-apply-coupon">Apply</button>
+            ${appliedCoupon ? `<button type="button" class="btn btn-outline btn-sm" id="btn-remove-coupon">Remove</button>` : ''}
+          </div>
+          ${walletBal > 0 ? `
+            <label style="display:flex;align-items:center;gap:8px;margin-top:12px;font-size:0.88rem;font-weight:600;cursor:pointer;padding:10px 12px;background:#F0FDF4;border:1px solid #BBF7D0;border-radius:12px">
+              <input type="checkbox" id="chk-use-wallet" ${useWallet ? 'checked' : ''} />
+              Apply Swadzy Wallet Balance (<strong>${formatINR(walletBal)}</strong>)
+            </label>` : ''}
+          ${belowMin ? `<div class="badge badge-warning" style="margin-top:10px;width:100%;padding:8px 10px">Add ${formatINR(minOrderPaise - subtotal)} more to meet minimum order (${formatINR(minOrderPaise)}).</div>` : ''}
+        </div>
+
+        <div class="sw-cart-surface" id="checkout-bill-summary">
           ${renderCheckoutBillInnerHtml({ totalItemCount, subtotal, discount, deliveryFee, platformFee, taxBps, tax, walletApplied, total })}
         </div>
       </div>
 
-      <form class="card" id="checkout-form">
-        <h3 style="margin-top:0">Delivery Address &amp; Payment</h3>
-        ${savedAddrs.length ? `
-        <div class="form-group">
-          <label>Saved Addresses</label>
-          <select class="select" id="saved-addr-select">
-            <option value="">-- Choose Saved Address or Type Below --</option>
-            ${savedAddrs.map((a) => `<option value="${escapeHtml(a.id)}" ${a.id === selectedAddressId ? 'selected' : ''}>${escapeHtml(a.label)} — ${escapeHtml(a.line1)}</option>`).join('')}
-          </select>
-        </div>` : ''}
-        <div class="form-group"><label>Delivery Address *</label><input class="input" name="line1" id="chk-line1" required minlength="3" placeholder="House no, Street, Mohalla, Area" value="${escapeHtml(deliveryAddress.line1 || '')}" /></div>
-        <div class="form-group"><label>Landmark</label><input class="input" name="landmark" id="chk-landmark" placeholder="Near landmark (optional)" value="${escapeHtml(deliveryAddress.landmark || '')}" /></div>
-        <div class="form-group"><label>Contact Phone (for Rider Call)</label><input class="input" name="phone" id="chk-phone" type="tel" maxlength="16" placeholder="+91 9876543210" value="${escapeHtml(deliveryAddress.phone || appState.customerProfile?.phone || '')}" /></div>
-        <div class="form-group"><label>Cooking / Delivery Instructions</label><input class="input" name="instructions" id="chk-instructions" maxlength="300" placeholder="e.g. Ring bell once, less spicy" value="${escapeHtml(checkoutFormStore.getAll().instructions || '')}" /></div>
-        <div class="form-group">
-          <label style="display:flex;align-items:center;gap:8px;cursor:pointer">
-            <input type="checkbox" id="gps-consent-chk" ${deliveryAddress.locationConsent ? 'checked' : ''} />
-            Share my GPS location with assigned rider
+      <form id="checkout-form">
+        <div class="sw-cart-surface">
+          <h3 style="margin:0 0 12px;font-size:1rem">Delivery Address &amp; Contact</h3>
+          ${savedAddrs.length ? `
+          <div class="form-group">
+            <label>Saved Addresses</label>
+            <select class="select" id="saved-addr-select">
+              <option value="">-- Choose Saved Address or Type Below --</option>
+              ${savedAddrs.map((a) => `<option value="${escapeHtml(a.id)}" ${a.id === selectedAddressId ? 'selected' : ''}>${escapeHtml(a.label)} — ${escapeHtml(a.line1)}</option>`).join('')}
+            </select>
+          </div>` : ''}
+          <div class="form-group"><label>Delivery Address *</label><input class="input" name="line1" id="chk-line1" required minlength="3" placeholder="House no, Street, Mohalla, Area" value="${escapeHtml(deliveryAddress.line1 || '')}" /></div>
+          <div class="grid-2" style="gap:10px">
+            <div class="form-group"><label>Landmark</label><input class="input" name="landmark" id="chk-landmark" placeholder="Near landmark (optional)" value="${escapeHtml(deliveryAddress.landmark || '')}" /></div>
+            <div class="form-group"><label>Contact Phone (for Rider Call)</label><input class="input" name="phone" id="chk-phone" type="tel" maxlength="16" placeholder="+91 9876543210" value="${escapeHtml(deliveryAddress.phone || appState.customerProfile?.phone || '')}" /></div>
+          </div>
+          <div class="form-group"><label>Cooking / Delivery Instructions</label><input class="input" name="instructions" id="chk-instructions" maxlength="300" placeholder="e.g. Ring bell once, less spicy" value="${escapeHtml(checkoutFormStore.getAll().instructions || '')}" /></div>
+          <div class="form-group" style="margin-bottom:0">
+            <label style="display:flex;align-items:center;gap:8px;cursor:pointer">
+              <input type="checkbox" id="gps-consent-chk" ${deliveryAddress.locationConsent ? 'checked' : ''} />
+              Share my GPS location with assigned rider
+            </label>
+            ${(() => {
+              const hasGps = parseOptionalCoord(deliveryAddress.lat, -90, 90) !== null && parseOptionalCoord(deliveryAddress.lng, -180, 180) !== null;
+              const acc = hasGps && deliveryAddress.accuracyMeters !== null && deliveryAddress.accuracyMeters !== undefined
+                ? evaluateGpsAccuracy(deliveryAddress.accuracyMeters)
+                : { isLowAccuracy: false, accuracyMeters: 0, warningMessage: '' };
+              const badgeCls = !hasGps ? 'badge-warning' : (acc.isLowAccuracy ? 'badge-warning' : 'badge-success');
+              const badgeTxt = !hasGps
+                ? 'GPS Not Captured'
+                : (acc.isLowAccuracy ? `GPS Weak (±${acc.accuracyMeters}m)` : (acc.accuracyMeters ? `GPS Captured (±${acc.accuracyMeters}m)` : 'GPS Captured'));
+              return `
+                <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:6px">
+                  <button type="button" class="btn btn-sm btn-outline" id="btn-cap-gps">Capture Current GPS</button>
+                  <span id="gps-status-badge" class="badge ${badgeCls}">${badgeTxt}</span>
+                  ${acc.isLowAccuracy ? '<button type="button" class="btn btn-sm btn-secondary" id="btn-retry-gps">Retry GPS</button>' : ''}
+                </div>
+                <div id="gps-low-acc-warn" style="display:${acc.isLowAccuracy ? 'block' : 'none'};margin-top:6px;padding:8px 10px;border-radius:8px;background:var(--warning-bg);color:var(--warning);font-size:0.8rem;font-weight:600">${escapeHtml(acc.warningMessage)}</div>
+                ${(Number(safeRest.deliveryRadiusKm || 0) > 0 && parseOptionalCoord(safeRest.lat, -90, 90) !== null && !hasGps)
+                  ? `<span id="gps-required-note" style="font-size:0.78rem;color:var(--danger);margin-top:4px">${escapeHtml(safeRest.name || 'Restaurant')} ka ${escapeHtml(safeRest.deliveryRadiusKm)} km delivery radius check karne ke liye GPS capture karna zaroori hai.</span>`
+                  : `<span id="gps-required-note" style="font-size:0.78rem;color:var(--text-secondary);margin-top:4px">Address text badalne par purana GPS clear ho jata hai; naye address ke liye GPS dobara capture karein.</span>`}`;
+            })()}
+          </div>
+        </div>
+
+        <div class="sw-cart-surface">
+          <h3 style="margin:0 0 10px;font-size:1rem">Payment Options</h3>
+          <label class="sw-pay-option-card ${effPayMethod === 'COD' ? 'active' : ''}" data-pay-card="COD">
+            <div>
+              <strong>Cash on Delivery (COD)</strong>
+              <div style="font-size:0.78rem;color:#4B5563">Pay cash at your doorstep on delivery</div>
+            </div>
+            <input type="radio" name="payCardRadio" value="COD" ${effPayMethod === 'COD' ? 'checked' : ''} />
           </label>
+          <label class="sw-pay-option-card ${effPayMethod === 'RAZORPAY' ? 'active' : ''} ${paymentConfig.razorpayEnabled ? '' : 'disabled'}" data-pay-card="RAZORPAY">
+            <div>
+              <strong>${paymentConfig.razorpayEnabled ? 'Online Payment (Razorpay UPI / Cards)' : 'Online Payment — Abhi available nahi'}</strong>
+              <div style="font-size:0.78rem;color:#6B7280">${paymentConfig.razorpayEnabled ? 'Pay via UPI, Debit/Credit Card or Netbanking' : 'Cash on Delivery (COD) default selected hai.'}</div>
+            </div>
+            <input type="radio" name="payCardRadio" value="RAZORPAY" ${effPayMethod === 'RAZORPAY' ? 'checked' : ''} ${paymentConfig.razorpayEnabled ? '' : 'disabled'} />
+          </label>
+          <select class="select hidden" name="paymentMethod" id="chk-payment-method" aria-hidden="true">
+            <option value="COD" ${effPayMethod === 'COD' ? 'selected' : ''}>Cash on Delivery (COD)</option>
+            <option value="RAZORPAY" ${effPayMethod === 'RAZORPAY' ? 'selected' : ''} ${paymentConfig.razorpayEnabled ? '' : 'disabled'}>${paymentConfig.razorpayEnabled ? 'Online Payment (Razorpay UPI / Cards)' : 'Online Payment — Abhi available nahi'}</option>
+          </select>
+        </div>
+
+        <div class="sw-checkout-sticky-bar">
           ${(() => {
-            const hasGps = parseOptionalCoord(deliveryAddress.lat, -90, 90) !== null && parseOptionalCoord(deliveryAddress.lng, -180, 180) !== null;
-            const acc = hasGps && deliveryAddress.accuracyMeters !== null && deliveryAddress.accuracyMeters !== undefined
-              ? evaluateGpsAccuracy(deliveryAddress.accuracyMeters)
-              : { isLowAccuracy: false, accuracyMeters: 0, warningMessage: '' };
-            const badgeCls = !hasGps ? 'badge-warning' : (acc.isLowAccuracy ? 'badge-warning' : 'badge-success');
-            const badgeTxt = !hasGps
-              ? 'GPS Not Captured'
-              : (acc.isLowAccuracy ? `GPS Weak (±${acc.accuracyMeters}m)` : (acc.accuracyMeters ? `GPS Captured (±${acc.accuracyMeters}m)` : 'GPS Captured'));
+            const placing = placeOrderGuard.isLocked();
+            const elapsed = placeOrderGuard.getElapsedMs();
+            const isSlow = placeOrderGuard.isSlowOver5s();
+            const effTotal = checkoutQuote ? checkoutQuote.totalPaise : total;
+            const unverified = isUnverifiedEmailCustomer();
             return `
-              <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:6px">
-                <button type="button" class="btn btn-sm btn-outline" id="btn-cap-gps">Capture Current GPS</button>
-                <span id="gps-status-badge" class="badge ${badgeCls}">${badgeTxt}</span>
-                ${acc.isLowAccuracy ? '<button type="button" class="btn btn-sm btn-secondary" id="btn-retry-gps">Retry GPS</button>' : ''}
+              <div class="sw-checkout-sticky-row">
+                <div>
+                  <div style="font-size:1.12rem;font-weight:800;color:#18181B" id="chk-sticky-total">${formatINR(effTotal)}</div>
+                  <button type="button" id="btn-scroll-bill" style="background:none;border:none;padding:0;color:#1F8A4C;font-size:0.78rem;font-weight:700;cursor:pointer">View Detailed Bill</button>
+                </div>
+                <button type="submit" id="btn-place-order" class="btn btn-success" style="flex:1;max-width:260px;border-radius:12px" ${(belowMin || !restAvailable || placing || unverified) ? 'disabled' : ''}>${placing ? 'Order place ho raha hai...' : (unverified ? 'Verify Email to Place Order' : (!restAvailable ? 'Restaurant Currently Closed' : `Place Order • ${formatINR(effTotal)}`))}</button>
               </div>
-              <div id="gps-low-acc-warn" style="display:${acc.isLowAccuracy ? 'block' : 'none'};margin-top:6px;padding:8px 10px;border-radius:8px;background:var(--warning-bg);color:var(--warning);font-size:0.8rem;font-weight:600">${escapeHtml(acc.warningMessage)}</div>
-              ${(Number(safeRest.deliveryRadiusKm || 0) > 0 && parseOptionalCoord(safeRest.lat, -90, 90) !== null && !hasGps)
-                ? `<span id="gps-required-note" style="font-size:0.78rem;color:var(--danger);margin-top:4px">${escapeHtml(safeRest.name || 'Restaurant')} ka ${escapeHtml(safeRest.deliveryRadiusKm)} km delivery radius check karne ke liye GPS capture karna zaroori hai.</span>`
-                : `<span id="gps-required-note" style="font-size:0.78rem;color:var(--text-secondary);margin-top:4px">Address text badalne par purana GPS clear ho jata hai; naye address ke liye GPS dobara capture karein.</span>`}`;
+              <div class="place-order-progress-wrap" id="place-order-progress-wrap" style="display:${placing ? 'block' : 'none'}" role="status" aria-live="polite">
+                <div class="place-order-progress-label">Order place ho raha hai...</div>
+                <div class="place-order-progress-track">
+                  <div class="place-order-progress-fill ${isSlow ? 'is-slow' : ''}" id="place-order-progress-fill" style="animation-delay:-${elapsed}ms"></div>
+                </div>
+              </div>`;
           })()}
         </div>
-        <div class="form-group">
-          <label>Payment Method</label>
-          <select class="select" name="paymentMethod" id="chk-payment-method">
-            <option value="COD" selected>Cash on Delivery (COD)</option>
-            <option value="RAZORPAY" ${paymentConfig.razorpayEnabled ? '' : 'disabled'}>${paymentConfig.razorpayEnabled ? 'Online Payment (Razorpay UPI / Cards)' : 'Online Payment — Abhi available nahi'}</option>
-          </select>
-          ${!paymentConfig.razorpayEnabled ? `<span style="font-size:0.78rem;color:var(--text-secondary)">Online Payment abhi available nahi hai. Cash on Delivery (COD) default selected hai.</span>` : ''}
-        </div>
-        ${(() => {
-          const placing = placeOrderGuard.isLocked();
-          const elapsed = placeOrderGuard.getElapsedMs();
-          const isSlow = placeOrderGuard.isSlowOver5s();
-          const effTotal = checkoutQuote ? checkoutQuote.totalPaise : total;
-          const unverified = isUnverifiedEmailCustomer();
-          return `
-            <button type="submit" id="btn-place-order" class="btn btn-primary btn-block" ${(belowMin || !restAvailable || placing || unverified) ? 'disabled' : ''}>${placing ? 'Order place ho raha hai...' : (unverified ? 'Verify Email to Place Order' : (!restAvailable ? 'Restaurant Currently Closed' : `Place Order • ${formatINR(effTotal)}`))}</button>
-            <div class="place-order-progress-wrap" id="place-order-progress-wrap" style="display:${placing ? 'block' : 'none'}" role="status" aria-live="polite">
-              <div class="place-order-progress-label">Order place ho raha hai...</div>
-              <div class="place-order-progress-track">
-                <div class="place-order-progress-fill ${isSlow ? 'is-slow' : ''}" id="place-order-progress-fill" style="animation-delay:-${elapsed}ms"></div>
-              </div>
-            </div>`;
-        })()}
       </form>
     </div>
   `;
 
+  attachImageErrorGuards(root);
   bindVerificationBannerEvents(root);
+  bindCheckoutBillToggleEvents();
+
+  root.querySelector('#btn-cart-back-rest')?.addEventListener('click', () => {
+    selectedRestaurantId = cart[0].restaurantId;
+    activeTab = 'restaurant';
+    render(true);
+  });
+  root.querySelector('#btn-cart-add-more')?.addEventListener('click', () => {
+    selectedRestaurantId = cart[0].restaurantId;
+    activeTab = 'restaurant';
+    render(true);
+  });
+  root.querySelector('#btn-focus-instructions')?.addEventListener('click', () => {
+    const inp = root.querySelector('#chk-instructions');
+    if (inp) { inp.scrollIntoView({ behavior: 'smooth', block: 'center' }); inp.focus(); }
+  });
+  root.querySelector('#btn-scroll-bill')?.addEventListener('click', () => {
+    billExpanded = true;
+    updateCheckoutBillSummaryDom();
+    document.getElementById('checkout-bill-summary')?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  });
+  root.querySelectorAll('[data-cross-add]').forEach((btn) => btn.addEventListener('click', () => {
+    const it = crossSellItems.find((x) => x.itemId === btn.dataset.crossAdd);
+    if (!it) return;
+    if ((it.variants && it.variants.length > 0) || (it.addOns && it.addOns.length > 0)) openCustomizeModal(it);
+    else addToCart(it);
+  }));
+  root.querySelectorAll('[data-quick-cpn]').forEach((btn) => btn.addEventListener('click', () => {
+    const code = btn.dataset.quickCpn;
+    const inp = root.querySelector('#coupon-input');
+    if (inp) inp.value = code;
+    checkoutFormStore.setField('couponInput', code);
+    root.querySelector('#btn-apply-coupon')?.click();
+  }));
+  root.querySelectorAll('input[name="payCardRadio"]').forEach((rad) => rad.addEventListener('change', (e) => {
+    const sel = root.querySelector('#chk-payment-method');
+    if (sel) sel.value = e.target.value;
+    checkoutFormStore.setField('paymentMethod', e.target.value);
+    root.querySelectorAll('[data-pay-card]').forEach((card) => {
+      card.classList.toggle('active', card.dataset.payCard === e.target.value);
+    });
+  }));
+
   const clearCoordsOnManualAddressEdit = () => {
     const nextLine1Val = (root.querySelector('#chk-line1')?.value || '').trim();
     const hadCoords = parseOptionalCoord(deliveryAddress.lat, -90, 90) !== null || parseOptionalCoord(deliveryAddress.lng, -180, 180) !== null;
@@ -1825,7 +2307,7 @@ function renderCart(root) {
 async function renderOrders(root) {
   const seq = ++ordersRenderSeq;
   if (SwadzyAPI.isLive && (!currentUser || currentUser.isGuest || !currentUser.uid)) {
-    root.innerHTML = `<div class="empty-state"><h3>Sign In to View Your Orders</h3><p>Sign in to track live deliveries and order history.</p><button class="btn btn-primary" id="btn-ord-signin">Sign In / Create Account</button></div>`;
+    root.innerHTML = `<div class="empty-state" style="border-radius:20px;margin-top:16px"><h3>Sign In to View Your Orders</h3><p>Sign in to track live deliveries and order history.</p><button class="btn btn-primary" id="btn-ord-signin">Sign In / Create Account</button></div>`;
     root.querySelector('#btn-ord-signin').addEventListener('click', () => openAuthModal((u) => { currentUser = u; syncStaffPortalVisibility(); renderHeaderActions(); render(true); }));
     return;
   }
@@ -1842,15 +2324,20 @@ async function renderOrders(root) {
        </div>`
     : '';
 
-  const orders = (appState.orders || []).filter((o) => o.customerUid === currentUser.uid || currentUser.role === 'superadmin' || !SwadzyAPI.isLive);
+  const allOrders = (appState.orders || []).filter((o) => o.customerUid === currentUser.uid || currentUser.role === 'superadmin' || !SwadzyAPI.isLive);
   syncOrdersPollingLoop();
-  if (!orders.length) {
-    root.innerHTML = `${staffNoticeHtml}${syncErrHtml}<div class="empty-state"><h3>No orders yet</h3><p>Place your first Swadzy order to track it live here.</p><div style="display:flex;gap:8px;justify-content:center;flex-wrap:wrap"><button class="btn btn-primary" id="btn-go-h">Explore Food</button>${SwadzyAPI.isLive ? '<button class="btn btn-outline" id="btn-refresh-empty-ord">Refresh Orders</button>' : ''}</div></div>`;
+  if (!allOrders.length) {
+    root.innerHTML = `${staffNoticeHtml}${syncErrHtml}<div class="empty-state" style="border-radius:20px;margin-top:16px"><h3>No orders yet</h3><p>Place your first Swadzy order to track it live here.</p><div style="display:flex;gap:8px;justify-content:center;flex-wrap:wrap"><button class="btn btn-primary" id="btn-go-h">Explore Food</button>${SwadzyAPI.isLive ? '<button class="btn btn-outline" id="btn-refresh-empty-ord">Refresh Orders</button>' : ''}</div></div>`;
     root.querySelector('#btn-go-h').addEventListener('click', () => { activeTab = 'home'; syncNav(); render(true); });
     root.querySelector('#btn-refresh-empty-ord')?.addEventListener('click', () => syncOrdersLiveFromServer(false));
     root.querySelector('#btn-retry-ord-sync')?.addEventListener('click', () => syncOrdersLiveFromServer(false));
     return;
   }
+
+  const activeList = allOrders.filter((o) => !['DELIVERED', 'CANCELLED', 'REJECTED', 'PAYMENT_FAILED'].includes(o.orderStatus));
+  const pastList = allOrders.filter((o) => ['DELIVERED', 'CANCELLED', 'REJECTED', 'PAYMENT_FAILED'].includes(o.orderStatus));
+  if (ordersViewMode === 'active' && !activeList.length && pastList.length) ordersViewMode = 'past';
+  const orders = ordersViewMode === 'active' ? activeList : pastList;
 
   const restMap = new Map((appState.restaurants || []).map((r) => [r.restaurantId, r]));
   const mapRenderTasks = [];
@@ -1873,25 +2360,46 @@ async function renderOrders(root) {
     const liveTrack = await resolveLiveRiderTracking({ order: o, riderLocation: loc });
     const riderCoords = liveTrack.riderPin;
 
-    let trackingHtml = '';
-    if (liveTrack.isPickedUp) {
+    let trackSubText = 'Waiting for restaurant update.';
+    let etaBoxHtml = '';
+    if (o.orderStatus === 'PLACED') {
+      trackSubText = 'Order sent to restaurant. Waiting for confirmation.';
+    } else if (o.orderStatus === 'ACCEPTED' || o.orderStatus === 'PREPARING') {
+      trackSubText = 'Delivery partner will be assigned once food is ready.';
+      if (o.preparationEstimateMins) {
+        etaBoxHtml = `<div class="sw-eta-box"><strong>${escapeHtml(o.preparationEstimateMins)}</strong><span>mins prep</span></div>`;
+      }
+    } else if (o.orderStatus === 'READY_FOR_PICKUP') {
+      trackSubText = 'Food is ready! Assigning a nearby Swadzy delivery partner.';
+    } else if (o.orderStatus === 'RIDER_ASSIGNED') {
+      trackSubText = `${o.assignedRiderName || 'Delivery partner'} is heading to ${o.restaurantName} for pickup.`;
+    } else if (liveTrack.isPickedUp) {
       if (liveTrack.isLive && liveTrack.eta) {
-        trackingHtml = `<div class="card" style="background:var(--info-bg);border-color:var(--info);margin:10px 0">
-          <strong>Live Rider Tracking (Rider GPS &rarr; You):</strong> ${escapeHtml(liveTrack.eta.label)}<br/>
-          <span style="font-size:0.8rem">Updated ${formatTimeAgo(loc.timestampMs)} • Live GPS Active</span>
-        </div>`;
-      } else if (liveTrack.message) {
-        trackingHtml = `<div class="card" style="background:var(--warning-bg);border-color:var(--warning);margin:10px 0">
-          <strong>Live Rider Tracking:</strong> ${escapeHtml(liveTrack.message)}
-        </div>`;
+        trackSubText = `${liveTrack.eta.label} • Updated ${formatTimeAgo(loc.timestampMs)}`;
+        if (liveTrack.eta.etaMins) {
+          etaBoxHtml = `<div class="sw-eta-box"><strong>${escapeHtml(liveTrack.eta.etaMins)}</strong><span>mins ETA</span></div>`;
+        }
+      } else {
+        trackSubText = liveTrack.message || 'Out for delivery — waiting for live rider GPS signal.';
       }
     }
 
-    let mapBoxHtml = '';
+    let trackHeroHtml = '';
     if (isActiveOrder) {
       const mapId = `cust-map-${o.orderId}`;
-      mapBoxHtml = `<div class="tracking-map-box" id="${escapeHtml(mapId)}" aria-label="Live order tracking map"><div class="map-fallback-note">Loading live map...</div></div>`;
       mapRenderTasks.push({ mapId, restaurant: rCoords, rider: riderCoords, customer: cCoords });
+      trackHeroHtml = `
+        <div class="sw-track-hero">
+          <div class="tracking-map-box" id="${escapeHtml(mapId)}" aria-label="Live order tracking map" style="margin:0;border:none;border-radius:0"><div class="map-fallback-note">Loading live map...</div></div>
+          <div class="sw-track-status-sheet">
+            <div style="min-width:0">
+              <div style="font-size:0.74rem;font-weight:800;color:#1F8A4C;text-transform:uppercase">${escapeHtml(STATUS_LABELS[o.orderStatus] || o.orderStatus)}</div>
+              <div style="font-size:0.96rem;font-weight:800;color:#18181B;margin-top:2px">${escapeHtml(o.restaurantName)}</div>
+              <div style="font-size:0.8rem;color:#4B5563;margin-top:2px">${escapeHtml(trackSubText)}</div>
+            </div>
+            ${etaBoxHtml}
+          </div>
+        </div>`;
     }
 
     const riderTelHref = isRiderActive ? sanitizeTelHref(o.assignedRiderPhone) : '';
@@ -1899,39 +2407,18 @@ async function renderOrders(root) {
     const stepIdx = ORDER_STEPS.findIndex((s) => s.key === o.orderStatus);
 
     return `
-      <div class="card" style="margin-bottom:14px">
+      <div class="sw-cart-surface">
         <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px">
-          <div><strong>#${escapeHtml(o.orderId)}</strong> • ${escapeHtml(o.restaurantName)} <span style="font-size:0.78rem;color:var(--text-secondary)">(${formatTimeAgo(o.createdAt)})</span></div>
+          <div><strong>#${escapeHtml(o.orderId)}</strong> • ${escapeHtml(o.restaurantName)} <span style="font-size:0.76rem;color:#6B7280">(${formatTimeAgo(o.createdAt)})</span></div>
           <span class="badge ${statusBadgeClass(o.orderStatus)}">${escapeHtml(STATUS_LABELS[o.orderStatus] || o.orderStatus)}</span>
         </div>
-        <div style="font-size:0.85rem;color:var(--text-secondary);margin:6px 0">
+
+        ${trackHeroHtml}
+
+        <div style="font-size:0.86rem;color:#374151;margin:8px 0">
           ${(o.itemSnapshots || []).map((i) => `${i.quantity}x ${escapeHtml(i.title)}${i.variantName ? ` (${escapeHtml(i.variantName)})` : ''}`).join(', ')} • <strong>${formatINR(o.totalPaise)}</strong> (${escapeHtml(o.paymentMethod)} / ${escapeHtml(o.paymentStatus)})
         </div>
-        ${(() => {
-          const distSur = Math.max(0, Number(o.distanceSurchargePaise || 0));
-          const delFee = Math.max(0, Number(o.deliveryFeePaise || 0));
-          const baseDel = o.baseDeliveryFeePaise !== undefined && o.baseDeliveryFeePaise !== null
-            ? Math.max(0, Number(o.baseDeliveryFeePaise))
-            : Math.max(0, delFee - distSur);
-          const peakFee = Math.max(0, Number(o.peakHourChargePaise || 0));
-          const platFee = Math.max(0, Number(o.platformFeePaise || 0));
-          const taxAmt = Math.max(0, Number(o.taxPaise || 0));
-          const discAmt = Math.max(0, Number(o.discountPaise || 0));
-          const wUsed = Math.max(0, Number(o.walletUsedPaise || 0));
-          const distLabel = o.distanceKm !== null && o.distanceKm !== undefined ? ` (${o.distanceKm} km)` : '';
-          return `
-            <div class="order-bill-breakup">
-              <div><span>Item Subtotal</span><span>${formatINR(o.subtotalPaise || 0)}</span></div>
-              ${discAmt > 0 ? `<div style="color:var(--success)"><span>Coupon${o.couponCode ? ` (${escapeHtml(o.couponCode)})` : ''}</span><span>-${formatINR(discAmt)}</span></div>` : ''}
-              <div><span>Base Delivery${distLabel}</span><span>${formatINR(baseDel)}</span></div>
-              ${distSur > 0 ? `<div><span>Distance Charge${distLabel}</span><span>+${formatINR(distSur)}</span></div>` : ''}
-              ${peakFee > 0 ? `<div><span>Peak-Hour Charge</span><span>+${formatINR(peakFee)}</span></div>` : ''}
-              ${platFee > 0 ? `<div><span>Platform Fee</span><span>${formatINR(platFee)}</span></div>` : ''}
-              ${taxAmt > 0 ? `<div><span>GST &amp; Taxes</span><span>${formatINR(taxAmt)}</span></div>` : ''}
-              ${wUsed > 0 ? `<div style="color:var(--success)"><span>Swadzy Wallet</span><span>-${formatINR(wUsed)}</span></div>` : ''}
-              <div class="order-bill-total"><span>Total (${escapeHtml(o.paymentMethod || 'COD')})</span><span>${formatINR(o.totalPaise || 0)}</span></div>
-            </div>`;
-        })()}
+
         ${(() => {
           const refRec = (appState.refunds || []).find((rf) => rf.orderId === o.orderId);
           const refAmt = Number(refRec?.amountPaise ?? o.refundAmountPaise ?? 0);
@@ -1949,21 +2436,53 @@ async function renderOrders(root) {
             </div>
           </div>`;
         })()}
+
         ${o.delayNote ? `<div class="badge badge-warning" style="margin:4px 0">Kitchen Update: ${escapeHtml(o.delayNote)}</div>` : ''}
-        ${isRiderActive ? `<div class="badge badge-warning" style="margin:6px 0">Customer Delivery OTP: <strong>${escapeHtml(o.deliveryOtp)}</strong> (Share only at doorstep)</div>` : ''}
+        ${isRiderActive ? `<div class="badge badge-warning" style="margin:6px 0;padding:7px 12px">Customer Delivery OTP: <strong>${escapeHtml(o.deliveryOtp)}</strong> (Share only at doorstep)</div>` : ''}
+
         ${(riderTelHref || restTelHref) ? `
           <div class="call-action-row">
             ${riderTelHref ? `<a class="btn btn-sm btn-success" href="${escapeHtml(riderTelHref)}">&#128222; Call Rider${o.assignedRiderName ? ` (${escapeHtml(o.assignedRiderName)})` : ''}</a>` : ''}
             ${restTelHref ? `<a class="btn btn-sm btn-outline" href="${escapeHtml(restTelHref)}">&#128222; Call Restaurant</a>` : ''}
           </div>` : ''}
-        ${trackingHtml}
-        ${mapBoxHtml}
-        <div class="timeline">
-          ${ORDER_STEPS.map((st, i) => `<div class="timeline-step ${i < stepIdx ? 'done' : i === stepIdx ? 'current' : ''}">${i <= stepIdx ? '&#10003;' : '&#9675;'} ${st.label}</div>`).join('')}
-        </div>
-        <div style="display:flex;gap:8px;flex-wrap:wrap">
+
+        ${isActiveOrder ? `
+          <div class="timeline">
+            ${ORDER_STEPS.map((st, i) => `<div class="timeline-step ${i < stepIdx ? 'done' : i === stepIdx ? 'current' : ''}">${i <= stepIdx ? '&#10003;' : '&#9675;'} ${st.label}</div>`).join('')}
+          </div>` : ''}
+
+        <details style="margin:8px 0">
+          <summary style="cursor:pointer;font-size:0.82rem;font-weight:700;color:#4B5563">View Bill Breakup (${formatINR(o.totalPaise || 0)})</summary>
+          ${(() => {
+            const distSur = Math.max(0, Number(o.distanceSurchargePaise || 0));
+            const delFee = Math.max(0, Number(o.deliveryFeePaise || 0));
+            const baseDel = o.baseDeliveryFeePaise !== undefined && o.baseDeliveryFeePaise !== null
+              ? Math.max(0, Number(o.baseDeliveryFeePaise))
+              : Math.max(0, delFee - distSur);
+            const peakFee = Math.max(0, Number(o.peakHourChargePaise || 0));
+            const platFee = Math.max(0, Number(o.platformFeePaise || 0));
+            const taxAmt = Math.max(0, Number(o.taxPaise || 0));
+            const discAmt = Math.max(0, Number(o.discountPaise || 0));
+            const wUsed = Math.max(0, Number(o.walletUsedPaise || 0));
+            const distLabel = o.distanceKm !== null && o.distanceKm !== undefined ? ` (${o.distanceKm} km)` : '';
+            return `
+              <div class="order-bill-breakup">
+                <div><span>Item Subtotal</span><span>${formatINR(o.subtotalPaise || 0)}</span></div>
+                ${discAmt > 0 ? `<div style="color:var(--success)"><span>Coupon${o.couponCode ? ` (${escapeHtml(o.couponCode)})` : ''}</span><span>-${formatINR(discAmt)}</span></div>` : ''}
+                <div><span>Base Delivery${distLabel}</span><span>${formatINR(baseDel)}</span></div>
+                ${distSur > 0 ? `<div><span>Distance Charge${distLabel}</span><span>+${formatINR(distSur)}</span></div>` : ''}
+                ${peakFee > 0 ? `<div><span>Peak-Hour Charge</span><span>+${formatINR(peakFee)}</span></div>` : ''}
+                <div><span>Platform Fee</span><span>${formatINR(platFee)}</span></div>
+                <div><span>GST &amp; Taxes</span><span>${formatINR(taxAmt)}</span></div>
+                ${wUsed > 0 ? `<div style="color:var(--success)"><span>Swadzy Wallet</span><span>-${formatINR(wUsed)}</span></div>` : ''}
+                <div class="order-bill-total"><span>Total (${escapeHtml(o.paymentMethod || 'COD')})</span><span>${formatINR(o.totalPaise || 0)}</span></div>
+              </div>`;
+          })()}
+        </details>
+
+        <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px">
           ${['PLACED','ACCEPTED','PAYMENT_PENDING'].includes(o.orderStatus) ? `<button class="btn btn-sm btn-danger" data-cancel="${escapeHtml(o.orderId)}">Cancel Order</button>` : ''}
-          ${o.orderStatus === 'DELIVERED' ? `<button class="btn btn-sm btn-secondary" data-review="${escapeHtml(o.orderId)}">Rate Order</button>` : ''}
+          ${o.orderStatus === 'DELIVERED' ? `<button class="btn btn-sm btn-secondary" data-review="${escapeHtml(o.orderId)}">&#9733; Rate Order</button>` : ''}
           <button class="btn btn-sm btn-outline" data-reorder="${escapeHtml(o.orderId)}">&#8635; Reorder</button>
         </div>
       </div>`;
@@ -1973,18 +2492,29 @@ async function renderOrders(root) {
   root.innerHTML = `
     ${staffNoticeHtml}
     ${syncErrHtml}
-    <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:12px">
-      <h2 style="margin:0">Your Orders &amp; Live Tracking</h2>
+    <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:10px">
+      <h2 style="margin:0;font-size:1.2rem">Your Orders &amp; Live Tracking</h2>
       <div style="display:flex;align-items:center;gap:8px">
-        <span class="badge ${appState?.ordersListenerDead ? 'badge-warning' : 'badge-success'}">&#9679; ${appState?.ordersListenerDead ? 'Auto-Sync (Fallback)' : 'Live'}</span>
-        ${SwadzyAPI.isLive ? '<button type="button" class="btn btn-sm btn-outline" id="btn-refresh-orders">&#8635; Refresh Status</button>' : ''}
+        <span class="badge ${appState?.ordersListenerDead ? 'badge-warning' : 'badge-success'}">&#9679; ${appState?.ordersListenerDead ? 'Auto-Sync' : 'Live'}</span>
+        ${SwadzyAPI.isLive ? '<button type="button" class="btn btn-sm btn-outline" id="btn-refresh-orders">&#8635; Refresh</button>' : ''}
       </div>
     </div>
-    ${cards.join('')}`;
+
+    <div class="sw-segmented" role="tablist">
+      <button type="button" class="sw-seg-btn ${ordersViewMode === 'active' ? 'active' : ''}" data-omode="active">Active (${activeList.length})</button>
+      <button type="button" class="sw-seg-btn ${ordersViewMode === 'past' ? 'active' : ''}" data-omode="past">Past Orders (${pastList.length})</button>
+    </div>
+
+    ${cards.length ? cards.join('') : `<div class="empty-state" style="border-radius:18px">No ${ordersViewMode === 'active' ? 'active' : 'past'} orders right now.</div>`}`;
+
+  root.querySelectorAll('[data-omode]').forEach((b) => b.addEventListener('click', () => {
+    ordersViewMode = b.dataset.omode;
+    render(true);
+  }));
   root.querySelector('#btn-refresh-orders')?.addEventListener('click', async (e) => {
     const b = e.currentTarget; b.disabled = true; b.textContent = 'Refreshing...';
     await syncOrdersLiveFromServer(false);
-    b.disabled = false; b.textContent = '↻ Refresh Status';
+    b.disabled = false; b.textContent = '↻ Refresh';
   });
   root.querySelector('#btn-retry-ord-sync')?.addEventListener('click', () => syncOrdersLiveFromServer(false));
   cleanupStaleMaps();
@@ -1999,13 +2529,16 @@ async function renderOrders(root) {
   }));
   root.querySelectorAll('[data-review]').forEach((b) => b.addEventListener('click', () => openReviewModal(b.dataset.review)));
   root.querySelectorAll('[data-reorder]').forEach((b) => b.addEventListener('click', () => {
-    const o = orders.find((x) => x.orderId === b.dataset.reorder);
+    const o = allOrders.find((x) => x.orderId === b.dataset.reorder);
     if (o) reorderPreviousOrder(o);
   }));
 }
 
 function renderProfile(root) {
   const savedAddrs = getSavedAddresses();
+  const favCount = getActiveFavorites().length;
+  const myOrders = (appState.orders || []).filter((o) => o.customerUid === currentUser?.uid || currentUser?.role === 'superadmin' || !SwadzyAPI.isLive);
+  const activeOrder = myOrders.find((o) => !['DELIVERED', 'CANCELLED', 'REJECTED', 'PAYMENT_FAILED'].includes(o.orderStatus)) || null;
   const walletBal = Number(appState.customerProfile?.walletBalancePaise || 0);
   const ledger = appState.walletLedger || [];
   const prof = appState.customerProfile || {};
@@ -2013,29 +2546,31 @@ function renderProfile(root) {
   const rawProv = prof.authProvider || currentUser?.authProvider || 'password';
   const providerLabel = rawProv === 'google'
     ? 'Google Account'
-    : (rawProv === 'google+password' ? 'Google + Email' : 'Email & Password');
+    : (rawProv === 'google+password' ? 'Google + Email' : (rawProv === 'phone' ? 'Mobile OTP' : 'Email & Password'));
   const statusLabel = prof.accountStatus || (verified ? 'ACTIVE' : 'PENDING_VERIFICATION');
   const profPhone = prof.phoneNumber || prof.phone || currentUser?.phoneNumber || '';
 
   const accountHtml = (!currentUser || currentUser.isGuest) ? `
-        <h3 style="margin-top:0">Guest Account</h3>
-        <p style="color:var(--text-secondary)">Sign in with Google or Email &amp; Password to save addresses, earn wallet refunds, and place orders.</p>
-        <button class="btn btn-primary" id="btn-switch-acc">Sign In / Create Account</button>
+        <h3 style="margin-top:0">Sign In to Swadzy</h3>
+        <p style="color:#6B7280;font-size:0.9rem">Sign in with Google, Email &amp; Password, or Mobile OTP to save addresses, earn wallet refunds, and track live orders.</p>
+        <button class="btn btn-primary btn-block" id="btn-switch-acc">Sign In / Create Account</button>
   ` : `
-        <h3 style="margin-top:0">Account &amp; Swadzy Wallet</h3>
         ${renderVerificationBannerHtml()}
-        <p style="line-height:1.7">
-          <strong>Full Name:</strong> ${escapeHtml(prof.fullName || currentUser.fullName || currentUser.displayName)}<br/>
-          <strong>Email:</strong> ${escapeHtml(prof.email || currentUser.email)}
-          <span class="badge ${verified ? 'badge-success' : 'badge-warning'}" style="margin-left:6px">${verified ? 'Verified' : 'Unverified'}</span><br/>
-          <strong>Sign-In Method:</strong> ${escapeHtml(providerLabel)}<br/>
-          <strong>Account Status:</strong> <span class="badge ${statusLabel === 'ACTIVE' ? 'badge-success' : 'badge-warning'}">${escapeHtml(statusLabel)}</span><br/>
-          <strong>Phone:</strong> ${escapeHtml(profPhone || 'Not added')}
-          ${profPhone ? `<span class="badge ${prof.phoneVerified ? 'badge-success' : 'badge-info'}" style="margin-left:6px">${prof.phoneVerified ? 'Verified' : 'Delivery Contact'}</span>` : ''}<br/>
-          <strong>Wallet Balance:</strong> <span class="badge badge-success">${formatINR(walletBal)}</span>
-        </p>
-        <form id="prof-phone-form" style="display:flex;gap:8px;margin-bottom:10px;flex-wrap:wrap">
-          <input class="input" name="phoneNumber" type="tel" maxlength="16" placeholder="+91 9876543210" value="${escapeHtml(profPhone)}" style="flex:1;min-width:160px;min-height:38px" />
+        <div style="display:flex;align-items:center;gap:12px;margin-bottom:12px">
+          <span class="sw-avatar-dot" style="width:46px;height:46px;font-size:1.15rem">${escapeHtml(String(prof.fullName || currentUser.displayName || 'U').slice(0, 1).toUpperCase())}</span>
+          <div style="min-width:0">
+            <div style="font-size:1.06rem;font-weight:800;color:#18181B">${escapeHtml(prof.fullName || currentUser.fullName || currentUser.displayName)}</div>
+            <div style="font-size:0.82rem;color:#6B7280;overflow:hidden;text-overflow:ellipsis">${escapeHtml(prof.email || currentUser.email || profPhone)}</div>
+          </div>
+        </div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:12px">
+          <span class="badge ${verified ? 'badge-success' : 'badge-warning'}">${verified ? 'Verified' : 'Unverified'}</span>
+          <span class="badge badge-info">${escapeHtml(providerLabel)}</span>
+          <span class="badge ${statusLabel === 'ACTIVE' ? 'badge-success' : 'badge-warning'}">${escapeHtml(statusLabel)}</span>
+          <span class="badge badge-success">Wallet: ${formatINR(walletBal)}</span>
+        </div>
+        <form id="prof-phone-form" style="display:flex;gap:8px;margin-bottom:12px;flex-wrap:wrap">
+          <input class="input" name="phoneNumber" type="tel" maxlength="16" placeholder="+91 9876543210" value="${escapeHtml(profPhone)}" style="flex:1;min-width:160px;min-height:40px" />
           <button type="submit" class="btn btn-sm btn-secondary">Save Phone</button>
         </form>
         <div style="display:flex;gap:8px;flex-wrap:wrap">
@@ -2043,18 +2578,52 @@ function renderProfile(root) {
           <button class="btn btn-outline btn-sm" id="btn-signout-acc">Sign Out</button>
         </div>
         ${ledger.length ? `<div style="margin-top:12px;font-size:0.82rem"><strong>Recent Wallet Ledger:</strong>
-          ${ledger.slice(0, 5).map((l) => `<div style="display:flex;justify-content:space-between;padding:4px 0;border-bottom:1px solid var(--border-color)"><span>${escapeHtml(l.reason)}</span><strong style="color:${l.amountPaise >= 0 ? 'var(--success)' : 'var(--danger)'}">${l.amountPaise >= 0 ? '+' : ''}${formatINR(l.amountPaise)}</strong></div>`).join('')}
+          ${ledger.slice(0, 5).map((l) => `<div style="display:flex;justify-content:space-between;padding:5px 0;border-bottom:1px solid #F1F2F6"><span>${escapeHtml(l.reason)}</span><strong style="color:${l.amountPaise >= 0 ? 'var(--success)' : 'var(--danger)'}">${l.amountPaise >= 0 ? '+' : ''}${formatINR(l.amountPaise)}</strong></div>`).join('')}
         </div>` : ''}
   `;
 
   root.innerHTML = `
-    <h2 style="margin-top:0">Profile, Addresses &amp; Support</h2>
+    <div class="sw-subpage-bar">
+      <div style="display:flex;align-items:center;gap:10px">
+        <button type="button" class="sw-back-circle" id="btn-prof-back-home" aria-label="Back to Home">&larr;</button>
+        <strong style="font-size:1rem;letter-spacing:0.03em">MY ACCOUNT</strong>
+      </div>
+      <button type="button" class="btn btn-sm btn-secondary" id="btn-prof-jump-help" style="min-height:32px;padding:4px 12px;border-radius:999px">Help</button>
+    </div>
+
+    <div class="sw-cart-surface">${accountHtml}</div>
+
+    ${activeOrder ? `
+      <div class="sw-cart-surface" style="border-left:4px solid var(--brand-orange)">
+        <div style="font-size:0.74rem;font-weight:800;letter-spacing:0.06em;color:#6B7280;text-transform:uppercase;margin-bottom:6px">Active Order</div>
+        <div style="font-size:1rem;font-weight:800;color:#18181B">${escapeHtml(activeOrder.restaurantName)}</div>
+        <div style="font-size:0.82rem;color:#6B7280;margin:2px 0 10px">${(activeOrder.itemSnapshots || []).map((i) => `${i.quantity}x ${escapeHtml(i.title)}`).join(', ')} • ${formatINR(activeOrder.totalPaise)}</div>
+        <div style="display:flex;gap:8px">
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-acc-active-help" style="flex:1">Help</button>
+          <button type="button" class="btn btn-primary btn-sm" id="btn-acc-track-order" style="flex:1">Track Order</button>
+        </div>
+      </div>` : ''}
+
+    <div class="sw-account-menu">
+      <button type="button" class="sw-account-row" id="btn-acc-favs">
+        <span class="sw-account-row-left"><span>&#9829;</span><span>Favourites (${favCount})</span></span>
+        <span>&rsaquo;</span>
+      </button>
+      <button type="button" class="sw-account-row" id="btn-acc-orders">
+        <span class="sw-account-row-left"><span>&#128230;</span><span>My Orders (${myOrders.length})</span></span>
+        <span>&rsaquo;</span>
+      </button>
+      <button type="button" class="sw-account-row" id="btn-acc-addrs">
+        <span class="sw-account-row-left"><span>&#128205;</span><span>Saved Delivery Addresses (${savedAddrs.length})</span></span>
+        <span>&rsaquo;</span>
+      </button>
+    </div>
+
     <div class="grid-2" style="margin-bottom:16px">
-      <div class="card">${accountHtml}</div>
-      <div class="card">
-        <h3 style="margin-top:0">Saved Delivery Addresses (${savedAddrs.length})</h3>
+      <div class="sw-cart-surface" id="prof-addresses-section">
+        <h3 style="margin-top:0;font-size:1rem">Saved Delivery Addresses (${savedAddrs.length})</h3>
         ${savedAddrs.map((a) => `
-          <div style="display:flex;justify-content:space-between;align-items:center;padding:8px 0;border-bottom:1px solid var(--border-color);gap:8px">
+          <div style="display:flex;justify-content:space-between;align-items:center;padding:8px 0;border-bottom:1px solid #F1F2F6;gap:8px">
             <div style="font-size:0.86rem"><strong>${escapeHtml(a.label)}</strong>: ${escapeHtml(a.line1)}${a.landmark ? ` (${escapeHtml(a.landmark)})` : ''}</div>
             <button type="button" class="btn btn-sm btn-outline" data-del-addr="${escapeHtml(a.id)}">&times;</button>
           </div>`).join('')}
@@ -2071,17 +2640,24 @@ function renderProfile(root) {
           </div>
         </form>
       </div>
-    </div>
 
-    <form class="card" id="support-form">
-      <h3 style="margin-top:0">Need Help? Raise a Support Ticket / Complaint</h3>
-      <div class="form-group"><label>Subject</label><input class="input" name="subject" required minlength="2" maxlength="150" placeholder="e.g. Missing item or refund query" /></div>
-      <div class="form-group"><label>Message</label><textarea class="textarea" name="message" rows="3" required minlength="3" maxlength="1500" placeholder="Describe your issue..."></textarea></div>
-      <button type="submit" class="btn btn-primary">Submit Ticket</button>
-    </form>
+      <form class="sw-cart-surface" id="support-form">
+        <h3 style="margin-top:0;font-size:1rem">Need Help? Raise a Support Ticket</h3>
+        <div class="form-group"><label>Subject</label><input class="input" name="subject" required minlength="2" maxlength="150" placeholder="e.g. Missing item or refund query" /></div>
+        <div class="form-group"><label>Message</label><textarea class="textarea" name="message" rows="3" required minlength="3" maxlength="1500" placeholder="Describe your issue..."></textarea></div>
+        <button type="submit" class="btn btn-primary btn-block">Submit Ticket</button>
+      </form>
+    </div>
   `;
 
   bindVerificationBannerEvents(root);
+  root.querySelector('#btn-prof-back-home')?.addEventListener('click', () => { activeTab = 'home'; syncNav(); render(true); });
+  root.querySelector('#btn-prof-jump-help')?.addEventListener('click', () => document.getElementById('support-form')?.scrollIntoView({ behavior: 'smooth', block: 'center' }));
+  root.querySelector('#btn-acc-active-help')?.addEventListener('click', () => document.getElementById('support-form')?.scrollIntoView({ behavior: 'smooth', block: 'center' }));
+  root.querySelector('#btn-acc-track-order')?.addEventListener('click', () => { ordersViewMode = 'active'; activeTab = 'orders'; syncNav(); render(true); });
+  root.querySelector('#btn-acc-favs')?.addEventListener('click', () => { onlyFavorites = true; activeTab = 'home'; syncNav(); render(true); });
+  root.querySelector('#btn-acc-orders')?.addEventListener('click', () => { activeTab = 'orders'; syncNav(); render(true); });
+  root.querySelector('#btn-acc-addrs')?.addEventListener('click', () => document.getElementById('prof-addresses-section')?.scrollIntoView({ behavior: 'smooth', block: 'start' }));
   root.querySelector('#btn-switch-acc').addEventListener('click', () => openAuthModal((u) => { currentUser = u; syncStaffPortalVisibility(); renderHeaderActions(); render(true); }));
   root.querySelector('#prof-phone-form')?.addEventListener('submit', async (e) => {
     e.preventDefault();
@@ -2240,6 +2816,7 @@ if (typeof window !== 'undefined') {
 
 SwadzyAPI.getPaymentConfig().then((cfg) => { paymentConfig = cfg; });
 render(true);
+document.getElementById('btn-header-location')?.addEventListener('click', openLocationSelectorModal);
 renderHeaderActions();
 subscribeAuthState((u) => {
   currentUser = u;
